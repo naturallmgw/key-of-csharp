@@ -1,0 +1,94 @@
+---
+import Base from '../layouts/Base.astro';
+import { T, LEVELS, ALL } from '../data/curriculum.js';
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const steps = [
+  ['Read', 'A short explanation that says why, not just how.'],
+  ['Watch it run', 'Step through the code line by line, with memory or data drawn beside it.'],
+  ['Check yourself', 'A quick quiz that explains every answer, right or wrong.'],
+  ['Practise', 'Exercises with hints and full solutions to compare against.'],
+  ['Build', 'One small project per module that uses everything so far.'],
+];
+---
+<Base title="Key of C#: learn C# and .NET, from your first line to the runtime">
+  <section class="hero"><div class="wrap hero-g">
+    <div class="hero-l">
+      <p class="eyebrow"><span class="sh">♯</span> C# and .NET, from <b>Program.cs</b> to the runtime</p>
+      <h1>Learn C# from the first note <em>to the engine underneath</em></h1>
+      <p class="lede">The course is written like a score in five movements. Foundations, Types and objects, and Advanced C# take you from your first line to async code and spans. Core runs underneath them and shows what .NET really does with your code. An optional fifth movement takes it all into Unity and the web.</p>
+      <div class="btns">
+        <a class="btn pri" href={`${base}lessons/hello/`}>Start with lesson 1 <span aria-hidden="true">→</span></a>
+        <a class="btn" href={`${base}lessons/value-reference/`}>Know C# already? Look underneath</a>
+      </div>
+      <dl class="stats">
+        <div><dt>Modules</dt><dd>{ALL.length}</dd></div>
+        <div><dt>Movements</dt><dd>{T.length}</dd></div>
+        <div><dt>Up to</dt><dd>C# 14 · .NET 10</dd></div>
+      </dl>
+    </div>
+    <div class="hero-r" aria-hidden="true">
+      <div class="bigsharp">♯</div>
+      <div class="sheet" id="sheet">
+        <div class="sheet-h"><span>Program.cs</span><span class="it">played in three keys</span></div>
+        <div class="stave s-cs"><b class="clef">C#</b><pre><span class="ln"><span class="t">Console</span>.WriteLine(<span class="s">"Hello, C#!"</span>);</span></pre></div>
+        <div class="stave s-il"><b class="clef">IL</b><pre><span class="ln"><span class="o">ldstr</span>  <span class="s">"Hello, C#!"</span></span>
+<span class="ln"><span class="o">call</span>   <span class="k">void</span> <span class="t">Console</span>::WriteLine(<span class="k">string</span>)</span>
+<span class="ln"><span class="o">ret</span></span></pre></div>
+        <div class="stave s-asm"><b class="clef">x64</b><pre><span class="ln"><span class="o">sub</span>  rsp, 28h</span>
+<span class="ln"><span class="o">mov</span>  rcx, [<span class="c">string "Hello, C#!"</span>]</span>
+<span class="ln"><span class="o">call</span> <span class="t">Console</span>.WriteLine</span>
+<span class="ln"><span class="o">add</span>  rsp, 28h</span>
+<span class="ln"><span class="o">ret</span></span></pre></div>
+        <div class="playhead"></div>
+        <p class="sheet-f">The compiler writes the IL. The JIT turns it into machine code the first time the method runs.</p>
+      </div>
+    </div>
+  </div></section>
+
+  <section class="wrap scorebox">
+    <div class="sb-head">
+      <p class="eyebrow"><span class="sh">♯</span> the full score</p>
+      <p class="hint">Each note is a module, and higher notes are harder. Tap one to jump to it. Notes you finish fill in.</p>
+    </div>
+    <div class="scorescroll"><svg id="score" role="img" aria-label="Course map: five movements of modules"></svg></div>
+  </section>
+
+  <section class="how"><div class="wrap">
+    <p class="eyebrow"><span class="sh">♯</span> how every lesson works</p>
+    <ol>{steps.map(([b, t], i) => <li><span class="hn">{i + 1}</span><b>{b}</b>{t}</li>)}</ol>
+  </div></section>
+
+  {T.map((t) => (
+    <section class={`track tr-${t.id}`} id={`track-${t.id}`}><div class="wrap">
+      <div class="thead">
+        <div class="roman" aria-hidden="true">{t.num}</div>
+        <div class="tt">
+          <p class="tlabel">Movement {t.num}{t.optional && <span class="opt">optional</span>}</p>
+          <h2>{t.name}</h2>
+          <p>{t.blurb}</p>
+        </div>
+        <div class="prog"><div class="bar"><i></i></div><span class="cnt"></span></div>
+      </div>
+      <div class="mods">
+        {t.mods.map(([id, title, lv, topics, build, lesson, after]) => (
+          <article class={`mod${lesson ? ' ready' : ''}`} id={`m-${id}`} data-lv={lv}>
+            <div class="mtop">
+              <span class="mno">m. {id.slice(1).padStart(2, '0')}</span>
+              <span class="dyn" title={LEVELS[lv][1]}>{LEVELS[lv][0]}</span>
+              <span class="lvn">{LEVELS[lv][1]}</span>
+              {lesson && <span class="chip">lesson ready</span>}
+            </div>
+            <h3>{title}</h3>
+            <p class="tops">{topics}</p>
+            <p class="pj"><b>Build</b> {build}</p>
+            {after && <p class="af">Take after {after}</p>}
+            <div class="act">
+              <button class="done" type="button" data-m={id} aria-pressed="false">Mark done</button>
+              {lesson && <a class="go" href={`${base}lessons/${lesson}/`}>Open lesson →</a>}
+            </div>
+          </article>
+        ))}
+      </div>
+    </div></section>
+  ))}
+</Base>

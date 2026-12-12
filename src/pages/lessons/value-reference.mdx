@@ -1,0 +1,148 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Value types, reference types and boxing"
+track: k
+module: k3
+meta: about 30 minutes · take after Types 6
+lede: Every C# type is either a value type or a reference type. That one fact decides what a copy means, where the data lives, what the garbage collector has to track and where hidden allocations come from.
+next:
+  href: lessons/hello/
+  label: "Another sample lesson: your first program"
+---
+
+## Two kinds of type
+
+| | Value types | Reference types |
+|---|---|---|
+| Examples | int, double, bool, char, enums, struct, record struct | class, record, string, arrays, interfaces, delegates, object |
+| The variable holds | The data itself | A reference (an address) to an object on the heap |
+| Assigning copies | All the data | Only the reference |
+| Can be null | Only as `int?` and friends | Yes |
+| Cleaned up by | Nothing needed: it goes with whatever holds it | The garbage collector |
+
+## Step through it
+
+Watch both kinds of copy, then a box being made. The stack column is Main's stack frame; the heap column is the managed heap the garbage collector looks after.
+
+<div class="stepper" data-s="mem"></div>
+
+## What a heap object looks like
+
+Every object on the heap starts with two hidden fields before your own. On 64-bit .NET:
+
+| Part | Size | What it's for |
+|---|---|---|
+| Object header | 8 bytes | Used for `lock`, cached hash codes and a few runtime flags |
+| Method table pointer | 8 bytes | Points at the type's description: its size, base type and method addresses. This is how `GetType()` and virtual calls work |
+| Your fields | varies | Laid out by the runtime, with padding to keep things aligned |
+
+Your variable's reference points at the method table pointer, and the header sits just before it. Even an empty object takes 24 bytes, so a boxed `int` takes 24 bytes to hold 4 bytes of data. Core 7 opens up the method table.
+
+## "Value types live on the stack" is only half true
+
+The rule is: **a value type lives wherever it is declared.**
+
+- As a local variable, it lives in the method's stack frame, or in a CPU register.
+- As a field of a class, it lives **inside that object, on the heap**.
+- As an element of an array, it lives inside the array, which is on the heap.
+- If a lambda captures it, or it's a local in an `async` method or an iterator, the compiler moves it into a heap object so it can outlive the stack frame. Core 8 shows the class the compiler writes for this.
+
+Here's why a struct in a list can surprise you:
+
+```csharp
+var pts = new List<Point> { new() { X = 1 } };
+pts[0].X = 5;     // error CS1612
+
+Point[] arr = [new() { X = 1 }];
+arr[0].X = 5;     // fine
+
+struct Point { public int X, Y; }
+```
+
+The list's indexer returns a **copy** of the Point, and changing a copy that's about to vanish would do nothing, so the compiler refuses. An array element is a real storage location, so you change the Point in place.
+
+## Boxing, and where it hides
+
+Boxing happens whenever a value type has to be treated as a reference: the runtime allocates a heap object, copies the value in and hands back a reference. Unboxing checks the type and copies it back out. In IL you can see both (Debug build):
+
+```csharp
+int n = 42;
+object o = n;      // box
+int m = (int)o;    // unbox
+```
+
+```asm
+ldc.i4.s   42
+stloc.0
+ldloc.0
+box        [System.Runtime]System.Int32
+stloc.1
+ldloc.1
+unbox.any  [System.Runtime]System.Int32
+stloc.2
+```
+
+One box is cheap. A box in a loop that runs every frame of a game is a steady stream of garbage, and that's what causes collection pauses. Common hiding places:
+
+- Passing a value type where `object` is expected, like `Console.WriteLine("{0}", n)`.
+- Old non-generic collections such as `ArrayList` and `Hashtable`.
+- Storing a struct in an interface variable, like `IComparable c = 5;`.
+- Calling `Equals(object)` on a struct that doesn't define its own, since the argument is passed as `object`.
+
+Generics are the main cure: `List<int>` stores ints directly with no boxes, because the runtime makes a specialised copy of the code for each value type. Core 7 shows how.
+
+## Check yourself
+
+<div class="quiz" data-q="mem"></div>
+
+## Exercises
+
+### 1. Measure a box
+
+Run this in a Release build and explain the number.
+
+```csharp
+long before = GC.GetAllocatedBytesForCurrentThread();
+object o = 42;
+long after = GC.GetAllocatedBytesForCurrentThread();
+
+Console.WriteLine(after - before);
+GC.KeepAlive(o);
+```
+
+<details>
+<summary>Show the answer</summary>
+
+On 64-bit .NET you should see 24: 8 bytes of header, 8 for the method table pointer and 8 for the int plus padding. `GC.KeepAlive(o)` makes the box escape the method, because recent JITs can spot a box that never leaves a method and keep it on the stack instead, which would show 0 here.
+
+</details>
+
+### 2. Spot the boxes
+
+Which of these lines allocate a box?
+
+```csharp
+int n = 7;
+var list = new ArrayList();  list.Add(n);    // A
+var gen = new List<int>();   gen.Add(n);     // B
+IComparable c = n;                           // C
+string s = $"n is {n}";                      // D
+```
+
+<details>
+<summary>Show the answer</summary>
+
+**A and C** box. `ArrayList.Add` takes an `object`, and an interface variable can only hold a reference. **B** doesn't, because `List<int>` stores ints directly. **D** doesn't either in C# 10 and later: interpolated strings are built with a handler whose `AppendFormatted<T>` method is generic, so the int is formatted without a box. (D still allocates the string itself, of course.)
+
+</details>
+
+### 3. Make it a class
+
+Change `struct Point` to `class Point` in the list example above. Does `pts[0].X = 5` compile now? What changed in memory?
+
+<details>
+<summary>Show the answer</summary>
+
+It compiles. The indexer now returns a copy of the **reference**, and both the copy and the list slot point at the same Point object on the heap, so the change sticks. The list now holds references to separate heap objects instead of the Points themselves, which costs an allocation each and makes the GC track them.
+
+</details>

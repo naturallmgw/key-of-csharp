@@ -1,0 +1,196 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "LINQ, and why your query hasn't run yet"
+track: a
+module: a4
+meta: about 35 minutes · take after Advanced 3
+lede: LINQ lets you filter, sort, group and reshape any collection in a few readable lines. The part that trips people up is timing, so this lesson shows exactly when each piece of a query runs.
+next:
+  href: lessons/value-reference/
+  label: "Another sample lesson: value vs reference"
+---
+
+## A first query
+
+Say you have a list of games and want the best ones, highest rated first:
+
+```csharp
+List<Game> games =
+[
+    new("Celeste",        2018, 9.1, "Platformer"),
+    new("Hades",          2020, 9.3, "Roguelike"),
+    new("Hollow Knight",  2017, 9.0, "Metroidvania"),
+    new("Stardew Valley", 2016, 8.9, "Farming"),
+    new("Dead Cells",     2018, 8.6, "Roguelike"),
+    new("Inside",         2016, 8.7, "Puzzle"),
+];
+
+var best = games
+    .Where(g => g.Rating >= 9.0)
+    .OrderByDescending(g => g.Rating)
+    .Select(g => $"{g.Name} ({g.Year})");
+
+foreach (var line in best)
+    Console.WriteLine(line);
+
+record Game(string Name, int Year, double Rating, string Genre);
+```
+
+It prints `Hades (2020)`, `Celeste (2018)` and `Hollow Knight (2017)`. Read the query top to bottom: keep the games rated 9 or more, sort them, turn each into a line of text. (The `record` goes at the bottom because type declarations come after top-level statements.)
+
+The same query in **query syntax**, which reads more like SQL. The compiler turns it into the method calls above, so pick whichever reads better:
+
+```csharp
+var best = from g in games
+           where g.Rating >= 9.0
+           orderby g.Rating descending
+           select $"{g.Name} ({g.Year})";
+```
+
+## Watch the items flow
+
+The surprise is in **when** this work happens. Step through a smaller query and watch each item travel up the chain.
+
+<div class="flow" data-f="take"></div>
+
+LINQ operators like `Where`, `Select` and `Take` are **deferred**. Calling them only stacks up wrappers. The work happens when something pulls items out, one at a time, and each item goes all the way through before the next one is read. This is the iterator pattern from Advanced 3, chained.
+
+## Prove it to yourself
+
+Put a `Console.WriteLine` inside each lambda:
+
+```csharp
+string[] games = ["Celeste", "Doom", "Hades", "Inside", "Portal"];
+
+var q = games
+    .Where(g => { Console.WriteLine($"  Where checks {g}"); return g.Length > 5; })
+    .Select(g => { Console.WriteLine($"  Select maps {g}"); return g.ToUpper(); })
+    .Take(2);
+
+Console.WriteLine("Query built.");
+foreach (var name in q)
+    Console.WriteLine(name);
+```
+
+```shell
+Query built.
+  Where checks Celeste
+  Select maps Celeste
+CELESTE
+  Where checks Doom
+  Where checks Hades
+  Where checks Inside
+  Select maps Inside
+INSIDE
+```
+
+"Query built." comes first, and Portal never appears.
+
+## The trap: running a query twice
+
+Deferred means **every enumeration starts again from the source**:
+
+```csharp
+var longNames = games.Where(g =>
+{
+    Console.WriteLine($"checking {g}");
+    return g.Length > 5;
+});
+
+Console.WriteLine(longNames.Count());  // runs the whole query
+Console.WriteLine(longNames.First());  // runs it again from the start
+```
+
+With five strings that's harmless. With a query over a database, a file or a slow web call, you just did the slow part twice, and if the source changed in between, the two answers may not even agree. When you need the results more than once, run the query once and keep them:
+
+```csharp
+var longNames = games.Where(g => g.Length > 5).ToList();
+```
+
+## The operators you'll use most
+
+| Operator | What it does | Runs when |
+|---|---|---|
+| Where | Keeps items that pass a test | Deferred |
+| Select | Turns each item into something else | Deferred |
+| OrderBy, ThenBy | Sorts by a key | Deferred, but reads everything once you start |
+| GroupBy | Puts items into groups by a key | Deferred, but reads everything once you start |
+| Take, Skip | Keeps or skips the first n | Deferred |
+| Distinct | Drops repeats | Deferred |
+| Any, All, Count | Answers a yes/no or how many | Immediately |
+| First, FirstOrDefault | Gives the first match | Immediately |
+| Sum, Average, Min, Max | Adds up or compares | Immediately |
+| ToList, ToArray, ToDictionary | Copies the results into a collection | Immediately |
+
+A quick rule: if it returns `IEnumerable<T>`, it's deferred. If it returns a single value or a concrete collection, it runs right away.
+
+## Check yourself
+
+<div class="quiz" data-q="linq"></div>
+
+## Exercises
+
+### 1. The best game in each genre
+
+Using the `games` list from the first example, print each genre with its highest-rated game, like `Roguelike: Hades`.
+
+<details>
+<summary>Show a solution</summary>
+
+```csharp
+var bestPerGenre = games
+    .GroupBy(g => g.Genre)
+    .Select(grp => grp.MaxBy(g => g.Rating)!)
+    .OrderBy(g => g.Genre);
+
+foreach (var g in bestPerGenre)
+    Console.WriteLine($"{g.Genre}: {g.Name}");
+```
+
+`GroupBy` gives you groups, each with a `Key` and its items. `MaxBy` returns the item with the largest rating (not just the number). The `!` tells the compiler a group is never empty, which `GroupBy` guarantees.
+
+</details>
+
+### 2. Find the bug
+
+This should give each player one random bonus, but the totals printed don't match the bonuses. Why?
+
+```csharp
+var rng = new Random();
+string[] players = ["Ana", "Ben", "Cy"];
+
+var bonuses = players.Select(p => (Name: p, Bonus: rng.Next(1, 100)));
+
+foreach (var b in bonuses) Console.WriteLine($"{b.Name} gets {b.Bonus}");
+Console.WriteLine($"Total: {bonuses.Sum(b => b.Bonus)}");
+```
+
+<details>
+<summary>Show the answer</summary>
+
+`bonuses` is deferred, so it runs twice: once in the `foreach` and again in `Sum`. Each run calls `rng.Next` again and gets new numbers. Add `.ToList()` to the end of the `Select` line so the bonuses are drawn once and kept.
+
+</details>
+
+### 3. Write your own Where
+
+Write `MyWhere`, which works like `Where`, using `yield return`. Then use the logging trick above to show it's deferred too.
+
+<details>
+<summary>Show a solution</summary>
+
+```csharp
+static class MyLinq
+{
+    public static IEnumerable<T> MyWhere<T>(this IEnumerable<T> source, Func<T, bool> test)
+    {
+        foreach (var item in source)
+            if (test(item))
+                yield return item;
+    }
+}
+```
+
+Because of `yield return`, the compiler turns this method into a state machine that runs only when someone enumerates it. That's essentially how the real `Where` started out. Advanced 5 covers extension methods like this one, and Core 8 shows the state machine the compiler writes.
+
+</details>

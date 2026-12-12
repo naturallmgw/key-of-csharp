@@ -1,0 +1,162 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Your first C# program, and what really runs it"
+track: f
+module: f1
+meta: about 25 minutes · no experience needed
+lede: You'll install .NET, write and run a program, then follow that one line all the way from your editor to machine code. Knowing the path early makes every later error message easier to read.
+next:
+  href: lessons/linq/
+  label: "Another sample lesson: LINQ"
+---
+
+## What you need
+
+Two things: the **.NET SDK** and an editor.
+
+- **The .NET SDK** (software development kit) has the compiler, the runtime and the `dotnet` command. Download it from dot.net, choosing the newest LTS release (long-term support).
+- **An editor.** Visual Studio Community on Windows, VS Code with the C# Dev Kit extension on any system, or JetBrains Rider. If you'll use Unity later, any of these works with it.
+
+Check the install in a terminal:
+
+```shell
+dotnet --version
+```
+
+If it prints a version number such as `10.0.100`, you're ready.
+
+## Your first program
+
+```shell
+dotnet new console -o Hello
+cd Hello
+dotnet run
+```
+
+`dotnet new console` made a folder with two files, and `dotnet run` built and ran it. You should see `Hello, World!`.
+
+Open `Program.cs`. Apart from a comment, it is one line:
+
+```csharp
+Console.WriteLine("Hello, World!");
+```
+
+That single line is a complete program because of **top-level statements**: you write statements straight into the file, and the compiler builds the class and the entry method around them. Older tutorials, and a lot of Unity code, show the long form. It means exactly the same thing:
+
+```csharp
+using System;
+
+class Program
+{
+    static void Main(string[] args)
+    {
+        Console.WriteLine("Hello, World!");
+    }
+}
+```
+
+> Only one file in a project may have top-level statements, because a program has only one place to start.
+
+## From source to running code
+
+Here is what happens between `dotnet run` and the text appearing. Tap each note in turn.
+
+<div class="pipe"></div>
+
+The big idea: **C# compiles twice.** First to IL when you build, then to machine code when it runs. That second step is why the same `.dll` runs on a Windows laptop, a Linux server and an ARM Mac, and why the runtime can optimise for the exact CPU it finds. The Core movement goes deep on each stage.
+
+## Make it talk back
+
+Replace the line in `Program.cs` with this, then run it again:
+
+```csharp
+Console.Write("What's your name? ");
+string? name = Console.ReadLine();
+Console.WriteLine($"Nice to meet you, {name}!");
+```
+
+Three new things:
+
+- `Console.Write` doesn't end the line, so the answer is typed after the question.
+- `string?` means "a string, or nothing". `ReadLine` gives nothing back if the input ends, and the `?` admits that. Types 9 explains it fully.
+- `$"..."` is an **interpolated string**: anything in braces is worked out and dropped into the text.
+
+## What's in the project folder
+
+`Hello.csproj` tells the build what to make:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+```
+
+| Setting | What it does |
+|---|---|
+| OutputType | `Exe` makes a program you can run; a library would leave this out |
+| TargetFramework | Which .NET version to build for. `net10.0` is .NET 10 |
+| ImplicitUsings | Adds common `using` lines for you, which is why `Console` works without `using System;` |
+| Nullable | Turns on warnings that catch null mistakes before they crash |
+
+After a build, look in `bin/Debug/net10.0/`. You'll find `Hello.dll` (your IL), `Hello.runtimeconfig.json` (which runtime to use) and, on most systems, a small `Hello` or `Hello.exe` launcher.
+
+## Check yourself
+
+<div class="quiz" data-q="hello"></div>
+
+## Exercises
+
+### 1. A greeting that does some maths
+
+Ask for a name and an age, then print `Hi Sam! Next year you'll be 21.`
+
+<details>
+<summary>Show a solution</summary>
+
+```csharp
+Console.Write("What's your name? ");
+string? name = Console.ReadLine();
+
+Console.Write("How old are you? ");
+int age = int.Parse(Console.ReadLine() ?? "0");
+
+Console.WriteLine($"Hi {name}! Next year you'll be {age + 1}.");
+```
+
+`int.Parse` turns text into a number. Type "twelve" and it crashes with a `FormatException`; Foundations 8 shows the safe way with `int.TryParse`.
+
+</details>
+
+### 2. Read your own IL
+
+Paste your program into sharplab.io and set the output to IL. Find the `ldstr` and `call` instructions you saw in the explorer above. Then change the text and watch which line changes.
+
+<details>
+<summary>Show what to look for</summary>
+
+`ldstr` ("load string") pushes your text onto IL's evaluation stack, and `call` pops it off as the argument to `WriteLine`. In a Debug build you'll also see `nop` instructions, which do nothing; they give the debugger a place to stop on each line.
+
+</details>
+
+### 3. Run it without dotnet run
+
+Build once, then start the program from the `.dll` directly:
+
+```shell
+dotnet build
+dotnet bin/Debug/net10.0/Hello.dll
+```
+
+Open `Hello.runtimeconfig.json` from the same folder. What would happen on a machine that only had an older .NET runtime?
+
+<details>
+<summary>Show the answer</summary>
+
+The host reads the framework name and version from `runtimeconfig.json` and looks for a matching runtime. With only an older one installed, it stops before your code runs and prints a message saying which runtime is missing, with a link to download it. Core 1 covers how the host makes this choice.
+
+</details>
