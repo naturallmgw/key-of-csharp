@@ -1,0 +1,516 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The memory model and locks"
+track: k
+module: k10
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Advanced 9 told you to use lock and Interlocked. This lesson shows why. Each core has its own cache, the compiler and the CPU both reorder memory operations, and a plain read in a loop can be hoisted out of the loop entirely. You'll watch updates get lost, watch a loop never see a flag, look at what lock really does, see the thread pool grow, and break and then fix a lock-free stack."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Many cores, many caches
+
+<Fig name="k10-memory-model" wide caption="A write goes into one core's cache first. When another core sees it, and in what order relative to other writes, is decided by the hardware's rules, the JIT's freedom to reorder, and the barriers you add." />
+
+Three ideas carry this lesson:
+
+1. **`x++` is three steps.** Read, add, write. Two threads can both read 5 and both write 6. That's a *lost update*, and it's the most common threading bug there is.
+2. **Without a barrier, there's no "when".** The JIT may keep a field in a register, and the CPU may reorder stores and loads. A thread may see another thread's writes late, or in a different order, or (in a loop) never.
+3. **`lock`, `Interlocked` and `Volatile` are the barriers.** They make operations atomic or ordered, and they're what turns "it works on my machine" into "it's correct".
+
+## <span class="sec-tag">The theory</span>Threads, ordering and locks
+
+### Managed threads and OS threads
+
+On .NET today, every managed `Thread` is an operating-system thread. `Thread.ManagedThreadId` is .NET's own number for it; the OS has its own id. Creating one costs about a megabyte of reserved stack and a system call, which is why work normally goes to the **thread pool**: a set of worker threads that run queued work items. `Task.Run`, `await` continuations, timers and `Parallel.For` all use it.
+
+The pool's minimum is one worker per core, and it creates them as work arrives. If work items block (sleeping, waiting on locks, `.Result`), the pool notices that nothing is finishing and **injects** more threads, but slowly, a few per second at most. That gradual growth is why blocking on the pool, *thread-pool starvation*, makes a server suddenly very slow.
+
+### The .NET memory model
+
+C# and the CLR promise:
+
+- reads and writes of aligned values up to the native word size (`int`, references, `long` on 64-bit) are **atomic**: you never see half a value;
+- a single thread always sees its own operations in program order;
+- **nothing else**, for plain reads and writes. Other threads can see them late or reordered, and the JIT can merge, remove or hoist them.
+
+On top of that:
+
+- `Volatile.Read` has *acquire* semantics: later reads and writes can't move before it. `Volatile.Write` has *release* semantics: earlier ones can't move after it. Together they let one thread publish data and another see it complete.
+- `Interlocked` methods (`Increment`, `Add`, `Exchange`, `CompareExchange`) are atomic read-modify-write operations and full barriers.
+- `lock` (`Monitor.Enter`/`Exit`) is a full barrier on entry and exit, and also gives mutual exclusion.
+
+### How lock works
+
+`lock (obj) { ... }` becomes `Monitor.Enter(obj, ref taken); try { ... } finally { if (taken) Monitor.Exit(obj); }`. Every object has a header word that can hold a *thin lock* (owner thread id and recursion count). The first time two threads contend, the lock is upgraded to a *sync block*, which can make waiters spin briefly and then sleep on an OS event. Locks are **reentrant**: the owning thread can enter again.
+
+.NET 9 added `System.Threading.Lock`, a type built for nothing but locking. `lock` on a `Lock` uses its `EnterScope()` method, which is a little faster and makes the intent clear. `Monitor` still works on any object, and `Monitor.Wait`/`Pulse` lets threads wait for conditions.
+
+<Callout kind="core">
+x86 and x64 processors only reorder a store followed by a load; Arm processors (phones, Apple Silicon, Graviton servers) reorder almost anything. Code that "works" on a desktop can fail on an Arm server. The .NET memory model is written to be safe on the weakest hardware, so if you follow its rules (publish with Volatile.Write or a lock, read with Volatile.Read or a lock), your code is correct everywhere. If you rely on what your own CPU happens to do, it isn't.
+</Callout>
+
+## <span class="sec-tag">The code</span>Races, barriers and locks
+
+<Run title="1. Lost updates" check="skip">
+
+```csharp
+const int threads = 4, perThread = 1_000_000;
+int counter = 0;
+
+var workers = Enumerable.Range(0, threads).Select(_ => new Thread(() =>
+{
+    for (int i = 0; i < perThread; i++) counter++;      // read, add, write: not atomic
+})).ToList();
+workers.ForEach(t => t.Start());
+workers.ForEach(t => t.Join());
+
+int expected = threads * perThread;
+Console.WriteLine($"expected {expected:N0}");
+Console.WriteLine($"got      {counter:N0}");
+Console.WriteLine($"lost     {expected - counter:N0} updates ({100.0 * (expected - counter) / expected:F1}%)");
+```
+
+```text
+expected 4,000,000
+got      1,584,111
+lost     2,415,889 updates (60.4%)
+```
+
+</Run>
+
+Well over half the increments vanished on this run; on yours the number will differ, and that's the point. Each lost update is two threads reading the same value and writing back the same "next" value. Races also hide: in a Release build of this same program, the optimiser kept the counter in a register for the whole loop, each thread finished before the next one started, and nothing was lost. Change the timing and the bug comes back.
+
+<Run title="2. Three ways to fix it">
+
+```csharp
+const int threads = 4, perThread = 250_000;
+
+int interlocked = 0;
+Run(() => Interlocked.Increment(ref interlocked));
+Console.WriteLine($"Interlocked.Increment: {interlocked:N0}");
+
+int withMonitor = 0;
+object gate = new();
+Run(() => { lock (gate) withMonitor++; });
+Console.WriteLine($"lock on an object:     {withMonitor:N0}");
+
+int withLock = 0;
+Lock theLock = new();                                  // .NET 9+: a type made only for locking
+Run(() => { lock (theLock) withLock++; });
+Console.WriteLine($"lock on a Lock:        {withLock:N0}");
+
+static void Run(Action step)
+{
+    var ts = Enumerable.Range(0, threads).Select(_ => new Thread(() =>
+    {
+        for (int i = 0; i < perThread; i++) step();
+    })).ToList();
+    ts.ForEach(t => t.Start());
+    ts.ForEach(t => t.Join());
+}
+```
+
+```text
+Interlocked.Increment: 1,000,000
+lock on an object:     1,000,000
+lock on a Lock:        1,000,000
+```
+
+</Run>
+
+For a single counter, `Interlocked` is the right tool: one atomic CPU instruction, no lock. A `lock` is needed when several fields must change together. Prefer a dedicated `Lock` (or a private `object`) over locking on `this` or a type, which other code can also lock on.
+
+<Run title="3. The loop that never sees the flag" check="skip release">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+var plain = new Worker();
+var t1 = new Thread(plain.SpinPlain) { IsBackground = true };
+t1.Start();
+Thread.Sleep(100);
+plain.stop = true;
+Console.WriteLine($"plain field:   loop stopped = {t1.Join(500)}");
+
+var vol = new Worker();
+var t2 = new Thread(vol.SpinVolatile) { IsBackground = true };
+t2.Start();
+Thread.Sleep(100);
+Volatile.Write(ref vol.stop, true);
+Console.WriteLine($"Volatile.Read: loop stopped = {t2.Join(500)}");
+
+class Worker
+{
+    public bool stop;
+    public long spins;
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]   // fully optimised from the first call
+    public void SpinPlain()
+    {
+        while (!stop) spins++;           // the JIT may read 'stop' once and keep it in a register
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public void SpinVolatile()
+    {
+        while (!Volatile.Read(ref stop)) spins++;   // must re-read memory every time
+    }
+}
+```
+
+```text
+plain field:   loop stopped = False
+Volatile.Read: loop stopped = True
+```
+
+</Run>
+
+This is a real Release-build result: the optimised loop read `stop` once, saw `false`, and turned into `while (true)`. Nothing is wrong with the CPU; the JIT was allowed to do this, because a plain field has no "other threads may change me" promise. `Volatile.Read` (or the `volatile` keyword, or a lock, or a `CancellationToken`) restores it.
+
+<Run title="4. What lock does">
+
+```csharp
+object gate = new();
+
+// lock (gate) { ... } is shorthand for exactly this:
+bool taken = false;
+try
+{
+    Monitor.Enter(gate, ref taken);
+    Console.WriteLine($"inside: IsEntered = {Monitor.IsEntered(gate)}");
+
+    lock (gate)                                  // reentrant: same thread may enter again
+        Console.WriteLine("entered the same lock again on the same thread");
+}
+finally
+{
+    if (taken) Monitor.Exit(gate);
+}
+Console.WriteLine($"after:  IsEntered = {Monitor.IsEntered(gate)}");
+
+// Another thread can't get in while we hold it.
+lock (gate)
+{
+    var other = Task.Run(() => Monitor.TryEnter(gate, 50));
+    Console.WriteLine($"another thread tried for 50 ms and got it: {other.Result}");
+}
+
+// Lock: the dedicated type, with a disposable scope
+Lock l = new();
+using (l.EnterScope())
+    Console.WriteLine($"Lock held by this thread: {l.IsHeldByCurrentThread}");
+Console.WriteLine($"Lock held after the scope: {l.IsHeldByCurrentThread}");
+
+// Wait and Pulse: wait for a condition while holding the lock
+var queue = new Queue<int>();
+var consumer = new Thread(() =>
+{
+    lock (queue)
+    {
+        while (queue.Count == 0) Monitor.Wait(queue);    // releases the lock while waiting
+        Console.WriteLine($"consumer got {queue.Dequeue()}");
+    }
+});
+consumer.Start();
+Thread.Sleep(50);
+lock (queue) { queue.Enqueue(7); Monitor.Pulse(queue); }
+consumer.Join();
+```
+
+```text
+inside: IsEntered = True
+entered the same lock again on the same thread
+after:  IsEntered = False
+another thread tried for 50 ms and got it: False
+Lock held by this thread: True
+Lock held after the scope: False
+consumer got 7
+```
+
+</Run>
+
+The `try`/`finally` guarantees the lock is released even if the body throws; the `ref taken` form handles the rare case of an exception thrown between acquiring and entering the `try`. `Monitor.Wait` gives up the lock while it sleeps, which is how producer-consumer queues are built underneath `BlockingCollection` and `Channel<T>`.
+
+<Run title="5. Watching the thread pool grow" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+ThreadPool.GetMinThreads(out int minWorkers, out _);
+Console.WriteLine($"cores {Environment.ProcessorCount}, pool starts with {minWorkers} workers");
+
+var sw = Stopwatch.StartNew();
+var blockers = Enumerable.Range(0, 40).Select(_ => Task.Run(() => Thread.Sleep(2000))).ToArray();   // blocking work: bad
+
+for (int s = 0; s <= 4; s++)
+{
+    Console.WriteLine($"{sw.Elapsed.TotalSeconds,4:F1}s  threads {ThreadPool.ThreadCount,3}  queued {ThreadPool.PendingWorkItemCount,3}  done {blockers.Count(t => t.IsCompleted),3}");
+    Thread.Sleep(1000);
+}
+Task.WaitAll(blockers);
+Console.WriteLine($"all 40 done after {sw.Elapsed.TotalSeconds:F1}s (40 x 2s of sleeping)");
+```
+
+```text
+cores 4, pool starts with 4 workers
+ 0.0s  threads   1  queued  40  done   0
+ 1.0s  threads   5  queued  35  done   0
+ 2.0s  threads   6  queued  34  done   0
+ 3.0s  threads   6  queued  29  done   5
+ 4.0s  threads   6  queued  28  done   6
+all 40 done after 14.0s (40 x 2s of sleeping)
+```
+
+</Run>
+
+On this 4-core machine the pool crept up to 6 threads and then held there, so 40 two-second sleeps took 14 seconds: the pool adds threads cautiously, because more threads usually means more contention, not more speed. With `await Task.Delay(2000)` instead of `Thread.Sleep`, no thread is held during the wait and all 40 finish in about 2 seconds on a handful of threads. A web server under load with blocking calls looks just like this, except the queue is full of requests.
+
+## <span class="sec-tag">The project</span>Break a lock-free stack, then fix it
+
+A lock-free stack (a *Treiber stack*) keeps a reference to the top node. Pushing makes a new node pointing at the current top and swaps it in. The broken version reads the top and writes the new one in two separate steps. The fixed one uses `Interlocked.CompareExchange`: "set top to my node, but only if top is still what I read; otherwise tell me, and I'll retry".
+
+<Run title="6. A stack that loses items, and one that doesn't" check="skip release">
+
+```csharp
+const int threads = 4, perThread = 200_000;
+
+var broken = new BrokenStack<int>();
+Hammer(broken.Push);
+Console.WriteLine($"broken stack:    {broken.Count(),9:N0} of {threads * perThread:N0} items");
+
+var fixedStack = new LockFreeStack<int>();
+Hammer(fixedStack.Push);
+Console.WriteLine($"lock-free stack: {fixedStack.Count(),9:N0} of {threads * perThread:N0} items");
+
+int popped = 0;
+var poppers = Enumerable.Range(0, threads).Select(_ => new Thread(() =>
+{
+    while (fixedStack.TryPop(out _)) Interlocked.Increment(ref popped);
+})).ToList();
+poppers.ForEach(t => t.Start());
+poppers.ForEach(t => t.Join());
+Console.WriteLine($"popped back out by {threads} threads at once: {popped:N0}");
+
+static void Hammer(Action<int> push)
+{
+    var ts = Enumerable.Range(0, threads).Select(n => new Thread(() =>
+    {
+        for (int i = 0; i < perThread; i++) push(i);
+    })).ToList();
+    ts.ForEach(t => t.Start());
+    ts.ForEach(t => t.Join());
+}
+
+class Node<T>(T value, Node<T>? next)
+{
+    public readonly T Value = value;
+    public Node<T>? Next = next;
+}
+
+class BrokenStack<T>
+{
+    private Node<T>? top;
+    public void Push(T value) => top = new Node<T>(value, top);    // read top ... write top: a race
+    public int Count() { int n = 0; for (var x = top; x != null; x = x.Next) n++; return n; }
+}
+
+class LockFreeStack<T>
+{
+    private Node<T>? top;
+
+    public void Push(T value)
+    {
+        var node = new Node<T>(value, null);
+        while (true)
+        {
+            var seen = Volatile.Read(ref top);
+            node.Next = seen;
+            if (Interlocked.CompareExchange(ref top, node, seen) == seen) return;   // swapped in
+            // someone else changed top in between: loop and try again
+        }
+    }
+
+    public bool TryPop(out T value)
+    {
+        while (true)
+        {
+            var seen = Volatile.Read(ref top);
+            if (seen is null) { value = default!; return false; }
+            if (Interlocked.CompareExchange(ref top, seen.Next, seen) == seen) { value = seen.Value; return true; }
+        }
+    }
+
+    public int Count() { int n = 0; for (var x = Volatile.Read(ref top); x != null; x = x.Next) n++; return n; }
+}
+```
+
+```text
+broken stack:      797,671 of 800,000 items
+lock-free stack:   800,000 of 800,000 items
+popped back out by 4 threads at once: 800,000
+```
+
+</Run>
+
+The broken stack lost thousands of items (more or fewer each run): two threads read the same `top`, both build a node on it, and the second write throws the first node away. `CompareExchange` makes the read-check-write one atomic step, and a failed swap just retries with the new top. (In C or C++ this stack would also have the famous *ABA problem* when nodes are reused; in .NET the garbage collector never reuses a node someone still references, so it can't happen here.) In real code, use `ConcurrentStack<T>`, which is built exactly like this.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why does counter++ on a shared int lose updates?", o:["int is not thread-safe to read","It's a separate read, add and write, so two threads can read the same value","The garbage collector moves it","It doesn't lose updates"], a:1, w:"Interlocked.Increment does all three as one atomic operation."},
+{q:"A Release build loops forever on while (!stop) even after another thread sets stop = true. Why?", o:["The other thread never ran","The JIT may read a plain field once and keep it in a register","Booleans are cached by the GC","Thread.Sleep is broken"], a:1, w:"Volatile.Read, a lock or a CancellationToken forces a fresh read each time."},
+{q:"What does lock (obj) compile to?", o:["A call to Thread.Lock","Monitor.Enter with a try/finally that calls Monitor.Exit","A volatile read","Nothing; it's a runtime keyword"], a:1, w:"The finally makes sure the lock is released even when the body throws."},
+{q:"Why does blocking on thread-pool threads make a server slow?", o:["Blocking uses more memory","The pool adds threads only gradually, so queued work waits","Blocked threads use 100% CPU","The OS kills blocked threads"], a:1, w:"That's thread-pool starvation; await instead of blocking."},
+{q:"What does Interlocked.CompareExchange(ref x, newValue, expected) do?", o:["Always sets x","Sets x to newValue only if x still equals expected, atomically, and returns the old value","Compares two values","Locks x"], a:1, w:"It's the building block of lock-free code: retry when the return value shows someone else got there first."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Safe lazy initialisation
+
+This "double-checked" cache works on x64 but is wrong under the .NET memory model. Explain why, then fix it twice: once with `Volatile`, once with `Lazy<T>`.
+
+```csharp
+class Config
+{
+    private Settings? settings;
+    private readonly object gate = new();
+    public Settings Get()
+    {
+        if (settings == null)
+            lock (gate)
+                if (settings == null) settings = Load();
+        return settings;
+    }
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+The first, unlocked read of `settings` has no barrier, so on weaker hardware a thread can see the reference before it sees the fields that `Load()` wrote inside the object. Publish with a release write and read with an acquire read, or let `Lazy<T>` do it.
+
+<Run title="Lazy init, fixed">
+
+```csharp
+var a = new ConfigVolatile();
+var b = new ConfigLazy();
+var results = new System.Collections.Concurrent.ConcurrentBag<Settings>();
+Parallel.For(0, 16, _ => { results.Add(a.Get()); results.Add(b.Get()); });
+Console.WriteLine($"distinct Settings objects created: {results.Distinct().Count()}");
+Console.WriteLine($"Load called: {Settings.Loads}");
+
+class Settings
+{
+    public static int Loads;
+    public readonly string Name;
+    public Settings(string name) { Name = name; Interlocked.Increment(ref Loads); }
+}
+
+class ConfigVolatile
+{
+    private Settings? settings;
+    private readonly Lock gate = new();
+    public Settings Get()
+    {
+        var s = Volatile.Read(ref settings);
+        if (s != null) return s;
+        lock (gate)
+        {
+            s = settings;
+            if (s == null) { s = new Settings("volatile"); Volatile.Write(ref settings, s); }
+            return s;
+        }
+    }
+}
+
+class ConfigLazy
+{
+    private readonly Lazy<Settings> settings = new(() => new Settings("lazy"));   // thread-safe by default
+    public Settings Get() => settings.Value;
+}
+```
+
+```text
+distinct Settings objects created: 2
+Load called: 2
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A lock you can await
+
+You can't `await` inside a `lock` block (the compiler forbids it, because the continuation might run on another thread, which doesn't own the lock). Use `SemaphoreSlim(1, 1)` as an async lock to protect a counter that's updated around an `await`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="SemaphoreSlim as an async lock">
+
+```csharp
+var gate = new SemaphoreSlim(1, 1);
+int balance = 0;
+
+await Task.WhenAll(Enumerable.Range(0, 50).Select(async _ =>
+{
+    await gate.WaitAsync();
+    try
+    {
+        int read = balance;
+        await Task.Yield();                // other work interleaves here
+        balance = read + 10;
+    }
+    finally { gate.Release(); }
+}));
+
+Console.WriteLine($"balance = {balance} (expected 500)");
+```
+
+```text
+balance = 500 (expected 500)
+```
+
+</Run>
+
+Without the semaphore, the read before the `await` and the write after it would race exactly like program 1, and the balance would come out short.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Which outcomes are possible?
+
+Two threads run at once. `x` and `y` start at 0 and are plain fields.
+
+```csharp
+// Thread A           // Thread B
+x = 1;                y = 1;
+int r1 = y;           int r2 = x;
+```
+
+Can you end with `r1 == 0 && r2 == 0`? What would you change to rule it out?
+
+<details>
+<summary>Show the answer</summary>
+
+Yes, even on x64. This is exactly the store-then-load reordering that x86 allows: each core's store sits in its store buffer while its load goes ahead and reads the other variable's old value from memory. Both threads read 0.
+
+`Volatile.Write` and `Volatile.Read` don't fix this particular case, because release-then-acquire still lets a store move after a later load. You need a full barrier between the store and the load: `Interlocked.Exchange(ref x, 1)` instead of `x = 1`, a `Thread.MemoryBarrier()` call, or doing both steps inside a `lock`.
+
+</details>
+</div>

@@ -1,0 +1,518 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "How async really works"
+track: k
+module: k9
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Advanced 8 used async and await; this lesson takes them apart. An async method becomes a state machine; await becomes a check, a callback registration and a return; and something decides which thread runs the rest. You'll lower an async method by hand, write a SynchronizationContext, see why async void is dangerous, bridge callback APIs with TaskCompletionSource, and write an awaiter of your own."
+next:
+  href: lessons/memory-model-and-locks/
+  label: "Next: Threads, memory model and locks"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>await, unrolled
+
+<Fig name="k9-async" wide caption="Each await asks the awaiter whether it's already done. If so, the method simply carries on. If not, it saves its state, registers its own MoveNext as the continuation, and returns. When the operation finishes, MoveNext runs again and jumps back to where it left off." />
+
+Three ideas carry this lesson:
+
+1. **`await` is a pattern, not magic.** Anything with a `GetAwaiter()` method whose result has `IsCompleted`, `OnCompleted` and `GetResult` can be awaited. `Task` is just the most common one.
+2. **An async method is an iterator for callbacks.** Like `yield return` (Core 8), the compiler turns it into a state machine. Each `await` that isn't finished yet is a point where `MoveNext` returns and later resumes.
+3. **Someone has to run the rest.** The continuation runs on whatever the awaiter chooses: the captured `SynchronizationContext` (a UI thread), the thread pool, or the thread that completed the operation. Most async bugs are about that choice.
+
+## <span class="sec-tag">The theory</span>Builders, awaiters and contexts
+
+### The pieces
+
+- **The state machine**: a struct (in Release builds) with your locals as fields, a `state` integer and a `MoveNext` method containing your code split at every `await`.
+- **The builder**: `AsyncTaskMethodBuilder<T>` creates the `Task<T>` the caller gets, and completes it with your result or exception. The first time the method truly suspends, the builder boxes the state machine onto the heap so it can outlive the current stack frame.
+- **The awaiter**: `TaskAwaiter`, `ValueTaskAwaiter`, `YieldAwaiter` or your own. It answers "done yet?" and "call this when you are".
+
+### What `var x = await t;` becomes
+
+```csharp
+var awaiter = t.GetAwaiter();
+if (!awaiter.IsCompleted)
+{
+    state = 1;                                   // remember where we are
+    this.awaiter1 = awaiter;                     // keep the awaiter
+    builder.AwaitUnsafeOnCompleted(ref awaiter, ref this);   // "call MoveNext when done"
+    return;                                      // give the thread back
+}
+resume1:                                         // MoveNext jumps here when called again
+var x = awaiter.GetResult();                     // the value, or the exception re-thrown
+```
+
+### Where the continuation runs
+
+When an awaited `Task` completes, its continuation is scheduled on:
+
+1. the `SynchronizationContext` that was current when you awaited, if any (WinForms, WPF, MAUI, Unity's main thread, old ASP.NET), unless you wrote `ConfigureAwait(false)`;
+2. otherwise the current `TaskScheduler` (normally the thread pool);
+3. sometimes inline, on the thread that completed the task, when that's safe.
+
+ASP.NET Core and console apps have no `SynchronizationContext`, so continuations run on the thread pool.
+
+### async void
+
+An `async void` method has no task to return, so exceptions can't be stored in one. They're thrown on the captured `SynchronizationContext`, or if there's none, on the thread pool, where an unhandled exception terminates the process. Callers also can't wait for it to finish. Use it only for event handlers.
+
+<Callout kind="core">
+A synchronously completing async method never allocates its state machine on the heap: the struct runs on the stack and the builder hands back a cached completed <code>Task</code> (for common results like <code>true</code>, <code>0</code> or <code>null</code>) or a new one. That's why <code>ValueTask</code> exists: for methods that usually complete synchronously, it avoids even that <code>Task</code> allocation. When the method does suspend, the runtime boxes the state machine into a single object that also serves as the <code>Task</code> and the continuation, so a typical suspension costs one allocation. .NET 10 is also previewing <em>runtime async</em>, where the JIT itself implements suspension and the compiler stops generating these state machines; the behaviour you see in this lesson stays the same.
+</Callout>
+
+## <span class="sec-tag">The code</span>Async, taken apart
+
+<Run title="1. await on a finished task doesn't suspend">
+
+```csharp
+Console.WriteLine($"start on thread {Environment.CurrentManagedThreadId}");
+
+int a = await Task.FromResult(1);                       // already complete
+Console.WriteLine($"after awaiting a finished task: thread {Environment.CurrentManagedThreadId}, no suspension");
+
+var pending = Task.Delay(50).ContinueWith(_ => 2);
+Console.WriteLine($"awaiting an unfinished task, IsCompleted = {pending.IsCompleted}");
+int b = await pending;
+bool samethread = Environment.CurrentManagedThreadId == 1;
+Console.WriteLine($"resumed on thread 1: {samethread} (no SynchronizationContext, so the rest ran on a pool thread)");
+Console.WriteLine(a + b);
+```
+
+```text
+start on thread 1
+after awaiting a finished task: thread 1, no suspension
+awaiting an unfinished task, IsCompleted = False
+resumed on thread 1: False (no SynchronizationContext, so the rest ran on a pool thread)
+3
+```
+
+</Run>
+
+Awaiting something that's already finished just reads the result and carries on: no callback, no thread switch. When the task wasn't finished, `Main` returned at that `await` and the rest of the method ran later as a continuation, on a thread-pool thread.
+
+<Run title="2. An async method, lowered by hand">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+Console.WriteLine($"friendly: {await AddLaterAsync(2, 3)}");
+Console.WriteLine($"lowered:  {await AddLaterLowered(2, 3)}");
+
+static async Task<int> AddLaterAsync(int a, int b)
+{
+    await Task.Delay(10);
+    return a + b;
+}
+
+// What the compiler generates for AddLaterAsync, simplified but runnable.
+static Task<int> AddLaterLowered(int a, int b)
+{
+    var sm = new AddLaterMachine { a = a, b = b, builder = AsyncTaskMethodBuilder<int>.Create(), state = -1 };
+    sm.builder.Start(ref sm);                       // runs MoveNext until the first real suspension
+    return sm.builder.Task;
+}
+
+struct AddLaterMachine : IAsyncStateMachine
+{
+    public int state;
+    public AsyncTaskMethodBuilder<int> builder;
+    public int a, b;
+    private TaskAwaiter awaiter;
+
+    public void MoveNext()
+    {
+        try
+        {
+            if (state != 0)                          // first time in
+            {
+                awaiter = Task.Delay(10).GetAwaiter();
+                if (!awaiter.IsCompleted)
+                {
+                    state = 0;
+                    builder.AwaitUnsafeOnCompleted(ref awaiter, ref this);   // boxes this struct, schedules MoveNext
+                    return;
+                }
+            }
+            state = -1;                              // resumed (or never suspended)
+            awaiter.GetResult();                     // re-throws if the delay failed
+            builder.SetResult(a + b);
+        }
+        catch (Exception e) { state = -2; builder.SetException(e); }
+    }
+
+    public void SetStateMachine(IAsyncStateMachine machine) => builder.SetStateMachine(machine);
+}
+```
+
+```text
+friendly: 5
+lowered:  5
+```
+
+</Run>
+
+That's the whole trick: a struct whose `MoveNext` contains your code cut at each `await`, a `state` field saying where to resume, and a builder that turns all of it into a `Task`. Exceptions go into the task with `SetException`; that's why an exception in an async method appears at the `await`, not at the call.
+
+<Run title="3. A SynchronizationContext of your own">
+
+```csharp
+using System.Collections.Concurrent;
+
+var ui = new SingleThreadContext("ui-thread");
+ui.Run(async () =>
+{
+    Console.WriteLine($"1. started on {Thread.CurrentThread.Name}");
+    await Task.Delay(20);
+    Console.WriteLine($"2. after await: {Thread.CurrentThread.Name}  (posted back to the context)");
+    await Task.Delay(20).ConfigureAwait(false);
+    Console.WriteLine($"3. after ConfigureAwait(false): {Thread.CurrentThread.Name ?? "a thread-pool thread"}");
+});
+
+sealed class SingleThreadContext(string name) : SynchronizationContext
+{
+    private readonly BlockingCollection<(SendOrPostCallback, object?)> queue = new();
+
+    public override void Post(SendOrPostCallback d, object? state) => queue.Add((d, state));
+
+    public void Run(Func<Task> work)
+    {
+        var thread = new Thread(() =>
+        {
+            SetSynchronizationContext(this);
+            work().ContinueWith(_ => queue.CompleteAdding(), TaskScheduler.Default);
+            foreach (var (callback, state) in queue.GetConsumingEnumerable()) callback(state);   // the "message loop"
+        }) { Name = name };
+        thread.Start();
+        thread.Join();
+    }
+}
+```
+
+```text
+1. started on ui-thread
+2. after await: ui-thread  (posted back to the context)
+3. after ConfigureAwait(false): .NET TP Worker
+```
+
+</Run>
+
+This is a miniature of what WinForms, WPF and Unity do: one thread runs a loop that executes posted callbacks. Because the context was current when the method awaited, the first continuation was `Post`ed back to it and ran on `ui-thread`. `ConfigureAwait(false)` said "don't come back", so the last part ran wherever the timer completed. Library code uses `ConfigureAwait(false)` so it never needs the caller's UI thread.
+
+<Run title="4. The deadlock that .Result causes">
+
+```csharp
+using System.Collections.Concurrent;
+
+var ui = new SingleThreadContext();
+ui.Run(() =>
+{
+    var task = GetAsync();
+    bool finished = task.Wait(TimeSpan.FromSeconds(1));   // like .Result, but gives up after a second
+    Console.WriteLine(finished ? "finished" : "deadlocked: the UI thread waits for the task, the task waits for the UI thread");
+});
+Console.WriteLine("(a real .Result would have waited forever)");
+
+static async Task<int> GetAsync()
+{
+    await Task.Delay(10);              // the continuation must be posted back to the busy UI thread
+    return 42;
+}
+
+sealed class SingleThreadContext : SynchronizationContext
+{
+    private readonly BlockingCollection<(SendOrPostCallback, object?)> queue = new();
+    public override void Post(SendOrPostCallback d, object? state) => queue.Add((d, state));
+    public void Run(Action work)
+    {
+        var t = new Thread(() =>
+        {
+            SetSynchronizationContext(this);
+            work();                              // blocks this thread, so nothing in the queue ever runs
+            queue.CompleteAdding();
+        });
+        t.Start();
+        t.Join();
+    }
+}
+```
+
+```text
+deadlocked: the UI thread waits for the task, the task waits for the UI thread
+(a real .Result would have waited forever)
+```
+
+</Run>
+
+The classic deadlock in two lines: `GetAsync`'s continuation was posted to the single UI thread, and the UI thread is stuck in `Wait`, waiting for `GetAsync`. Neither can move. `await` instead of `.Result` (async all the way down) or `ConfigureAwait(false)` inside the library both break the cycle.
+
+<Run title="5. Bridging a callback API with TaskCompletionSource">
+
+```csharp
+var sensor = new OldSensor();
+double reading = await ReadAsync(sensor, "temperature");
+Console.WriteLine($"reading: {reading}");
+
+try { await ReadAsync(sensor, "pressure"); }
+catch (InvalidOperationException e) { Console.WriteLine($"failed: {e.Message}"); }
+
+static Task<double> ReadAsync(OldSensor sensor, string channel)
+{
+    var tcs = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+    sensor.BeginRead(channel,
+        onDone: value => tcs.SetResult(value),
+        onError: message => tcs.SetException(new InvalidOperationException(message)));
+    return tcs.Task;                                  // a task with no thread and no state machine behind it
+}
+
+class OldSensor   // an old-style API with callbacks
+{
+    public void BeginRead(string channel, Action<double> onDone, Action<string> onError) =>
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Thread.Sleep(20);
+            if (channel == "temperature") onDone(21.5);
+            else onError($"no {channel} channel");
+        });
+}
+```
+
+```text
+reading: 21.5
+failed: no pressure channel
+```
+
+</Run>
+
+A `TaskCompletionSource` is a task you complete yourself. It's how timers, sockets and every callback-based API become awaitable. `RunContinuationsAsynchronously` stops the awaiting code from running inline inside the sensor's callback thread, a common source of surprising deadlocks.
+
+## <span class="sec-tag">The project</span>Write an awaiter by hand
+
+You can make anything awaitable by giving it a `GetAwaiter` method, even as an extension. This project makes `TimeSpan` awaitable (`await TimeSpan.FromMilliseconds(50)`), builds the awaiter on a `System.Threading.Timer` with no `Task` underneath, and then makes a game-style "wait for the next frame" awaitable driven by a manual frame loop.
+
+<Run title="6. Custom awaiters">
+
+```csharp
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+var sw = Stopwatch.StartNew();
+await TimeSpan.FromMilliseconds(60);
+Console.WriteLine($"awaited a TimeSpan: at least 60 ms passed: {sw.ElapsedMilliseconds >= 55}");
+
+var frames = new FrameLoop();
+var routine = Blink(frames);
+for (int f = 1; f <= 6 && !routine.IsCompleted; f++)
+{
+    Console.WriteLine($"-- frame {f}");
+    frames.Tick();                                     // the "engine" runs one frame
+}
+await routine;
+
+static async Task Blink(FrameLoop frames)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        Console.WriteLine("   light on");
+        await frames.NextFrame();
+        Console.WriteLine("   light off");
+        await frames.NextFrame();
+    }
+}
+
+static class TimeSpanAwaiterExtensions
+{
+    public static TimerAwaiter GetAwaiter(this TimeSpan delay) => new(delay);
+}
+
+sealed class TimerAwaiter(TimeSpan delay) : INotifyCompletion
+{
+    private Timer? timer;
+    public bool IsCompleted => delay <= TimeSpan.Zero;
+    public void OnCompleted(Action continuation) =>
+        timer = new Timer(_ => { timer?.Dispose(); continuation(); }, null, delay, Timeout.InfiniteTimeSpan);
+    public void GetResult() { }
+}
+
+sealed class FrameLoop
+{
+    private readonly List<Action> waiting = new();
+    public FrameAwaiter NextFrame() => new(this);
+    public void Register(Action continuation) => waiting.Add(continuation);
+    public void Tick()
+    {
+        var now = waiting.ToArray();                     // continuations queued for this frame
+        waiting.Clear();
+        foreach (var c in now) c();                      // resumes each waiting method, on this thread
+    }
+}
+
+readonly struct FrameAwaiter(FrameLoop loop) : INotifyCompletion
+{
+    public FrameAwaiter GetAwaiter() => this;
+    public bool IsCompleted => false;                    // always wait for the next frame
+    public void OnCompleted(Action continuation) => loop.Register(continuation);
+    public void GetResult() { }
+}
+```
+
+```text
+awaited a TimeSpan: at least 60 ms passed: True
+   light on
+-- frame 1
+   light off
+-- frame 2
+   light on
+-- frame 3
+   light off
+-- frame 4
+   light on
+-- frame 5
+   light off
+-- frame 6
+```
+
+</Run>
+
+The `FrameAwaiter` never touches a thread: `OnCompleted` stores the continuation, and the frame loop calls it on the next `Tick`. That's exactly how Unity's `await Awaitable.NextFrameAsync()` works (Applied 3), and it's why async methods in a game can wait across frames without any threads at all.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does a type need to be awaitable?", o:["To inherit from Task","A GetAwaiter() method returning something with IsCompleted, OnCompleted and GetResult","To be marked async","An interface called IAwaitable"], a:1, w:"It's a pattern the compiler looks for; GetAwaiter can even be an extension method."},
+{q:"What happens at an await when the task is already complete?", o:["The method still suspends","It reads the result and carries on synchronously","It throws","It starts a new thread"], a:1, w:"No continuation is registered and no thread switch happens."},
+{q:"Where does code after await run in a WPF button handler?", o:["A random thread-pool thread","Back on the UI thread, through the captured SynchronizationContext","The GPU","The thread that completed the task, always"], a:1, w:"Unless ConfigureAwait(false) is used."},
+{q:"Why can .Result deadlock in a UI app?", o:["Tasks are single-use","The UI thread blocks waiting for a task whose continuation needs that same UI thread","Result is obsolete","It doesn't"], a:1, w:"Await instead, or use ConfigureAwait(false) in library code."},
+{q:"What is TaskCompletionSource for?", o:["Running code on a background thread","Creating a Task you complete yourself, to wrap callback-based or event-based APIs","Cancelling tasks","Making tasks faster"], a:1, w:"The task has no thread behind it; it completes when you call SetResult or SetException."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Await a process exit
+
+Write `WaitForExitAsync`-style code for any event: turn an `event Action<int>? Finished` on a worker class into a `Task<int>` with `TaskCompletionSource`, unsubscribing once it fires.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Event to Task">
+
+```csharp
+var worker = new Worker();
+var finished = WhenFinished(worker);
+worker.Start();
+Console.WriteLine($"worker finished with code {await finished}");
+Console.WriteLine($"handlers left on the event: {worker.HandlerCount}");
+
+static Task<int> WhenFinished(Worker w)
+{
+    var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    Action<int>? handler = null;
+    handler = code => { w.Finished -= handler; tcs.TrySetResult(code); };
+    w.Finished += handler;
+    return tcs.Task;
+}
+
+class Worker
+{
+    public event Action<int>? Finished;
+    public int HandlerCount => Finished?.GetInvocationList().Length ?? 0;
+    public void Start() => ThreadPool.QueueUserWorkItem(_ => { Thread.Sleep(20); Finished?.Invoke(0); });
+}
+```
+
+```text
+worker finished with code 0
+handlers left on the event: 0
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Catch async void
+
+Show that an exception from an `async void` method goes to the `SynchronizationContext`, by installing one that catches and reports it instead of crashing.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="async void exceptions">
+
+```csharp
+var ctx = new ReportingContext();
+SynchronizationContext.SetSynchronizationContext(ctx);
+
+FireAndForget();                                       // returns at its first await; caller can't catch anything
+Console.WriteLine("caller carried on, unaware");
+ctx.RunPending();
+
+static async void FireAndForget()
+{
+    await Task.Yield();
+    throw new InvalidOperationException("boom inside async void");
+}
+
+sealed class ReportingContext : SynchronizationContext
+{
+    private readonly Queue<(SendOrPostCallback, object?)> pending = new();
+    public override void Post(SendOrPostCallback d, object? state) { lock (pending) pending.Enqueue((d, state)); }
+    public void RunPending()
+    {
+        while (true)
+        {
+            (SendOrPostCallback d, object? s) item;
+            lock (pending) { if (pending.Count == 0) return; item = pending.Dequeue(); }
+            try { item.d(item.s); }
+            catch (Exception e) { Console.WriteLine($"context caught: {e.Message}"); }
+        }
+    }
+}
+```
+
+```text
+caller carried on, unaware
+context caught: boom inside async void
+```
+
+</Run>
+
+The exception never reached the caller: it was posted to the context, which is the only place that can see it. Without a context, it would have been thrown on the thread pool and terminated the process. UI frameworks route these into their own unhandled-exception events.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Count the allocations
+
+Which of these allocate when called, and roughly how many objects?
+
+```csharp
+async Task<int> A() => 42;
+async Task<int> B() { await Task.Yield(); return 42; }
+async ValueTask<int> C() => 42;
+Task<int> D() => Task.FromResult(42);
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- `A`: completes synchronously, so the state machine stays on the stack. The builder still needs a `Task<int>` for 42; small integers in a fixed range (-1 to 8) and `true`/`false` come from a cache, others are a new task. 42 allocates one `Task<int>`.
+- `B`: truly suspends at `Task.Yield()`, so the state machine is boxed onto the heap (one object that is also the returned task), plus small bits for the scheduling.
+- `C`: completes synchronously with a `ValueTask<int>` wrapping the value directly: zero allocations.
+- `D`: no state machine at all; `Task.FromResult(42)` allocates one task.
+
+Measure with `GC.GetAllocatedBytesForCurrentThread()` as in Core 3 to confirm.
+
+</details>
+</div>

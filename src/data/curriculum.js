@@ -60,8 +60,8 @@ export const T = [
 ['k6','Finalization and object lifetime','x','The finalization queue, resurrection, weak references, GC.KeepAlive, why Dispose exists','Prove an object lives longer than you think','finalization-and-lifetime','Advanced 7'],
 ['k7','The type system in the runtime','x','Method tables, virtual dispatch, interface dispatch, how generics are shared for reference types and specialised for value types','Measure virtual vs interface vs direct calls','runtime-type-system','Types 8'],
 ['k8','What the compiler writes for you','x','How foreach, using, lambdas, closures, iterators, records and string interpolation are lowered into plainer C#','Decompile your own code and explain every generated member','compiler-lowering','Advanced 3'],
-['k9','How async really works','x','The async state machine, awaiters, SynchronizationContext, continuations and the thread pool, why async void is dangerous','Write an awaiter by hand',null,'Advanced 8'],
-['k10','Threads, memory model and locks','x','Managed vs OS threads, how the thread pool grows, volatile and memory barriers, how lock works, the Lock type','Break a lock-free counter, then fix it',null,'Advanced 9'],
+['k9','How async really works','x','The async state machine, awaiters, SynchronizationContext, continuations and the thread pool, why async void is dangerous','Write an awaiter by hand','how-async-works','Advanced 8'],
+['k10','Threads, memory model and locks','x','Managed vs OS threads, how the thread pool grows, volatile and memory barriers, how lock works, the Lock type','Break a lock-free counter, then fix it','memory-model-and-locks','Advanced 9'],
 ['k11','Assemblies, loading and trimming','x','How assemblies are found and loaded, AssemblyLoadContext, versioning, single-file apps, trimming and AOT compatibility','A plugin host that loads and unloads plugins',null,'Core 4'],
 ['k12','Measuring performance','x','BenchmarkDotNet, dotnet-counters and dotnet-trace, PerfView, allocation profiling, reading a flame graph','Find and fix the slow part of a real program',null,'Core 5']]},
 
