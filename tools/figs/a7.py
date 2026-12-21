@@ -1,0 +1,12 @@
+from svg import Fig
+f = Fig(880, 280)
+f.text(20, 28, 'The GC frees memory. Files, sockets and locks need you to let go on time', size=14, weight=700, mono=False)
+f.rect(24, 56, 390, 170, fill='a', stroke='a', op=.1)
+f.text(40, 80, 'using var file = File.CreateText(p);', size=12)
+f.lines(40, 110, ['file.WriteLine("a");', 'file.WriteLine("b");', 'if (bad) throw ...;'], size=12)
+f.text(40, 204, '} // file.Dispose() runs here, always', size=12, fill='vio')
+f.rect(470, 56, 386, 170, fill='o', stroke='o', op=.1)
+f.text(486, 80, 'without Dispose', size=12.5, weight=700)
+f.lines(486, 108, ['the handle stays open until a', 'finalizer runs, at some unknown', 'later time, or never', '', 'other code: "file in use"'], size=12)
+f.text(24, 256, 'Dispose releases the resource now. A using block calls it on every way out, exceptions included.', size=12)
+f.save('a7-resources')

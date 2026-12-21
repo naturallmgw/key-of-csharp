@@ -1,0 +1,497 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Extension methods and fluent APIs"
+track: a
+module: a5
+meta: about 45 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Extension methods let you add methods to types you don't own, like string or IEnumerable<T>, and call them with a dot as if they'd always been there. All of LINQ is built this way. You'll write your own, meet C# 14's extension members (extension properties and static extensions), write LINQ operators of your own, and build a fluent builder that reads like a sentence."
+next:
+  href: lessons/collections-in-depth/
+  label: "Next: Collections in depth"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Nice syntax for a static call
+
+<Fig name="a5-extensions" wide caption="An extension method is an ordinary static method. The this keyword on its first parameter lets callers write it after a dot, and the compiler rewrites the call." />
+
+Three ideas carry this lesson:
+
+1. **Extensions add nothing to the type.** They're static methods in a static class. The string type is unchanged; the compiler just lets you write `text.WordCount()` instead of `TextExtensions.WordCount(text)`.
+2. **They make code read in the order it runs.** `orders.Where(...).OrderBy(...).Take(5)` reads left to right; nested static calls read inside out.
+3. **Use them for genuinely general helpers.** A method that only makes sense for one class belongs in that class. Extensions shine for interfaces (`IEnumerable<T>`), types you don't own, and enums.
+
+## <span class="sec-tag">The theory</span>Writing extensions
+
+### Classic extension methods
+
+```csharp
+public static class TextExtensions
+{
+    public static int WordCount(this string text) =>
+        text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+}
+// "the quick fox".WordCount()  ==  TextExtensions.WordCount("the quick fox")
+```
+
+Rules: the class must be static and not nested; the first parameter has `this`; callers must import the class's namespace. If the type has an instance method with the same signature, the instance method always wins, silently.
+
+### Extension members (C# 14)
+
+C# 14 adds an `extension` block. Inside it you can write extension *properties*, and *static* extensions that appear on the type itself:
+
+```csharp
+public static class TextExtensions
+{
+    extension(string text)                          // instance extensions on string
+    {
+        public int WordCount => text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        public bool IsBlank() => string.IsNullOrWhiteSpace(text);
+    }
+
+    extension(string)                               // static extensions: string.Banner(...)
+    {
+        public static string Banner(string title) => $"== {title} ==";
+    }
+}
+```
+
+The old `this` syntax still works and compiles to the same thing for methods. Use whichever you like; new code that wants properties needs the new form.
+
+### Extending interfaces and generics
+
+`public static T Second<T>(this IEnumerable<T> source)` works on every list, array, set and query. Constraints work too: `where T : INumber<T>` gives you a `Sum`-like method for any numeric type.
+
+### Null and extensions
+
+An extension method can be called on a null reference; `text` is just a parameter, so it's null inside the method. That allows `IsNullOrBlank()`-style helpers, but it also means you must check for null yourself where it matters.
+
+<Callout kind="core">
+An extension method compiles to a static method with an <code>[Extension]</code> attribute on it and on its class. At the call site the compiler emits a plain <code>call TextExtensions::WordCount(string)</code>: no virtual dispatch, no wrapper, no cost beyond any static call. This is also why extensions can't be overridden and can't use polymorphism: the method is picked at compile time from the variable's static type. Declare <code>IEnumerable&lt;int&gt; xs = list;</code> and <code>xs.First()</code> binds to the extension even if <code>List</code> had its own <code>First</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Extensions at work
+
+<Run title="1. First extension methods">
+
+```csharp
+Console.WriteLine("the quick brown fox".WordCount());
+Console.WriteLine("   ".IsBlank());
+Console.WriteLine("Hello".Reverse2());
+Console.WriteLine(42.Clamp(0, 10));
+Console.WriteLine(TextExtensions.WordCount("called the long way"));   // the same method
+
+string? missing = null;
+Console.WriteLine(missing.OrIfEmpty("(none)"));                     // works on null
+
+static class TextExtensions
+{
+    public static int WordCount(this string text) => text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+    public static bool IsBlank(this string text) => string.IsNullOrWhiteSpace(text);
+    public static string Reverse2(this string text) => new(text.Reverse().ToArray());
+    public static string OrIfEmpty(this string? text, string fallback) => string.IsNullOrEmpty(text) ? fallback : text;
+}
+
+static class NumberExtensions
+{
+    public static int Clamp(this int value, int min, int max) => Math.Min(Math.Max(value, min), max);
+}
+```
+
+```text
+4
+True
+olleH
+10
+4
+(none)
+```
+
+</Run>
+
+<Run title="2. C# 14 extension members">
+
+```csharp
+var title = "extension members are new in C# 14";
+Console.WriteLine(title.WordCount);                 // an extension property
+Console.WriteLine(title.Shout());
+Console.WriteLine(string.Banner("Report"));         // a static extension on string itself
+Console.WriteLine($"19 Dec 2026 is a weekend: {new DateOnly(2026, 12, 19).IsWeekend}");
+
+var temps = new List<double> { 21.5, 19.0, 24.25 };
+Console.WriteLine($"average {temps.Mean:0.00}, empty? {temps.IsEmpty}");
+
+static class Extensions
+{
+    extension(string text)
+    {
+        public int WordCount => text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        public string Shout() => text.ToUpperInvariant() + "!";
+    }
+
+    extension(string)
+    {
+        public static string Banner(string heading) => $"== {heading} ==";
+    }
+
+    extension(DateOnly day)
+    {
+        public bool IsWeekend => day.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday;
+    }
+
+    extension<T>(IReadOnlyCollection<T> items)
+    {
+        public bool IsEmpty => items.Count == 0;
+    }
+
+    extension(IEnumerable<double> values)
+    {
+        public double Mean => values.Average();
+    }
+}
+```
+
+```text
+7
+EXTENSION MEMBERS ARE NEW IN C# 14!
+== Report ==
+19 Dec 2026 is a weekend: True
+average 21.58, empty? False
+```
+
+</Run>
+
+<Run title="3. Extending an enum">
+
+```csharp
+foreach (var s in Enum.GetValues<Suit>())
+    Console.WriteLine($"{s,-8} {s.Symbol()} {(s.IsRed() ? "red" : "black")}");
+
+enum Suit { Clubs, Diamonds, Hearts, Spades }
+
+static class SuitExtensions
+{
+    public static char Symbol(this Suit s) => s switch
+    {
+        Suit.Clubs => '♣', Suit.Diamonds => '♦', Suit.Hearts => '♥', _ => '♠',
+    };
+    public static bool IsRed(this Suit s) => s is Suit.Diamonds or Suit.Hearts;
+}
+```
+
+```text
+Clubs    ♣ black
+Diamonds ♦ red
+Hearts   ♥ red
+Spades   ♠ black
+```
+
+</Run>
+
+Enums can't have methods of their own, so extensions are the standard way to attach behaviour to them.
+
+<Run title="4. Your own LINQ operators">
+
+```csharp
+int[] numbers = [1, 2, 3, 4, 5, 6, 7];
+
+Console.WriteLine(string.Join(" ", numbers.WhereNot(n => n % 3 == 0)));
+Console.WriteLine(string.Join(" | ", numbers.Batch(3).Select(b => string.Join(",", b))));
+Console.WriteLine(string.Join(" ", numbers.Shuffle(new Random(1))));
+Console.WriteLine(string.Join(" ", numbers.Pairwise((a, b) => b - a)));
+Console.WriteLine(string.Join(" ", "abcdef".Every(2)));
+
+static class MyLinq
+{
+    public static IEnumerable<T> WhereNot<T>(this IEnumerable<T> source, Func<T, bool> test) =>
+        source.Where(x => !test(x));
+
+    public static IEnumerable<List<T>> Batch<T>(this IEnumerable<T> source, int size)
+    {
+        var batch = new List<T>(size);
+        foreach (var item in source)
+        {
+            batch.Add(item);
+            if (batch.Count == size) { yield return batch; batch = new List<T>(size); }
+        }
+        if (batch.Count > 0) yield return batch;
+    }
+
+    public static IEnumerable<T> Shuffle<T>(this IEnumerable<T> source, Random rng)
+    {
+        var items = source.ToArray();
+        for (int i = items.Length - 1; i > 0; i--)       // Fisher-Yates
+        {
+            int j = rng.Next(i + 1);
+            (items[i], items[j]) = (items[j], items[i]);
+        }
+        return items;
+    }
+
+    public static IEnumerable<R> Pairwise<T, R>(this IEnumerable<T> source, Func<T, T, R> combine)
+    {
+        using var e = source.GetEnumerator();
+        if (!e.MoveNext()) yield break;
+        var previous = e.Current;
+        while (e.MoveNext()) { yield return combine(previous, e.Current); previous = e.Current; }
+    }
+
+    public static IEnumerable<T> Every<T>(this IEnumerable<T> source, int step) =>
+        source.Where((_, index) => index % step == 0);
+}
+```
+
+```text
+1 2 4 5 7
+1,2,3 | 4,5,6 | 7
+5 6 7 4 3 1 2
+1 1 1 1 1 1
+a c e
+```
+
+</Run>
+
+<Run title="5. Generic math in an extension">
+
+```csharp
+using System.Numerics;
+
+int[] ints = [3, 1, 4, 1, 5];
+double[] doubles = [2.5, 0.5, 1.0];
+decimal[] prices = [9.99m, 0.01m];
+
+Console.WriteLine($"{ints.Total()} {doubles.Total()} {prices.Total()}");
+Console.WriteLine($"{ints.SumOfSquares()} {doubles.SumOfSquares()}");
+
+static class MathExtensions
+{
+    public static T Total<T>(this IEnumerable<T> values) where T : INumber<T>
+    {
+        T sum = T.Zero;
+        foreach (var v in values) sum += v;
+        return sum;
+    }
+
+    public static T SumOfSquares<T>(this IEnumerable<T> values) where T : INumber<T> =>
+        values.Aggregate(T.Zero, (acc, v) => acc + v * v);
+}
+```
+
+```text
+14 4 10.00
+52 7.5
+```
+
+</Run>
+
+<Run title="6. Instance methods win">
+
+```csharp
+var box = new Box();
+box.Describe();                       // the instance method
+((IThing)box).Describe();             // static type IThing: the extension is chosen
+Helpers.Describe(box);                // calling the extension directly
+
+interface IThing { }
+class Box : IThing { public void Describe() => Console.WriteLine("Box's own Describe"); }
+
+static class Helpers
+{
+    public static void Describe(this IThing thing) => Console.WriteLine("extension Describe");
+}
+```
+
+```text
+Box's own Describe
+extension Describe
+extension Describe
+```
+
+</Run>
+
+The choice is made at compile time from the static type. That makes extensions predictable, but it also means an extension can quietly stop being called if the type later adds an instance method with the same name.
+
+## <span class="sec-tag">The project</span>A fluent HTTP request builder
+
+Fluent APIs return `this` (or a new object) from every method so calls chain into something that reads like a sentence. Extension methods let you add new steps to the chain without touching the builder.
+
+<Run title="7. Fluent builder">
+
+```csharp
+var request = Request.Get("https://api.example.com/games")
+    .WithQuery("genre", "roguelike")
+    .WithQuery("sort", "rating")
+    .WithHeader("Accept", "application/json")
+    .WithBearer("abc123")                       // an extension step
+    .TimeoutAfter(TimeSpan.FromSeconds(5));
+
+Console.WriteLine(request);
+
+var post = Request.Post("https://api.example.com/scores")
+    .WithJsonBody("""{"player":"ana","score":9800}""")
+    .Retries(3);
+Console.WriteLine(post);
+
+class Request
+{
+    private readonly string method, url;
+    private readonly List<(string Key, string Value)> query = [];
+    private readonly Dictionary<string, string> headers = [];
+    private string? body;
+    private TimeSpan timeout = TimeSpan.FromSeconds(30);
+    private int retries;
+
+    private Request(string method, string url) { this.method = method; this.url = url; }
+    public static Request Get(string url) => new("GET", url);
+    public static Request Post(string url) => new("POST", url);
+
+    public Request WithQuery(string key, string value) { query.Add((key, value)); return this; }
+    public Request WithHeader(string name, string value) { headers[name] = value; return this; }
+    public Request WithBody(string content) { body = content; return this; }
+    public Request TimeoutAfter(TimeSpan t) { timeout = t; return this; }
+    public Request Retries(int n) { retries = n; return this; }
+
+    public override string ToString()
+    {
+        var qs = query.Count == 0 ? "" : "?" + string.Join("&", query.Select(q => $"{q.Key}={Uri.EscapeDataString(q.Value)}"));
+        var lines = new List<string> { $"{method} {url}{qs}" };
+        lines.AddRange(headers.Select(h => $"  {h.Key}: {h.Value}"));
+        if (body is not null) lines.Add($"  body: {body}");
+        lines.Add($"  timeout {timeout.TotalSeconds}s, retries {retries}");
+        return string.Join(Environment.NewLine, lines);
+    }
+}
+
+static class RequestExtensions
+{
+    public static Request WithBearer(this Request r, string token) => r.WithHeader("Authorization", $"Bearer {token}");
+    public static Request WithJsonBody(this Request r, string json) => r.WithHeader("Content-Type", "application/json").WithBody(json);
+}
+```
+
+```text
+GET https://api.example.com/games?genre=roguelike&sort=rating
+  Accept: application/json
+  Authorization: Bearer abc123
+  timeout 5s, retries 0
+POST https://api.example.com/scores
+  Content-Type: application/json
+  body: {"player":"ana","score":9800}
+  timeout 30s, retries 3
+```
+
+</Run>
+
+`WithBearer` and `WithJsonBody` are built entirely from the builder's public steps, so they belong outside it. That's how ASP.NET Core's `builder.Services.AddX()` methods work: every library adds its own extension to the same builder.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What makes a static method an extension method?", o:["The extension keyword on the class","this on its first parameter, in a static non-nested class","An [Extension] attribute you add by hand","Being in the same namespace as the type"], a:1, w:"With classic syntax, this on the first parameter is the marker. C# 14 also allows an extension block."},
+{q:"A type has an instance method Print(), and an extension Print() exists for it. Which runs for obj.Print()?", o:["The extension","The instance method","A compile error for ambiguity","Whichever was declared last"], a:1, w:"Instance methods always win. The extension is only considered when no applicable instance method exists."},
+{q:"Can an extension method read a private field of the type it extends?", o:["Yes","No, it's an ordinary static method outside the type","Only in the same assembly","Only with C# 14"], a:1, w:"Extensions get no special access. They can only use what any outside code can."},
+{q:"What does C# 14's extension block add that classic extensions can't do?", o:["Faster calls","Extension properties and static extensions on the type","Access to private members","Overriding"], a:1, w:"extension(T x) blocks can declare properties, and extension(T) blocks can add static members."},
+{q:"Why are extension methods a good fit for enums?", o:["Enums are slow","Enums can't declare methods of their own","Enums need boxing otherwise","They aren't"], a:1, w:"An enum type can't contain methods, so behaviour is attached with extensions."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>String helpers
+
+Write extensions `Truncate(int max)` (adds "..." when cut), `ToTitleCase()` (first letter of each word upper case) and a C# 14 extension property `Initials` that returns "AL" for "Ada Lovelace".
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="String helpers">
+
+```csharp
+Console.WriteLine("A very long sentence that keeps going".Truncate(15));
+Console.WriteLine("short".Truncate(15));
+Console.WriteLine("the key of c sharp".ToTitleCase());
+Console.WriteLine("Ada Lovelace".Initials);
+
+static class StringHelpers
+{
+    public static string Truncate(this string s, int max) => s.Length <= max ? s : s[..(max - 3)] + "...";
+
+    public static string ToTitleCase(this string s) =>
+        string.Join(' ', s.Split(' ').Select(w => w.Length == 0 ? w : char.ToUpperInvariant(w[0]) + w[1..]));
+
+    extension(string name)
+    {
+        public string Initials => string.Concat(name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(w => char.ToUpperInvariant(w[0])));
+    }
+}
+```
+
+```text
+A very long ...
+short
+The Key Of C Sharp
+AL
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>DistinctBy, your own way
+
+Write `MyDistinctBy<T, K>(Func<T, K> key)` that keeps the first item for each key, lazily. Test it on people with duplicate emails.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="MyDistinctBy">
+
+```csharp
+var people = new[] { ("Ana", "ana@x.org"), ("Ana B", "ANA@x.org"), ("Ben", "ben@x.org"), ("Cy", "cy@x.org") };
+foreach (var p in people.MyDistinctBy(p => p.Item2.ToLowerInvariant())) Console.WriteLine(p.Item1);
+
+static class MyLinq
+{
+    public static IEnumerable<T> MyDistinctBy<T, K>(this IEnumerable<T> source, Func<T, K> key)
+    {
+        var seen = new HashSet<K>();
+        foreach (var item in source)
+            if (seen.Add(key(item))) yield return item;     // Add returns false for a repeat
+    }
+}
+```
+
+```text
+Ana
+Ben
+Cy
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>When not to
+
+For each, say whether an extension method is a good idea: (a) `ToJson()` on `object`, (b) `IsValidEmail()` on `string`, (c) `CalculateTax()` on your own `Invoice` class, (d) `Between(min, max)` on `IComparable<T>`.
+
+<details>
+<summary>Show the answer</summary>
+
+- (a) Risky. An extension on `object` shows up in IntelliSense on every value in the program. Prefer `JsonSerializer.Serialize(x)` or an extension on a narrower type.
+- (b) Reasonable if it lives in a namespace that only code dealing with user input imports; otherwise it clutters every string.
+- (c) No. You own `Invoice`, so put `CalculateTax` in it (or in a tax service that takes an invoice). Extensions are for types you can't or shouldn't change.
+- (d) Good: general, small, works for every comparable type, and reads well: `age.Between(18, 65)`.
+
+</details>
+</div>

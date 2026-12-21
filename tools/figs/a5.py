@@ -1,0 +1,13 @@
+from svg import Fig
+f = Fig(880, 260)
+f.text(20, 28, 'An extension method is a static method the compiler lets you call with a dot', size=14, weight=700, mono=False)
+f.rect(24, 60, 400, 120, fill='a', stroke='a', op=.1)
+f.text(40, 84, 'you write', size=12.5, weight=700)
+f.lines(40, 110, ['"hello world".WordCount()', '', 'numbers.Batch(3)'], size=12.5)
+f.rect(456, 60, 400, 120, fill='o', stroke='o', op=.1)
+f.text(472, 84, 'the compiler calls', size=12.5, weight=700)
+f.lines(472, 110, ['TextExtensions.WordCount("hello world")', '', 'MyLinq.Batch(numbers, 3)'], size=12.5)
+f.arrow(426, 120, 454, 120)
+f.text(24, 214, 'Found only when its namespace is imported. A real instance method with the same name always wins.', size=12)
+f.text(24, 238, 'It can only use the public members of the type it extends: no secret access to private fields.', size=12)
+f.save('a5-extensions')

@@ -1,0 +1,467 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Resource management"
+track: a
+module: a7
+meta: about 45 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "The garbage collector looks after memory, but not after files, network connections, database connections or locks. Those must be released on time, every time, including when an exception is thrown. You'll learn IDisposable, using statements and declarations, IAsyncDisposable, the dispose pattern, SafeHandle, and a first look at finalizers, and build a logger that always closes its file."
+next:
+  href: lessons/value-reference/
+  label: "Next: Value types, reference types and boxing"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Let go on time
+
+<Fig name="a7-resources" wide caption="Memory comes back whenever the garbage collector gets round to it. An open file or connection should come back the moment you're done, and a using block guarantees that on every way out of the code." />
+
+Three ideas carry this lesson:
+
+1. **Memory is managed; everything else isn't.** The garbage collector frees objects when it likes. A file handle, socket or database connection is a scarce operating-system resource that must be released promptly.
+2. **`IDisposable.Dispose()` means "release it now".** Anything that holds such a resource implements it, and whoever creates the object is responsible for calling it.
+3. **`using` makes it automatic.** A `using` block or declaration calls `Dispose` when the scope ends, whether it ends normally, by `return`, or by an exception.
+
+## <span class="sec-tag">The theory</span>IDisposable, using and finalizers
+
+### The interface
+
+```csharp
+public interface IDisposable { void Dispose(); }
+```
+
+`Dispose` should release the resource, be safe to call more than once, and leave the object unusable (methods called afterwards throw `ObjectDisposedException`).
+
+### using, two ways
+
+```csharp
+using (var reader = new StreamReader(path))     // statement: disposed at the closing brace
+{
+    Console.WriteLine(reader.ReadLine());
+}
+
+using var writer = new StreamWriter(path);       // declaration (C# 8): disposed at the end of the enclosing scope
+writer.WriteLine("hello");
+```
+
+Both compile to `try { ... } finally { writer?.Dispose(); }`. Several `using` declarations in one scope are disposed in reverse order, newest first, which is usually what you want (a writer before the stream underneath it).
+
+### Who owns it?
+
+The rule of thumb: **whoever creates it disposes it**. If a method receives a stream as a parameter, it doesn't own it and shouldn't dispose it. If your class creates and keeps a disposable object in a field, your class owns it, so your class must be disposable too and dispose the field in its own `Dispose`.
+
+### Async disposal
+
+`IAsyncDisposable.DisposeAsync()` lets releasing involve I/O, such as flushing a network stream. Use `await using`. Advanced 8 covers `await`.
+
+### Finalizers, briefly
+
+A finalizer (`~MyClass()`) runs on a special thread some time after the object becomes unreachable, if ever. It's a last-resort safety net for raw operating-system handles, not a substitute for `Dispose`. In modern code you almost never write one: wrap raw handles in a `SafeHandle`, which already has a finalizer, and just dispose that. Core 6 covers finalization in depth.
+
+<Callout kind="core">
+A <code>using</code> on a <em>struct</em> enumerator or <code>ref struct</code> calls <code>Dispose</code> without boxing, and since C# 8 a <code>ref struct</code> can be used in <code>using</code> just by having a public <code>Dispose()</code> method, no interface needed. A class with a finalizer costs more to allocate: it's registered with the GC's finalization queue, and when it becomes unreachable it survives one extra collection so the finalizer can run. Calling <code>GC.SuppressFinalize(this)</code> in <code>Dispose</code> removes it from that queue, which is why the full dispose pattern includes it.
+</Callout>
+
+## <span class="sec-tag">The code</span>Disposal at work
+
+<Run title="1. Dispose runs on every way out">
+
+```csharp
+Work(fail: false);
+try { Work(fail: true); } catch (InvalidOperationException) { Console.WriteLine("caller caught the error"); }
+Console.WriteLine(EarlyReturn());
+
+static void Work(bool fail)
+{
+    using var r = new Resource("A");
+    Console.WriteLine("  working");
+    if (fail) throw new InvalidOperationException("boom");
+    Console.WriteLine("  finished");
+}
+
+static string EarlyReturn()
+{
+    using var r = new Resource("B");
+    return "returned early";                       // Dispose still runs before the caller sees this
+}
+
+class Resource : IDisposable
+{
+    private readonly string name;
+    public Resource(string name) { this.name = name; Console.WriteLine($"open {name}"); }
+    public void Dispose() => Console.WriteLine($"close {name}");
+}
+```
+
+```text
+open A
+  working
+  finished
+close A
+open A
+  working
+close A
+caller caught the error
+open B
+close B
+returned early
+```
+
+</Run>
+
+<Run title="2. What using compiles to, and disposal order">
+
+```csharp
+using (var outer = new Tracker("outer"))
+using (var inner = new Tracker("inner"))
+{
+    Console.WriteLine("  inside both");
+}
+
+Console.WriteLine("by hand:");
+var t = new Tracker("manual");
+try { Console.WriteLine("  using it"); }
+finally { t?.Dispose(); }
+
+class Tracker(string name) : IDisposable
+{
+    public void Dispose() => Console.WriteLine($"dispose {name}");
+}
+```
+
+```text
+  inside both
+dispose inner
+dispose outer
+by hand:
+  using it
+dispose manual
+```
+
+</Run>
+
+<Run title="3. Forgetting to dispose a file">
+
+```csharp
+string path = Path.Combine(Path.GetTempPath(), "koc-locked.txt");
+
+var leaky = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+leaky.WriteByte(65);
+try { File.WriteAllText(path, "second writer"); }
+catch (IOException) { Console.WriteLine("second writer blocked: the first stream is still open"); }
+
+leaky.Dispose();
+File.WriteAllText(path, "second writer");
+Console.WriteLine($"after Dispose: {File.ReadAllText(path)}");
+
+using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)) fs.WriteByte(66);
+Console.WriteLine($"with using, free straight away: {File.ReadAllText(path)}");
+File.Delete(path);
+```
+
+```text
+second writer blocked: the first stream is still open
+after Dispose: second writer
+with using, free straight away: B
+```
+
+</Run>
+
+On Windows the error is "the file is in use by another process". On every system, the bytes written to an undisposed stream may still be sitting in a buffer, never reaching the disk.
+
+<Run title="4. Using a disposed object">
+
+```csharp
+var conn = new FakeConnection();
+conn.Query("SELECT 1");
+conn.Dispose();
+conn.Dispose();                                     // safe to call twice
+try { conn.Query("SELECT 2"); }
+catch (ObjectDisposedException e) { Console.WriteLine($"{e.GetType().Name}: {e.ObjectName}"); }
+
+class FakeConnection : IDisposable
+{
+    private bool disposed;
+    public void Query(string sql)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        Console.WriteLine($"ran {sql}");
+    }
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        Console.WriteLine("connection closed");
+    }
+}
+```
+
+```text
+ran SELECT 1
+connection closed
+ObjectDisposedException: FakeConnection
+```
+
+</Run>
+
+<Run title="5. Owning a disposable field">
+
+```csharp
+using (var report = new ReportWriter(Path.Combine(Path.GetTempPath(), "koc-report.txt")))
+{
+    report.Line("Sales: 120");
+    report.Line("Returns: 4");
+}
+Console.WriteLine(File.ReadAllText(Path.Combine(Path.GetTempPath(), "koc-report.txt")).TrimEnd());
+
+class ReportWriter : IDisposable
+{
+    private readonly StreamWriter writer;                  // we created it, so we own it
+    private bool disposed;
+
+    public ReportWriter(string path) => writer = new StreamWriter(path);
+    public void Line(string text) { ObjectDisposedException.ThrowIf(disposed, this); writer.WriteLine(text); }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        writer.WriteLine("-- end of report --");
+        writer.Dispose();                                  // pass it on
+        Console.WriteLine("report closed");
+    }
+}
+```
+
+```text
+report closed
+Sales: 120
+Returns: 4
+-- end of report --
+```
+
+</Run>
+
+<Run title="6. await using and IAsyncDisposable">
+
+```csharp
+await using (var upload = new Upload("photo.jpg"))
+{
+    await upload.SendChunkAsync(1);
+    await upload.SendChunkAsync(2);
+}
+Console.WriteLine("done");
+
+class Upload(string name) : IAsyncDisposable
+{
+    public async Task SendChunkAsync(int n) { await Task.Delay(10); Console.WriteLine($"sent chunk {n} of {name}"); }
+    public async ValueTask DisposeAsync()
+    {
+        await Task.Delay(10);                              // e.g. flush and tell the server we're finished
+        Console.WriteLine($"upload of {name} finalised");
+    }
+}
+```
+
+```text
+sent chunk 1 of photo.jpg
+sent chunk 2 of photo.jpg
+upload of photo.jpg finalised
+done
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A file logger that always closes its file
+
+A logger that buffers lines for speed, flushes them on `Dispose`, refuses to be used after disposal, and implements the full dispose pattern so a subclass can add its own resources. The test at the end proves the file is complete and unlocked even when the work in between throws.
+
+<Run title="7. FileLogger">
+
+```csharp
+string path = Path.Combine(Path.GetTempPath(), "koc-app.log");
+File.Delete(path);
+
+try
+{
+    using var log = new FileLogger(path);
+    log.Info("starting");
+    log.Info("loading 3 levels");
+    throw new InvalidDataException("level 2 is corrupt");
+}
+catch (InvalidDataException e) { Console.WriteLine($"crashed: {e.Message}"); }
+
+Console.WriteLine("log file afterwards:");
+foreach (var line in File.ReadLines(path)) Console.WriteLine($"  {line}");
+File.AppendAllText(path, "and the file is free to open again\n");
+Console.WriteLine($"lines now: {File.ReadAllLines(path).Length}");
+File.Delete(path);
+
+class FileLogger : IDisposable
+{
+    private StreamWriter? writer;
+    private int count;
+
+    public FileLogger(string path) => writer = new StreamWriter(path, append: true) { AutoFlush = false };
+
+    public void Info(string message)
+    {
+        ObjectDisposedException.ThrowIf(writer is null, this);
+        writer.WriteLine($"{++count:000} INFO {message}");
+    }
+
+    public void Dispose()
+    {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (writer is null) return;
+        if (disposing)
+        {
+            writer.WriteLine($"{++count:000} INFO logger closed cleanly");
+            writer.Dispose();                              // flushes the buffer, closes the file
+        }
+        writer = null;
+    }
+}
+```
+
+```text
+crashed: level 2 is corrupt
+log file afterwards:
+  001 INFO starting
+  002 INFO loading 3 levels
+  003 INFO logger closed cleanly
+lines now: 4
+```
+
+</Run>
+
+The buffered lines would have been lost if nothing called `Dispose` before the program crashed out. `using` made the close happen during the exception, before the `catch` even ran.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does the garbage collector not manage for you?", o:["Objects on the heap","Strings","File handles and network connections","Arrays"], a:2, w:"The GC frees memory. Operating-system resources must be released with Dispose."},
+{q:"A using declaration is in a method that throws halfway through. Is Dispose called?", o:["No","Yes, because using compiles to try/finally","Only in Debug builds","Only if you catch the exception"], a:1, w:"The finally block runs on every way out of the scope."},
+{q:"Your method receives a Stream as a parameter. Should it dispose the stream?", o:["Always","No, normally the caller who created it owns it","Only if it's a FileStream","Only on errors"], a:1, w:"Whoever creates a disposable owns it. Disposing someone else's stream surprises them."},
+{q:"Two using declarations in the same scope: a then b. In what order are they disposed?", o:["a then b","b then a","At the same time","Random"], a:1, w:"Reverse order of creation, like nested blocks."},
+{q:"Why is a finalizer not a substitute for Dispose?", o:["Finalizers can't access fields","It runs at an unpredictable later time, or not at all","Finalizers are slower to write","They're deprecated"], a:1, w:"Resources must be released on time. A finalizer is only a last-resort safety net."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A stopwatch scope
+
+Write `TimedScope(string name)` that prints how long a block took when it's disposed, so you can write `using var _ = new TimedScope("load");`. Print the time rounded to whole tens of milliseconds so the output is steady.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Timed scope" check="skip">
+
+```csharp
+using System.Diagnostics;
+
+using (new TimedScope("sleep 100 ms")) Thread.Sleep(100);
+using (new TimedScope("sleep 50 ms")) Thread.Sleep(50);
+
+sealed class TimedScope(string name) : IDisposable
+{
+    private readonly Stopwatch sw = Stopwatch.StartNew();
+    public void Dispose() => Console.WriteLine($"{name}: about {Math.Round(sw.ElapsedMilliseconds / 10.0) * 10} ms");
+}
+```
+
+```text
+sleep 100 ms: about 100 ms
+sleep 50 ms: about 50 ms
+```
+
+</Run>
+
+`using` isn't only for resources: anything that must happen at the end of a scope (stop a timer, restore a setting, release a lock) fits the pattern.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Restore on exit
+
+Write `ConsoleColorScope(ConsoleColor colour)` whose constructor changes `Console.ForegroundColor` and whose `Dispose` restores the old colour. Show that nested scopes restore correctly. (Print the colour names rather than relying on real colours.)
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Colour scope">
+
+```csharp
+Console.WriteLine($"start: {Palette.Current}");
+using (new ColourScope(ConsoleColor.Red))
+{
+    Console.WriteLine($"  in red scope: {Palette.Current}");
+    using (new ColourScope(ConsoleColor.Green)) Console.WriteLine($"    in green scope: {Palette.Current}");
+    Console.WriteLine($"  back in red: {Palette.Current}");
+}
+Console.WriteLine($"end: {Palette.Current}");
+
+static class Palette { public static ConsoleColor Current = ConsoleColor.Gray; }
+
+sealed class ColourScope : IDisposable
+{
+    private readonly ConsoleColor previous;
+    public ColourScope(ConsoleColor colour) { previous = Palette.Current; Palette.Current = colour; }
+    public void Dispose() => Palette.Current = previous;
+}
+```
+
+```text
+start: Gray
+  in red scope: Red
+    in green scope: Green
+  back in red: Red
+end: Gray
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Spot the bugs
+
+```csharp
+public string FirstLine(string path)
+{
+    var reader = new StreamReader(path);
+    var line = reader.ReadLine();
+    if (line is null) return "";
+    reader.Dispose();
+    return line;
+}
+
+public void Save(Stream output, string text)
+{
+    using var writer = new StreamWriter(output);
+    writer.Write(text);
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- `FirstLine` leaks the reader when the file is empty (the early return skips `Dispose`) and when `ReadLine` throws. Fix: `using var reader = new StreamReader(path);` and drop the manual `Dispose`.
+- `Save` disposes the `StreamWriter`, which by default also closes the caller's `output` stream, which `Save` doesn't own. Fix: `new StreamWriter(output, leaveOpen: true)`, so the caller's stream stays usable.
+
+</details>
+</div>

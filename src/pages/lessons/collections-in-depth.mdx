@@ -1,0 +1,483 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Collections in depth"
+track: a
+module: a6
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Picking the right collection is often the single biggest speed-up available, bigger than any clever trick. This lesson opens up List, Dictionary, HashSet, the sorted collections, PriorityQueue, and the immutable, frozen and concurrent families, shows what each operation costs and why, and ends by measuring them properly with BenchmarkDotNet."
+next:
+  href: lessons/resource-management/
+  label: "Next: Resource management"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Shape decides speed
+
+<Fig name="a6-collections" wide caption="Every collection is an array, a hash table, a tree or a linked structure underneath. That shape decides which operations are cheap. Choose by the operation you do most." />
+
+Three ideas carry this lesson:
+
+1. **Ask "what will I do most?"** Look things up by key: `Dictionary`. Check membership: `HashSet`. Keep things in order while adding: `SortedDictionary` or `SortedSet`. Always take the smallest or most urgent: `PriorityQueue`. Walk in order and add at the end: `List`.
+2. **Hash tables are only as good as the hash.** Lookups are O(1) when items spread out over buckets, and O(n) when they all land in one.
+3. **Sharing changes the rules.** Collections shared between threads need the concurrent family; collections that are built once and read forever are faster frozen; values you want to pass around without anyone changing them belong in the immutable family.
+
+## <span class="sec-tag">The theory</span>Inside the common collections
+
+### List&lt;T&gt;
+
+An array plus a count. Adding at the end writes into the next free slot; when the array is full, `List` allocates one twice the size and copies everything across. Each add is therefore *amortised* O(1). Inserting or removing in the middle shifts every later item: O(n). `Contains` and `IndexOf` scan: O(n). If you know the final size, pass it to the constructor to skip the copying.
+
+### Dictionary&lt;K,V&gt; and HashSet&lt;T&gt;
+
+Each key's `GetHashCode()` picks a bucket; the bucket points to entries kept in one array. A lookup hashes the key, goes to its bucket, and compares with `Equals` until it finds a match. With a good hash, buckets hold about one entry each, so lookups are O(1). When the table fills, it grows to a larger prime size and re-buckets everything. Keys must not change in a way that changes their hash while they're in the table, or they become unfindable.
+
+### SortedDictionary, SortedSet, SortedList
+
+`SortedDictionary` and `SortedSet` are red-black trees: every operation is O(log n), and enumeration is in key order. `SortedList` is two sorted arrays: lookups are O(log n) by binary search, inserts are O(n), but it uses less memory and is fast to build from sorted data.
+
+### Queue, Stack, PriorityQueue, LinkedList
+
+`Queue<T>` is a circular array (O(1) at both ends). `Stack<T>` is an array used from the end. `PriorityQueue<TElement, TPriority>` is a binary heap: enqueue and dequeue are O(log n), and `Dequeue` always gives the smallest priority. `LinkedList<T>` gives O(1) insert and remove next to a node you already hold, but every node is a separate object, so walking it is slow on modern CPUs. It's rarely the best choice.
+
+### Immutable, frozen and concurrent
+
+- `ImmutableList`, `ImmutableDictionary`... never change. "Adding" returns a new collection that shares most of its structure with the old one. Safe to hand to anyone; slower than mutable ones.
+- `FrozenDictionary`, `FrozenSet` (.NET 8) are built once, slowly, and then optimised for the fastest possible reads. Ideal for lookup tables loaded at startup.
+- `ConcurrentDictionary`, `ConcurrentQueue`, `ConcurrentBag`, plus `Channel<T>` (Advanced 9), are safe to use from many threads at once.
+
+<Callout kind="core">
+Big-O hides the constant, and on modern CPUs the constant is mostly about memory. A <code>List&lt;int&gt;</code> stores numbers side by side, so the CPU's cache pre-fetches the next ones while you work: scanning 1,000 ints can beat hashing one key. A <code>LinkedList</code> or a tree scatters nodes across the heap, so each step can be a cache miss costing around 100 CPU cycles. That's why a linear scan of a small array often beats a dictionary, and why <code>List</code> beats <code>LinkedList</code> almost everywhere. Measure with realistic sizes before choosing on theory alone.
+</Callout>
+
+## <span class="sec-tag">The code</span>Collections at work
+
+<Run title="1. How List grows">
+
+```csharp
+var list = new List<int>();
+int lastCapacity = -1;
+for (int i = 0; i < 100; i++)
+{
+    list.Add(i);
+    if (list.Capacity != lastCapacity)
+    {
+        Console.Write($"{list.Capacity} ");
+        lastCapacity = list.Capacity;
+    }
+}
+Console.WriteLine();
+
+long Allocated(Action a) { long b = GC.GetAllocatedBytesForCurrentThread(); a(); return GC.GetAllocatedBytesForCurrentThread() - b; }
+
+long grown = Allocated(() => { var l = new List<int>(); for (int i = 0; i < 100_000; i++) l.Add(i); });
+long sized = Allocated(() => { var l = new List<int>(100_000); for (int i = 0; i < 100_000; i++) l.Add(i); });
+Console.WriteLine($"growing as you go allocates {grown / 1024} KB, sizing up front allocates {sized / 1024} KB");
+```
+
+```text
+4 8 16 32 64 128 
+growing as you go allocates 1024 KB, sizing up front allocates 390 KB
+```
+
+</Run>
+
+Growing copied through arrays of 4, 8, 16, and so on up to 131,072 ints, and allocated about 2.6 times as much memory as the list finally needed. Sizing up front allocated exactly once.
+
+<Run title="2. A bad hash ruins a dictionary">
+
+```csharp
+using System.Diagnostics;
+
+double Time(Action a) { var sw = Stopwatch.StartNew(); a(); return sw.Elapsed.TotalMilliseconds; }
+
+const int N = 20_000;
+double good = Time(() => { var d = new Dictionary<GoodKey, int>(); for (int i = 0; i < N; i++) d[new GoodKey(i)] = i; });
+double bad = Time(() => { var d = new Dictionary<BadKey, int>(); for (int i = 0; i < N; i++) d[new BadKey(i)] = i; });
+
+Console.WriteLine($"good hash is at least 20 times faster: {bad > good * 20}");
+Console.WriteLine($"every BadKey has hash {new BadKey(1).GetHashCode()}, so all {N} share one bucket");
+
+readonly record struct GoodKey(int Id);
+readonly struct BadKey(int id) : IEquatable<BadKey>
+{
+    public int Id { get; } = id;
+    public bool Equals(BadKey other) => Id == other.Id;
+    public override bool Equals(object? obj) => obj is BadKey k && Equals(k);
+    public override int GetHashCode() => 42;           // legal, correct, and terrible
+}
+```
+
+```text
+good hash is at least 20 times faster: True
+every BadKey has hash 42, so all 20000 share one bucket
+```
+
+</Run>
+
+With one bucket, every insert compares against every key already there: 200 million comparisons for 20,000 keys. A good hash spreads keys out. Records, tuples and `HashCode.Combine(a, b)` give you good ones for free.
+
+<Run title="3. Sorted collections">
+
+```csharp
+var scores = new SortedDictionary<int, string> { [820] = "cy", [950] = "ana", [700] = "ben", [990] = "dee" };
+scores[880] = "eli";
+Console.WriteLine(string.Join(", ", scores.Select(kv => $"{kv.Value} {kv.Key}")));
+
+var leaderboard = new SortedSet<(int Score, string Name)>(Comparer<(int, string)>.Create((a, b) => b.CompareTo(a)));
+foreach (var kv in scores) leaderboard.Add((kv.Key, kv.Value));
+Console.WriteLine($"top 3: {string.Join(", ", leaderboard.Take(3).Select(e => e.Name))}");
+
+var ages = new SortedSet<int> { 3, 18, 25, 40, 67, 12, 33 };
+Console.WriteLine($"adults under 40: {string.Join(" ", ages.GetViewBetween(18, 39))}");
+Console.WriteLine($"min {ages.Min}, max {ages.Max}");
+```
+
+```text
+ben 700, cy 820, eli 880, ana 950, dee 990
+top 3: dee, ana, eli
+adults under 40: 18 25 33
+min 3, max 67
+```
+
+</Run>
+
+<Run title="4. PriorityQueue">
+
+```csharp
+var jobs = new PriorityQueue<string, int>();
+jobs.Enqueue("send newsletter", 5);
+jobs.Enqueue("fix outage", 1);
+jobs.Enqueue("reply to customer", 2);
+jobs.Enqueue("update docs", 9);
+jobs.Enqueue("restart server", 1);
+
+while (jobs.TryDequeue(out var job, out int priority))
+    Console.WriteLine($"{priority}: {job}");
+
+// Top 3 of a large stream without sorting it all: keep a heap of size 3.
+var rng = new Random(5);
+var top = new PriorityQueue<int, int>();
+for (int i = 0; i < 1_000; i++)
+{
+    int value = rng.Next(1_000_000);
+    top.Enqueue(value, value);
+    if (top.Count > 3) top.Dequeue();               // drop the smallest
+}
+Console.WriteLine($"largest three: {string.Join(", ", top.UnorderedItems.Select(x => x.Element).Order())}");
+```
+
+```text
+1: fix outage
+1: restart server
+2: reply to customer
+5: send newsletter
+9: update docs
+largest three: 998227, 999054, 999733
+```
+
+</Run>
+
+Jobs with equal priority (the two 1s) come out in no guaranteed order. If order matters among equals, add a sequence number to the priority: `(priority, counter++)`.
+
+<Run title="5. Immutable and frozen">
+
+```csharp
+using System.Collections.Frozen;
+using System.Collections.Immutable;
+
+var v1 = ImmutableList.Create("a", "b");
+var v2 = v1.Add("c");                              // a new list; v1 is untouched
+Console.WriteLine($"v1: {string.Join(",", v1)}   v2: {string.Join(",", v2)}");
+
+var config = ImmutableDictionary<string, int>.Empty.Add("retries", 3).Add("timeout", 30);
+var tweaked = config.SetItem("retries", 5);
+Console.WriteLine($"config retries {config["retries"]}, tweaked retries {tweaked["retries"]}");
+
+var builder = ImmutableArray.CreateBuilder<int>();  // build cheaply, then freeze
+for (int i = 0; i < 5; i++) builder.Add(i * i);
+ImmutableArray<int> squares = builder.ToImmutable();
+Console.WriteLine(string.Join(" ", squares));
+
+FrozenDictionary<string, string> countries = new Dictionary<string, string>
+{
+    ["BD"] = "Bangladesh", ["DE"] = "Germany", ["JP"] = "Japan",
+}.ToFrozenDictionary();
+Console.WriteLine($"{countries["BD"]}, {countries.Count} codes, can't add: {countries is IDictionary<string, string> { IsReadOnly: true }}");
+```
+
+```text
+v1: a,b   v2: a,b,c
+config retries 3, tweaked retries 5
+0 1 4 9 16
+Bangladesh, 3 codes, can't add: True
+```
+
+</Run>
+
+<Run title="6. Concurrent collections" check="skip">
+
+```csharp
+using System.Collections.Concurrent;
+
+string[] words = Enumerable.Range(0, 100_000).Select(i => (i % 7) switch { 0 => "red", 1 or 2 => "blue", _ => "green" }).ToArray();
+
+var unsafeCounts = new Dictionary<string, int>();
+try
+{
+    Parallel.ForEach(words, w => { unsafeCounts[w] = unsafeCounts.GetValueOrDefault(w) + 1; });
+    Console.WriteLine($"plain Dictionary total: {unsafeCounts.Values.Sum()} (should be {words.Length})");
+}
+catch (Exception e) { Console.WriteLine($"plain Dictionary crashed: {e.GetType().Name}"); }
+
+var counts = new ConcurrentDictionary<string, int>();
+Parallel.ForEach(words, w => counts.AddOrUpdate(w, 1, (_, n) => n + 1));
+Console.WriteLine($"ConcurrentDictionary: {string.Join(", ", counts.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value}"))}");
+Console.WriteLine($"total {counts.Values.Sum()}");
+```
+
+```text
+plain Dictionary total: 94175 (should be 100000)
+ConcurrentDictionary: blue=28572, green=57142, red=14286
+total 100000
+```
+
+</Run>
+
+The plain dictionary either loses counts or crashes with a corrupted internal state: the result varies from run to run, which is exactly the problem. Press Run it a few times and watch. Advanced 9 explains why.
+
+## <span class="sec-tag">The project</span>Measuring the collections
+
+Timing with `Stopwatch` is fine for "100 times slower", but small differences need a real benchmark tool. Here's a quick in-browser comparison of membership tests, then the BenchmarkDotNet version to run on your own computer.
+
+<Run title="7. List vs HashSet vs SortedSet vs Frozen" check="skip">
+
+```csharp
+using System.Collections.Frozen;
+using System.Diagnostics;
+
+const int Size = 5_000, Lookups = 200_000;
+var data = Enumerable.Range(0, Size).Select(i => i * 3).ToArray();
+var list = data.ToList();
+var hash = data.ToHashSet();
+var sorted = new SortedSet<int>(data);
+var frozen = data.ToFrozenSet();
+var rng = new Random(1);
+var probes = Enumerable.Range(0, Lookups).Select(_ => rng.Next(Size * 3)).ToArray();
+
+var results = new List<(string Name, double Ms)>
+{
+    ("HashSet", Time(x => hash.Contains(x))),
+    ("FrozenSet", Time(x => frozen.Contains(x))),
+    ("SortedSet", Time(x => sorted.Contains(x))),
+    ("List", Time(x => list.Contains(x))),
+};
+
+var hashMs = results[0].Ms;
+foreach (var (name, ms) in results.OrderBy(r => r.Ms))
+    Console.WriteLine($"{name,-10} {ms,8:0.00} ms   {ms / hashMs,6:0.0} x HashSet");
+
+double Time(Func<int, bool> contains)
+{
+    int found = 0;
+    foreach (var p in probes.Take(1000)) if (contains(p)) found++;   // warm up
+    var sw = Stopwatch.StartNew();
+    foreach (var p in probes) if (contains(p)) found++;
+    return sw.Elapsed.TotalMilliseconds + found * 0;
+}
+```
+
+```text
+FrozenSet      2.38 ms      0.4 x HashSet
+HashSet        6.62 ms      1.0 x HashSet
+SortedSet     56.50 ms      8.5 x HashSet
+List         111.45 ms     16.8 x HashSet
+```
+
+</Run>
+
+The output above is from one run; your times will differ, but the order and the rough ratios won't. On your own computer, get trustworthy numbers with BenchmarkDotNet, which warms up, runs many iterations, and reports the mean, error and memory:
+
+```csharp
+// dotnet new console -n CollectionBench && cd CollectionBench
+// dotnet add package BenchmarkDotNet
+// dotnet run -c Release
+using BenchmarkDotNet.Attributes;
+using BenchmarkDotNet.Running;
+using System.Collections.Frozen;
+
+BenchmarkRunner.Run<ContainsBench>();
+
+[MemoryDiagnoser]
+public class ContainsBench
+{
+    [Params(10, 1_000, 100_000)] public int Size;
+    private List<int> list = null!; private HashSet<int> hash = null!; private FrozenSet<int> frozen = null!;
+    private int probe;
+
+    [GlobalSetup]
+    public void Setup()
+    {
+        var data = Enumerable.Range(0, Size).ToArray();
+        list = data.ToList(); hash = data.ToHashSet(); frozen = data.ToFrozenSet();
+        probe = Size - 1;                       // the worst case for a list
+    }
+
+    [Benchmark(Baseline = true)] public bool List() => list.Contains(probe);
+    [Benchmark] public bool HashSet() => hash.Contains(probe);
+    [Benchmark] public bool Frozen() => frozen.Contains(probe);
+}
+```
+
+Try it: with `Size = 10`, the list is about as fast as the hash set, because scanning ten numbers is cheap. At 100,000 the list is thousands of times slower. That's the Callout's point in numbers.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why is List<T>.Add called amortised O(1)?", o:["It never copies","Most adds are instant; an occasional add copies into a doubled array","It's actually O(log n)","Because it uses a linked list"], a:1, w:"Doubling means the copying cost, spread over all adds, is constant per add."},
+{q:"Every key returns the same GetHashCode. What happens to Dictionary lookups?", o:["Nothing changes","They become O(n): every key shares one bucket","They throw","They become O(log n)"], a:1, w:"The dictionary is still correct, but it compares against every key in the single bucket."},
+{q:"You need the smallest item repeatedly while adding new ones. Which collection?", o:["List<T> sorted each time","PriorityQueue","Stack<T>","HashSet<T>"], a:1, w:"A heap gives O(log n) add and remove-smallest."},
+{q:"What's FrozenDictionary best for?", o:["Data that changes every frame","Lookup tables built once and read many times","Sharing between threads while writing","Keeping keys sorted"], a:1, w:"It spends extra time building so that reads are as fast as possible. It can't be changed."},
+{q:"Many threads update counts in a plain Dictionary at once. What can happen?", o:["It's fine","Lost updates or a corrupted dictionary that throws","It automatically locks","Only a compiler warning"], a:1, w:"Dictionary isn't thread-safe for writes. Use ConcurrentDictionary or a lock."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Pick the collection
+
+Choose the best collection for each: (a) a spell checker's word list, (b) undo history in an editor, (c) customers waiting in line, (d) the next timer to fire in a game, (e) country codes to names loaded once at startup. Then build (a) and check three words.
+
+<details>
+<summary>Show a solution</summary>
+
+(a) `HashSet<string>` with a case-insensitive comparer, (b) `Stack<T>`, (c) `Queue<T>`, (d) `PriorityQueue<Timer, double>` keyed by fire time, (e) `FrozenDictionary<string, string>`.
+
+<Run title="Spell checker">
+
+```csharp
+var dictionary = new HashSet<string>(["the", "quick", "brown", "fox", "jumps"], StringComparer.OrdinalIgnoreCase);
+foreach (var word in "The quikc brown FOX jumsp".Split(' '))
+    Console.WriteLine($"{word,-6} {(dictionary.Contains(word) ? "ok" : "misspelled?")}");
+```
+
+```text
+The    ok
+quikc  misspelled?
+brown  ok
+FOX    ok
+jumsp  misspelled?
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An LRU cache
+
+Write `LruCache<K, V>(int capacity)` with `Get` and `Put`. When full, `Put` removes the least recently used entry. Make both operations O(1) by combining a `Dictionary` with a `LinkedList` (one of the few good uses of it).
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="LRU cache">
+
+```csharp
+var cache = new LruCache<string, int>(2);
+cache.Put("a", 1);
+cache.Put("b", 2);
+Console.WriteLine(cache.Get("a"));          // a is now most recent
+cache.Put("c", 3);                          // evicts b
+Console.WriteLine(cache.Get("b")?.ToString() ?? "b evicted");
+Console.WriteLine(string.Join(" ", cache.KeysMostRecentFirst));
+
+class LruCache<K, V>(int capacity) where K : notnull where V : struct
+{
+    private readonly Dictionary<K, LinkedListNode<(K Key, V Value)>> map = new();
+    private readonly LinkedList<(K Key, V Value)> order = new();
+
+    public V? Get(K key)
+    {
+        if (!map.TryGetValue(key, out var node)) return null;
+        order.Remove(node); order.AddFirst(node);              // O(1): we hold the node
+        return node.Value.Value;
+    }
+
+    public void Put(K key, V value)
+    {
+        if (map.TryGetValue(key, out var existing)) order.Remove(existing);
+        else if (map.Count == capacity) { map.Remove(order.Last!.Value.Key); order.RemoveLast(); }
+        map[key] = order.AddFirst((key, value));
+    }
+
+    public IEnumerable<K> KeysMostRecentFirst => order.Select(e => e.Key);
+}
+```
+
+```text
+1
+b evicted
+c a
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A mutable key
+
+What does this print, and why?
+
+```csharp
+var set = new HashSet<Point>();
+var p = new Point { X = 1, Y = 2 };
+set.Add(p);
+p.X = 10;
+Console.WriteLine(set.Contains(p));
+class Point { public int X { get; set; } public int Y { get; set; }
+  public override int GetHashCode() => HashCode.Combine(X, Y);
+  public override bool Equals(object? o) => o is Point q && q.X == X && q.Y == Y; }
+```
+
+<details>
+<summary>Show the answer</summary>
+
+<Run title="Mutable key">
+
+```csharp
+var set = new HashSet<Point>();
+var p = new Point { X = 1, Y = 2 };
+set.Add(p);
+p.X = 10;
+Console.WriteLine(set.Contains(p));
+Console.WriteLine(set.Count);
+
+class Point
+{
+    public int X { get; set; }
+    public int Y { get; set; }
+    public override int GetHashCode() => HashCode.Combine(X, Y);
+    public override bool Equals(object? o) => o is Point q && q.X == X && q.Y == Y;
+}
+```
+
+```text
+False
+1
+```
+
+</Run>
+
+The set stored `p` in the bucket for hash (1, 2). After the change, `Contains` looks in the bucket for (10, 2) and finds nothing, though the object is still inside. Keys of hash-based collections must be immutable, or at least never change while they're keys. Records with `init` properties are the easy fix.
+
+</details>
+</div>
