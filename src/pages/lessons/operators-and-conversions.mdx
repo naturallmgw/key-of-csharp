@@ -1,0 +1,525 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Operators, indexers and conversions"
+track: o
+module: o11
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Your own types can work with +, ==, < and square brackets just like the built-in ones. You'll overload operators, write implicit and explicit conversions, add indexers, support deconstruction, and give your types custom format strings. You'll also learn the rule that keeps all this safe: only do it when the meaning is obvious. The project is a Money type that refuses to add euros to dollars."
+next:
+  href: lessons/linq/
+  label: "Next: LINQ"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Symbols that call methods
+
+<Fig name="o11-operators" wide caption="Every operator, indexer and conversion you write is an ordinary static method or property with a special name. The compiler turns <code>a + b</code> into a call to your <code>operator +</code>, so your types read as naturally as numbers do." />
+
+Three ideas carry this lesson:
+
+1. **Operators are syntax for methods.** `public static Money operator +(Money a, Money b)` is a method the compiler calls when it sees `a + b` with two `Money` values. Nothing else changes: it's checked, it can throw, it can be stepped into in the debugger.
+2. **Overload only where readers will guess right.** `+` on vectors, money, durations and matrices is obvious. `+` on a `Customer` or `>>` to mean "send" is a puzzle for every reader. When in doubt, write a named method.
+3. **Conversions are implicit only when nothing can go wrong.** An implicit conversion runs silently, so it must never lose data or throw. Anything that can fail or lose precision should be explicit and require a cast.
+
+## <span class="sec-tag">The theory</span>Operators, conversions and indexers
+
+### Operator overloading
+
+```csharp
+public static Vector operator +(Vector a, Vector b) => new(a.X + b.X, a.Y + b.Y);
+public static Vector operator -(Vector v) => new(-v.X, -v.Y);           // unary minus
+public static Vector operator *(Vector v, double k) => new(v.X * k, v.Y * k);
+public static Vector operator *(double k, Vector v) => v * k;            // so 2 * v works too
+```
+
+Operators must be `public static`, and at least one parameter must be the containing type. Overloadable: `+ - * / %`, `& | ^ ~ ! << >> >>>`, `== != < > <= >=`, `++ --`, `true false`. Some come in pairs that must both be defined: `==` with `!=`, `<` with `>`, `<=` with `>=`. Defining `+` gives you `+=` automatically. (C# 14 also lets you write `+=` yourself, as an instance operator that updates in place, for large mutable types.)
+
+If you define `==`, also override `Equals` and `GetHashCode` and implement `IEquatable<T>`, so all the ways of asking "equal?" agree. Records do this for you.
+
+### Conversions
+
+```csharp
+public static implicit operator Money(decimal amount) => new(amount, "EUR");      // Money m = 5m;
+public static explicit operator decimal(Money m) => m.Amount;                      // decimal d = (decimal)m;
+```
+
+The built-in types follow the same rule: `int` converts implicitly to `long`, but `long` to `int` needs a cast. Prefer named methods or constructors (`Money.FromEuros(5)`) when a conversion isn't truly natural.
+
+### Indexers
+
+An indexer lets callers use square brackets: `this[int row, int col]` with `get` and `set`. The parameters can be any types: `grid["B3"]` is fine. Indexers can be overloaded by parameter type, just like methods.
+
+### Deconstruct
+
+A method `public void Deconstruct(out double x, out double y)` lets callers write `var (x, y) = point;` and use positional patterns. Records and tuples have one already.
+
+### Custom formatting
+
+Implement `IFormattable` to support format strings: `$"{money:C}"` or `$"{temp:F}"` calls `ToString(string? format, IFormatProvider? provider)`. That's how `{price:F2}` works for `decimal`.
+
+<Callout kind="core">
+In IL, <code>operator +</code> is a static method named <code>op_Addition</code>, <code>==</code> is <code>op_Equality</code>, conversions are <code>op_Implicit</code> and <code>op_Explicit</code>, and an indexer is a property named <code>Item</code> with <code>get_Item</code> and <code>set_Item</code> methods. Other .NET languages see those names, which is how F# or Visual Basic can call your operators. Operators on structs are inlined by the JIT like any small method, so a well-written <code>Vector</code> adds up as fast as plain doubles. Core 8 shows these names in the compiled code.
+</Callout>
+
+## <span class="sec-tag">The code</span>Operators at work
+
+<Run title="1. Arithmetic operators on a vector">
+
+```csharp
+var a = new Vec(1, 2);
+var b = new Vec(3, -1);
+
+Console.WriteLine($"a + b = {a + b}");
+Console.WriteLine($"a - b = {a - b}");
+Console.WriteLine($"-a = {-a}");
+Console.WriteLine($"a * 3 = {a * 3}, 3 * a = {3 * a}");
+Console.WriteLine($"a == new Vec(1, 2): {a == new Vec(1, 2)}");
+
+var pos = Vec.Zero;
+for (int i = 0; i < 3; i++) pos += b;          // += comes free with +
+Console.WriteLine($"after three steps: {pos}");
+
+readonly record struct Vec(double X, double Y)
+{
+    public static Vec Zero => new(0, 0);
+    public static Vec operator +(Vec p, Vec q) => new(p.X + q.X, p.Y + q.Y);
+    public static Vec operator -(Vec p, Vec q) => new(p.X - q.X, p.Y - q.Y);
+    public static Vec operator -(Vec p) => new(-p.X, -p.Y);
+    public static Vec operator *(Vec p, double k) => new(p.X * k, p.Y * k);
+    public static Vec operator *(double k, Vec p) => p * k;
+    public override string ToString() => $"({X}, {Y})";
+}
+```
+
+```text
+a + b = (4, 1)
+a - b = (-2, 3)
+-a = (-1, -2)
+a * 3 = (3, 6), 3 * a = (3, 6)
+a == new Vec(1, 2): True
+after three steps: (9, -3)
+```
+
+</Run>
+
+Using a `record struct` means `==` and `!=` are already written. Only the arithmetic needed adding.
+
+<Run title="2. Comparison operators and IComparable">
+
+```csharp
+var times = new[] { new Duration(95), new Duration(42), new Duration(3600), new Duration(61) };
+Array.Sort(times);
+Console.WriteLine(string.Join("  ", times));
+
+var limit = new Duration(60);
+foreach (var t in times)
+    Console.WriteLine($"{t} {(t > limit ? "is over" : t == limit ? "is exactly" : "is under")} the limit");
+Console.WriteLine($"total: {times.Aggregate(new Duration(0), (sum, t) => sum + t)}");
+
+readonly record struct Duration(int Seconds) : IComparable<Duration>
+{
+    public int CompareTo(Duration other) => Seconds.CompareTo(other.Seconds);
+    public static bool operator <(Duration a, Duration b) => a.Seconds < b.Seconds;
+    public static bool operator >(Duration a, Duration b) => a.Seconds > b.Seconds;
+    public static bool operator <=(Duration a, Duration b) => a.Seconds <= b.Seconds;
+    public static bool operator >=(Duration a, Duration b) => a.Seconds >= b.Seconds;
+    public static Duration operator +(Duration a, Duration b) => new(a.Seconds + b.Seconds);
+    public override string ToString() => Seconds >= 3600 ? $"{Seconds / 3600}h{Seconds % 3600 / 60:00}m" : $"{Seconds / 60}:{Seconds % 60:00}";
+}
+```
+
+```text
+0:42  1:01  1:35  1h00m
+0:42 is under the limit
+1:01 is over the limit
+1:35 is over the limit
+1h00m is over the limit
+total: 1h03m
+```
+
+</Run>
+
+<Run title="3. Implicit and explicit conversions">
+
+```csharp
+Celsius room = 21.5;                         // implicit: double to Celsius
+double raw = room;                            // implicit: Celsius to double
+Fahrenheit f = (Fahrenheit)room;              // explicit: a real calculation
+Celsius back = (Celsius)f;
+Console.WriteLine($"{room} = {f} = {back}, raw {raw}");
+
+Percent p = (Percent)0.45;
+Console.WriteLine($"{p}");
+try { Percent bad = (Percent)1.5; }
+catch (InvalidCastException e) { Console.WriteLine(e.Message); }
+
+readonly record struct Celsius(double Value)
+{
+    public static implicit operator Celsius(double v) => new(v);
+    public static implicit operator double(Celsius c) => c.Value;
+    public static explicit operator Fahrenheit(Celsius c) => new(c.Value * 9 / 5 + 32);
+    public override string ToString() => $"{Value:0.#} C";
+}
+
+readonly record struct Fahrenheit(double Value)
+{
+    public static explicit operator Celsius(Fahrenheit f) => new((f.Value - 32) * 5 / 9);
+    public override string ToString() => $"{Value:0.#} F";
+}
+
+readonly record struct Percent(double Fraction)
+{
+    public static explicit operator Percent(double d) =>
+        d is >= 0 and <= 1 ? new(d) : throw new InvalidCastException($"{d} isn't between 0 and 1");
+    public override string ToString() => $"{Fraction:P0}";
+}
+```
+
+```text
+21.5 C = 70.7 F = 21.5 C, raw 21.5
+45 %
+1.5 isn't between 0 and 1
+```
+
+</Run>
+
+`double` to `Percent` is explicit because it can fail; `double` to `Celsius` is implicit because every double is a usable temperature number. (A stricter type would also reject values below absolute zero, and then the conversion would have to be explicit.)
+
+<Run title="4. Indexers">
+
+```csharp
+var board = new Board(3);
+board[0, 0] = 'X';
+board[1, 1] = 'O';
+board["C3"] = 'X';
+board.Print();
+Console.WriteLine($"centre holds {board["B2"]}, corner A1 holds {board[0, 0]}");
+try { board[5, 5] = 'X'; }
+catch (IndexOutOfRangeException) { Console.WriteLine("[5, 5] is off the board"); }
+
+class Board(int size)
+{
+    private readonly char[,] cells = new char[size, size];
+
+    public char this[int row, int col]
+    {
+        get => cells[row, col] == '\0' ? '.' : cells[row, col];
+        set => cells[row, col] = value;
+    }
+
+    public char this[string name]                // "A1" style: letter = column, number = row
+    {
+        get => this[name[1] - '1', name[0] - 'A'];
+        set => this[name[1] - '1', name[0] - 'A'] = value;
+    }
+
+    public void Print()
+    {
+        for (int r = 0; r < size; r++)
+        {
+            for (int c = 0; c < size; c++) Console.Write(this[r, c]);
+            Console.WriteLine();
+        }
+    }
+}
+```
+
+```text
+X..
+.O.
+..X
+centre holds O, corner A1 holds X
+[5, 5] is off the board
+```
+
+</Run>
+
+<Run title="5. Deconstruct and positional patterns">
+
+```csharp
+var colour = new Rgb(255, 165, 0);
+var (r, g, b) = colour;                       // calls Deconstruct
+Console.WriteLine($"r {r}, g {g}, b {b}");
+
+string name = colour switch
+{
+    (255, 0, 0) => "red",
+    (255, 165, 0) => "orange",
+    (var x, var y, var z) when x == y && y == z => "a grey",
+    _ => "some colour",
+};
+Console.WriteLine(name);
+Console.WriteLine(new Rgb(80, 80, 80) is (var a, _, _) && a < 128 ? "dark" : "light");
+
+class Rgb(byte r, byte g, byte b)
+{
+    public byte R { get; } = r;
+    public byte G { get; } = g;
+    public byte B { get; } = b;
+    public void Deconstruct(out byte r, out byte g, out byte b) => (r, g, b) = (R, G, B);
+}
+```
+
+```text
+r 255, g 165, b 0
+orange
+dark
+```
+
+</Run>
+
+`Rgb` is an ordinary class, but its `Deconstruct` method gives it the same deconstruction and positional patterns that records and tuples have.
+
+<Run title="6. Custom format strings with IFormattable">
+
+```csharp
+var d = new Distance(1609.344);
+Console.WriteLine($"{d}  {d:km}  {d:mi}  {d:ft}");
+Console.WriteLine(d.ToString("km", null));
+Console.WriteLine(string.Format("{0:mi} to the shop", new Distance(800)));
+
+readonly struct Distance(double metres) : IFormattable
+{
+    public double Metres { get; } = metres;
+
+    public string ToString(string? format, IFormatProvider? provider) => format switch
+    {
+        "km" => $"{Metres / 1000:0.###} km",
+        "mi" => $"{Metres / 1609.344:0.##} mi",
+        "ft" => $"{Metres * 3.28084:0} ft",
+        null or "" or "m" => $"{Metres:0.#} m",
+        _ => throw new FormatException($"Unknown format '{format}'"),
+    };
+
+    public override string ToString() => ToString(null, null);
+}
+```
+
+```text
+1609.3 m  1.609 km  1 mi  5280 ft
+1.609 km
+0.5 mi to the shop
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>Money that can't mix currencies
+
+Adding 5 euros to 5 dollars and getting 10 of something is a real bug that has cost real money. This `Money` type makes it impossible: arithmetic between different currencies throws, splitting never loses a cent, and comparisons only work within a currency.
+
+<Run title="7. Money">
+
+```csharp
+var lunch = new Money(12.40m, "EUR");
+var coffee = Money.Euros(3.10m);
+var total = lunch + coffee;
+Console.WriteLine($"{lunch} + {coffee} = {total}");
+Console.WriteLine($"with 15% tip: {total * 1.15m}");
+Console.WriteLine($"lunch more than coffee? {lunch > coffee}");
+
+Money[] shares = total.Split(3);
+Console.WriteLine($"split three ways: {string.Join(", ", shares)}; adds back to {shares.Aggregate((a, b) => a + b)}");
+
+try { var oops = lunch + new Money(5m, "USD"); }
+catch (InvalidOperationException e) { Console.WriteLine(e.Message); }
+
+decimal raw = (decimal)total;
+Console.WriteLine($"raw amount {raw}, currency dropped on purpose with a cast");
+
+readonly record struct Money(decimal Amount, string Currency) : IComparable<Money>
+{
+    public static Money Euros(decimal amount) => new(amount, "EUR");
+
+    private static void Same(Money a, Money b)
+    {
+        if (a.Currency != b.Currency)
+            throw new InvalidOperationException($"Can't combine {a.Currency} with {b.Currency}");
+    }
+
+    public static Money operator +(Money a, Money b) { Same(a, b); return new(a.Amount + b.Amount, a.Currency); }
+    public static Money operator -(Money a, Money b) { Same(a, b); return new(a.Amount - b.Amount, a.Currency); }
+    public static Money operator *(Money a, decimal k) => new(Math.Round(a.Amount * k, 2), a.Currency);
+
+    public int CompareTo(Money other) { Same(this, other); return Amount.CompareTo(other.Amount); }
+    public static bool operator <(Money a, Money b) => a.CompareTo(b) < 0;
+    public static bool operator >(Money a, Money b) => a.CompareTo(b) > 0;
+    public static bool operator <=(Money a, Money b) => a.CompareTo(b) <= 0;
+    public static bool operator >=(Money a, Money b) => a.CompareTo(b) >= 0;
+
+    public static explicit operator decimal(Money m) => m.Amount;
+
+    public Money[] Split(int parts)
+    {
+        long cents = (long)(Amount * 100);
+        var result = new Money[parts];
+        for (int i = 0; i < parts; i++)
+            result[i] = new((cents / parts + (i < cents % parts ? 1 : 0)) / 100m, Currency);
+        return result;
+    }
+
+    public override string ToString() => $"{Amount:0.00} {Currency}";
+}
+```
+
+```text
+12.40 EUR + 3.10 EUR = 15.50 EUR
+with 15% tip: 17.82 EUR
+lunch more than coffee? True
+split three ways: 5.17 EUR, 5.17 EUR, 5.16 EUR; adds back to 15.50 EUR
+Can't combine EUR with USD
+raw amount 15.50, currency dropped on purpose with a cast
+```
+
+</Run>
+
+`Split` hands out the leftover cents one at a time to the first shares, so three shares of 15.50 are 5.17, 5.17 and 5.16: they always add back to the exact total. The explicit conversion to `decimal` lets you drop the currency, but only on purpose, with a visible cast. Notice what's *not* here: no implicit conversion from `decimal`, because a bare number has no currency, and guessing one would bring the bug back.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"How must an operator overload be declared?", o:["public static, with at least one parameter of the containing type","private, as an instance method","Any way you like","In an interface only"], a:0, w:"Operators are public static methods. One operand must be the type that declares them."},
+{q:"You define operator == for a type. What else must you define?", o:["Nothing","operator !=","operator +","A constructor"], a:1, w:"== and != come as a pair. You should also override Equals and GetHashCode."},
+{q:"When should a conversion be implicit?", o:["Always, it's more convenient","Only when it can never fail or lose information","When it's slow","Never"], a:1, w:"Implicit conversions run without the reader seeing them, so they must be safe."},
+{q:"What do you need so callers can write var (x, y) = point; for a class?", o:["A record","A Deconstruct method with out parameters","An indexer","IComparable"], a:1, w:"Deconstruct(out T1 a, out T2 b) enables deconstruction and positional patterns for any type."},
+{q:"Which is a good use of operator overloading?", o:["+ to add a Customer to an Order","* on a Matrix type","- to remove a file","== to check a password"], a:1, w:"Overload operators when the meaning matches the maths readers already know."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fractions
+
+Write `readonly record struct Fraction(long Num, long Den)` that always stores itself reduced, with a positive denominator, and supports `+`, `-`, `*`, `/`, comparisons, and an implicit conversion from `long`. Compute 1/2 + 1/3 and 3/4 / 2.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Fractions">
+
+```csharp
+var half = Fraction.Of(1, 2);
+var third = Fraction.Of(1, 3);
+Console.WriteLine($"{half} + {third} = {half + third}");
+Console.WriteLine($"{Fraction.Of(3, 4)} / 2 = {Fraction.Of(3, 4) / 2}");
+Console.WriteLine($"{Fraction.Of(2, -4)} reduced, {Fraction.Of(6, 8)} reduced");
+Console.WriteLine($"1/3 < 1/2: {third < half}, as double {(double)(half + third):F4}");
+
+readonly record struct Fraction(long Num, long Den)
+{
+    public static Fraction Of(long n, long d)
+    {
+        if (d == 0) throw new DivideByZeroException();
+        long g = Gcd(Math.Abs(n), Math.Abs(d));
+        int sign = d < 0 ? -1 : 1;
+        return new(sign * n / g, sign * d / g);
+    }
+    static long Gcd(long a, long b) => b == 0 ? Math.Max(a, 1) : Gcd(b, a % b);
+
+    public static implicit operator Fraction(long n) => new(n, 1);
+    public static explicit operator double(Fraction f) => (double)f.Num / f.Den;
+
+    public static Fraction operator +(Fraction a, Fraction b) => Of(a.Num * b.Den + b.Num * a.Den, a.Den * b.Den);
+    public static Fraction operator -(Fraction a, Fraction b) => Of(a.Num * b.Den - b.Num * a.Den, a.Den * b.Den);
+    public static Fraction operator *(Fraction a, Fraction b) => Of(a.Num * b.Num, a.Den * b.Den);
+    public static Fraction operator /(Fraction a, Fraction b) => Of(a.Num * b.Den, a.Den * b.Num);
+    public static bool operator <(Fraction a, Fraction b) => a.Num * b.Den < b.Num * a.Den;
+    public static bool operator >(Fraction a, Fraction b) => b < a;
+
+    public override string ToString() => Den == 1 ? $"{Num}" : $"{Num}/{Den}";
+}
+```
+
+```text
+1/2 + 1/3 = 5/6
+3/4 / 2 = 3/8
+-1/2 reduced, 3/4 reduced
+1/3 < 1/2: True, as double 0.8333
+```
+
+</Run>
+
+`Fraction.Of(3, 4) / 2` works because `2` converts implicitly to `Fraction`, which is safe: every whole number is a fraction.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A sparse vector with an indexer
+
+Write `SparseVector` that stores only non-zero entries in a `Dictionary<int, double>`. Its indexer returns 0 for missing entries, and setting an entry to 0 removes it. Add a dot product operator `*` between two sparse vectors.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Sparse vector">
+
+```csharp
+var a = new SparseVector { [3] = 2.0, [1_000_000] = 5.0 };
+var b = new SparseVector { [3] = 4.0, [7] = 9.0 };
+Console.WriteLine($"a[3] = {a[3]}, a[4] = {a[4]}, stored entries: {a.Count}");
+Console.WriteLine($"a . b = {a * b}");
+a[3] = 0;
+Console.WriteLine($"after a[3] = 0: stored {a.Count}, a . b = {a * b}");
+
+class SparseVector
+{
+    private readonly Dictionary<int, double> values = new();
+    public int Count => values.Count;
+
+    public double this[int i]
+    {
+        get => values.GetValueOrDefault(i);
+        set { if (value == 0) values.Remove(i); else values[i] = value; }
+    }
+
+    public static double operator *(SparseVector x, SparseVector y)
+    {
+        var (small, big) = x.Count <= y.Count ? (x, y) : (y, x);
+        return small.values.Sum(kv => kv.Value * big[kv.Key]);
+    }
+}
+```
+
+```text
+a[3] = 2, a[4] = 0, stored entries: 2
+a . b = 8
+after a[3] = 0: stored 1, a . b = 0
+```
+
+</Run>
+
+The object initializer `{ [3] = 2.0 }` calls the indexer's setter, so it works with any type that has one.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Spot the bad overloads
+
+Which of these are good ideas, and what would you write instead of the bad ones?
+
+```csharp
+public static Order operator +(Order o, Product p)      // add a product to an order
+public static Matrix operator *(Matrix a, Matrix b)      // matrix product
+public static bool operator true(User u)                 // "is logged in"
+public static implicit operator int(Version v)           // 2.1.3 becomes 213
+public static Date operator +(Date d, TimeSpan t)        // a date plus a duration
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- `Order + Product` is surprising: does it change the order or return a new one? Write `order.Add(product)`.
+- `Matrix * Matrix` is standard mathematics. Good.
+- `operator true` on a `User` makes `if (user)` legal, which reads like a null check and isn't. Write `user.IsLoggedIn`.
+- An implicit `Version` to `int` loses information silently (2.13.0 and 21.3.0 both become 2130). Make it a named method, if anything.
+- `Date + TimeSpan` matches how people already think (.NET's `DateTime` does exactly this). Good.
+
+</details>
+</div>

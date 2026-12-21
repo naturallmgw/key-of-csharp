@@ -33,7 +33,7 @@ export const T = [
 ['o8','Generics','i','Generic classes and methods, constraints with where, default(T), generic interfaces, covariance and contravariance with in and out','Your own Stack<T> and a Result<T> type for errors','generics'],
 ['o9','Nullability','i','int? and Nullable<T>, nullable reference types, ? and !, the compiler\'s null-state analysis, [NotNullWhen] and friends, turning it on in an old project','Make an old project null-safe, warning by warning','nullability'],
 ['o10','Pattern matching','i','is patterns, switch expressions, type, property, positional, relational and list patterns, and, or and not, discards','A command parser for a text adventure','pattern-matching'],
-['o11','Operators, indexers and conversions','a','Operator overloading, implicit and explicit conversions, indexers, Deconstruct, custom ToString formats','A Money type that cannot add euros to dollars']]},
+['o11','Operators, indexers and conversions','a','Operator overloading, implicit and explicit conversions, indexers, Deconstruct, custom ToString formats','A Money type that cannot add euros to dollars','operators-and-conversions']]},
 
 {id:'a',num:'III',name:'Advanced C#',tag:'Advanced',blurb:'The features that make C# productive and fast: delegates, LINQ, async/await, threads, spans, reflection, source generators, interop and testing.',mods:[
 ['a1','Delegates and lambdas','i','Delegate types, Func, Action and Predicate, lambdas, closures and captured variables, method groups, static lambdas','A tiny rules engine built from lambdas'],
