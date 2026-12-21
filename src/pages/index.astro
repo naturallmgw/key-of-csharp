@@ -66,6 +66,7 @@ const steps = [
           <p class="tlabel">Movement {t.num}{t.optional && <span class="opt">optional</span>}</p>
           <h2>{t.name}</h2>
           <p>{t.blurb}</p>
+          {t.companion && <p class="companion"><a href={t.companion.href}>{t.companion.label} <span aria-hidden="true">↗</span></a></p>}
         </div>
         <div class="prog"><div class="bar"><i></i></div><span class="cnt"></span></div>
       </div>

@@ -332,3 +332,6 @@ details>*:not(summary){margin-left:16px;margin-right:16px}
   *,*::before,*::after{animation:none!important;transition:none!important}
   html{scroll-behavior:auto}
 }
+
+/* link to the companion Unity site, under the Applied track */
+.companion{margin:10px 0 0;font-size:15px}.companion a{font-weight:600}
