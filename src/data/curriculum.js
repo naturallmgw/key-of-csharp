@@ -71,7 +71,7 @@ export const T = [
 ['u3','Coroutines and async in Unity','a','Coroutines (they are iterators), async and await with Awaitable, cancelling when an object is destroyed','A countdown, a spawner and a loading screen three ways','unity-coroutines-async','Advanced 8'],
 ['u4','Jobs, Burst and ECS','a','The job system, the Burst compiler, entities and components, why value types and data layout matter','Move ten thousand objects at a steady frame rate','jobs-burst-ecs','Advanced 10'],
 ['u5','Web APIs with ASP.NET Core','i','Minimal APIs, routing, dependency injection, middleware, configuration, validation','A high-score API for your game','aspnet-core-apis','Advanced 8'],
-['u6','Databases with EF Core','i','DbContext, migrations, how LINQ becomes SQL, change tracking, the N+1 problem','Store the high scores in a real database',null,'Advanced 4'],
+['u6','Databases with EF Core','i','DbContext, migrations, how LINQ becomes SQL, change tracking, the N+1 problem','Store the high scores in a real database','ef-core','Advanced 4'],
 ['u7','Desktop and cross-platform apps','i','WPF and WinUI, .NET MAUI and Avalonia, MVVM and data binding','A level editor for your game',null,'Types 5'],
 ['u8','Shipping your work','i','Publishing and single-file apps, NuGet packages, CI with GitHub Actions, containers, NativeAOT command-line tools','Publish a command-line tool and its package',null,'Foundations 10']]},
 ];

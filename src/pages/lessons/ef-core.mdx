@@ -1,0 +1,553 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Databases with EF Core"
+track: u
+module: u6
+meta: about 55 minutes · 3 programs · a real database run · 5-question quiz · 3 exercises
+lede: "Entity Framework Core lets you work with a database through C# classes and LINQ. That's convenient, and it hides two machines worth understanding: one that turns your LINQ into SQL, and one that tracks every object you load so it can write back only what changed. This lesson builds small versions of both in plain C#, then runs real EF Core against SQLite and shows the SQL it sends, the N+1 problem and how to avoid it, migrations, and a database-backed store for the high-score API."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>LINQ in, SQL out
+
+<Fig name="u6-ef" wide caption="A query on a DbSet isn't compiled to IL that runs in your process: it's kept as an expression tree, which EF Core translates into SQL for the database. Rows come back as objects that the change tracker remembers, so SaveChanges can work out which INSERT, UPDATE and DELETE statements to send." />
+
+Three ideas carry this lesson:
+
+1. **LINQ to a database is data, not code.** `db.Scores.Where(s => s.Points > 1000)` passes an `Expression<Func<Score, bool>>`, a tree describing the lambda (Advanced 4). EF reads that tree and writes SQL. Anything it can't translate is an error, not a silent slow path.
+2. **The context tracks what it loads.** A `DbContext` remembers each entity's original values. When you change a property and call `SaveChanges`, it compares and sends exactly the needed statements, in one transaction.
+3. **Round trips are the cost to watch.** Each query is a trip to the database. Code that queries once per item in a loop (the *N+1 problem*) can make a page do hundreds of trips where one would do.
+
+## <span class="sec-tag">The theory</span>Contexts, queries, tracking and migrations
+
+### The model
+
+Entities are ordinary classes. By convention a property called `Id` is the primary key, a `PlayerId` property plus a `Player` navigation property make a foreign key, and a `List<Score>` on `Player` is the other side of that one-to-many relationship. `OnModelCreating` adds what conventions can't guess: indexes, maximum lengths, unique constraints.
+
+### The DbContext
+
+A `DbContext` is a *unit of work*: open one, query and change things, call `SaveChanges`, dispose it. It isn't thread-safe and it grows as it tracks more objects, so it should live briefly: one per web request (that's why `AddDbContext` registers it as *scoped*, Applied 5).
+
+### Queries
+
+A query is built up as an `IQueryable<T>` and runs only when you enumerate it: `ToList()`, `First()`, `Count()`, `foreach`. `Select` into an anonymous type or a record fetches only those columns. Navigation properties used inside the query (`s.Player.Name`) become joins. `Include` loads related entities along with the main ones. `AsNoTracking()` skips change tracking for read-only queries, which is faster and uses less memory. `ExecuteUpdate` and `ExecuteDelete` change rows in the database directly, without loading them.
+
+### Migrations
+
+A migration is generated C# that changes the database schema to match your model. `dotnet ef migrations add InitialCreate` compares the model with the last migration and writes the difference; `dotnet ef database update` (or `Database.Migrate()` at start-up) applies the ones the database hasn't seen. Migrations go into source control with your code, so every copy of the database can be brought up to date the same way.
+
+<Callout kind="core">
+EF Core can translate <code>s.Points &gt; minimum</code> where <code>minimum</code> is a local variable because the C# compiler captured it in a closure (Core 8), and in the expression tree that closure field appears as a member access on a constant object. EF recognises that pattern, reads the value and sends it as a SQL parameter (<code>@p</code>), never pasted into the SQL text. That's why LINQ queries are safe from SQL injection, and why the database can reuse one query plan for every value. <code>FromSqlRaw</code> with string concatenation throws that protection away; <code>FromSql</code> with an interpolated string keeps it.
+</Callout>
+
+## <span class="sec-tag">The code</span>The two machines, built by hand
+
+EF Core can't run in the browser, so these programs model its two main jobs. Real EF output follows in the project.
+
+<Run title="1. An expression tree becomes SQL">
+
+```csharp
+using System.Linq.Expressions;
+using System.Text;
+
+int minimum = 1000;
+Expression<Func<Score, bool>> filter = s => s.Game == "rally" && s.Points > minimum;
+Func<Score, bool> compiled = s => s.Game == "rally" && s.Points > minimum;
+
+Console.WriteLine($"as a Func:       {compiled.Method.Name} (IL, can only be run)");
+Console.WriteLine($"as an Expression: {filter.Body.NodeType}: {filter.Body}");
+
+var sql = new SqlWriter();
+string where = sql.Translate(filter.Body);
+Console.WriteLine($"SELECT * FROM Scores WHERE {where}");
+foreach (var (name, value) in sql.Parameters) Console.WriteLine($"  {name} = {value}");
+
+record Score(string Game, string Player, int Points);
+
+class SqlWriter
+{
+    public readonly List<(string Name, object? Value)> Parameters = new();
+
+    public string Translate(Expression e) => e switch
+    {
+        BinaryExpression b => $"({Translate(b.Left)} {Op(b.NodeType)} {Translate(b.Right)})",
+        MemberExpression { Expression: ParameterExpression } m => $"\"{m.Member.Name}\"",   // a column
+        MemberExpression { Expression: ConstantExpression c } m => Parameter(                 // a captured variable
+            ((System.Reflection.FieldInfo)m.Member).GetValue(c.Value)),
+        ConstantExpression c => c.Value is string s ? $"'{s.Replace("'", "''")}'" : $"{c.Value}",
+        _ => throw new NotSupportedException($"can't translate {e.NodeType}: {e}"),
+    };
+
+    private string Parameter(object? value)
+    {
+        string name = $"@p{Parameters.Count}";
+        Parameters.Add((name, value));
+        return name;
+    }
+
+    private static string Op(ExpressionType t) => t switch
+    {
+        ExpressionType.Equal => "=", ExpressionType.NotEqual => "<>",
+        ExpressionType.GreaterThan => ">", ExpressionType.LessThan => "<",
+        ExpressionType.AndAlso => "AND", ExpressionType.OrElse => "OR",
+        _ => throw new NotSupportedException(t.ToString()),
+    };
+}
+```
+
+```text
+as a Func:       <<Main>$>b__1 (IL, can only be run)
+as an Expression: AndAlso: ((s.Game == "rally") AndAlso (s.Points > value(Program+<>c__DisplayClass0_0).minimum))
+SELECT * FROM Scores WHERE (("Game" = 'rally') AND ("Points" > @p0))
+  @p0 = 1000
+```
+
+</Run>
+
+The same lambda, written to an `Expression<...>`, becomes a tree the program can walk. Members of the lambda's parameter became columns, the string constant became SQL text, and the captured `minimum` became a parameter, which is exactly how EF Core handles each. Real EF supports hundreds of node types and methods (`Contains`, `StartsWith`, date functions, joins), but anything it doesn't know ends in the same `NotSupportedException` idea: an error, before any SQL is sent.
+
+<Run title="2. A change tracker">
+
+```csharp
+var tracker = new ChangeTracker();
+var ana = tracker.Attach(new Player { Id = 1, Name = "ana", Level = 3 });
+var kiri = tracker.Attach(new Player { Id = 2, Name = "kiri", Level = 5 });
+
+ana.Level = 4;                                        // change one property
+kiri.Name = "kiri";                                   // "change" to the same value
+var tomas = tracker.Add(new Player { Name = "tomas", Level = 1 });
+tracker.Remove(kiri);
+
+foreach (string statement in tracker.SaveChanges()) Console.WriteLine(statement);
+
+class Player { public int Id; public string Name = ""; public int Level; }
+
+class ChangeTracker
+{
+    private enum State { Unchanged, Added, Deleted }
+    private readonly Dictionary<Player, (State State, Dictionary<string, object?> Original)> entries = new(ReferenceEqualityComparer.Instance);
+
+    public Player Attach(Player p) { entries[p] = (State.Unchanged, Snapshot(p)); return p; }
+    public Player Add(Player p) { entries[p] = (State.Added, Snapshot(p)); return p; }
+    public void Remove(Player p) => entries[p] = (State.Deleted, entries[p].Original);
+
+    public IEnumerable<string> SaveChanges()
+    {
+        foreach (var (p, (state, original)) in entries)
+        {
+            if (state == State.Added) { yield return $"INSERT INTO Players (Name, Level) VALUES ('{p.Name}', {p.Level})"; continue; }
+            if (state == State.Deleted) { yield return $"DELETE FROM Players WHERE Id = {p.Id}"; continue; }
+            var changed = Snapshot(p).Where(kv => !Equals(kv.Value, original[kv.Key])).Select(kv => $"{kv.Key} = {kv.Value}").ToList();
+            if (changed.Count > 0) yield return $"UPDATE Players SET {string.Join(", ", changed)} WHERE Id = {p.Id}";
+        }
+    }
+
+    private static Dictionary<string, object?> Snapshot(Player p) =>
+        typeof(Player).GetFields().Where(f => f.Name != "Id").ToDictionary(f => f.Name, f => f.GetValue(p));
+}
+```
+
+```text
+UPDATE Players SET Level = 4 WHERE Id = 1
+DELETE FROM Players WHERE Id = 2
+INSERT INTO Players (Name, Level) VALUES ('tomas', 1)
+```
+
+</Run>
+
+Because the tracker kept a snapshot of each entity's original values, it sent an `UPDATE` only for the one property that really changed, nothing for `kiri.Name` (same value), a `DELETE` for the removed player and an `INSERT` for the new one. EF Core's snapshot tracking works this way, and `ChangeTracker.DebugView` shows the same states.
+
+<Run title="3. The N+1 problem, counted">
+
+```csharp
+var db = new FakeDatabase();
+
+Console.WriteLine("N+1: one query for the players, then one per player");
+db.Trips = 0;
+foreach (var player in db.Query("SELECT * FROM Players", () => db.Players))
+{
+    int count = db.Query($"SELECT COUNT(*) FROM Scores WHERE PlayerId = {player.Id}",
+                         () => db.Scores.Count(s => s.PlayerId == player.Id));
+    Console.WriteLine($"  {player.Name}: {count} scores");
+}
+Console.WriteLine($"  -> {db.Trips} round trips");
+
+Console.WriteLine("One query with a join and GROUP BY");
+db.Trips = 0;
+var counts = db.Query("SELECT p.Name, COUNT(s.Id) FROM Players p LEFT JOIN Scores s ... GROUP BY p.Name",
+    () => db.Players.Select(p => (p.Name, Count: db.Scores.Count(s => s.PlayerId == p.Id))).ToList());
+foreach (var (name, count) in counts) Console.WriteLine($"  {name}: {count} scores");
+Console.WriteLine($"  -> {db.Trips} round trip");
+
+record Player(int Id, string Name);
+record Score(int Id, int PlayerId, int Points);
+
+class FakeDatabase
+{
+    public int Trips;
+    public readonly List<Player> Players = Enumerable.Range(1, 6).Select(i => new Player(i, $"player{i}")).ToList();
+    public readonly List<Score> Scores = Enumerable.Range(1, 20).Select(i => new Score(i, i % 6 + 1, i * 100)).ToList();
+
+    public T Query<T>(string sql, Func<T> run)
+    {
+        Trips++;                                     // on a real network, each of these is a round trip: ~1 ms or more
+        return run();
+    }
+}
+```
+
+```text
+N+1: one query for the players, then one per player
+  player1: 3 scores
+  player2: 4 scores
+  player3: 4 scores
+  player4: 3 scores
+  player5: 3 scores
+  player6: 3 scores
+  -> 7 round trips
+One query with a join and GROUP BY
+  player1: 3 scores
+  player2: 4 scores
+  player3: 4 scores
+  player4: 3 scores
+  player5: 3 scores
+  player6: 3 scores
+  -> 1 round trip
+```
+
+</Run>
+
+Six players cost seven trips; a thousand would cost a thousand and one, and each trip has a fixed cost (network, parsing, planning) far larger than the work of counting a few rows. The fix is to ask the database for everything in one query, which in EF Core means projecting with `Select` (or loading with `Include`) instead of querying inside a loop.
+
+## <span class="sec-tag">The project</span>Store the high scores in a real database
+
+### The real thing, with SQLite
+
+This console app uses EF Core 10 with SQLite, a database in a single file. It needs the `Microsoft.EntityFrameworkCore.Sqlite` package and, for migrations, `Microsoft.EntityFrameworkCore.Design` and the `dotnet-ef` tool (`dotnet tool install -g dotnet-ef`). The model:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+
+public class Player
+{
+    public int Id { get; set; }
+    public required string Name { get; set; }
+    public List<Score> Scores { get; } = new();          // one player has many scores
+}
+
+public class Score
+{
+    public int Id { get; set; }
+    public required string Game { get; set; }
+    public int Points { get; set; }
+    public DateTime At { get; set; }
+    public int PlayerId { get; set; }                    // foreign key
+    public Player Player { get; set; } = null!;          // navigation property
+}
+
+public class GameDb : DbContext
+{
+    public DbSet<Player> Players => Set<Player>();
+    public DbSet<Score> Scores => Set<Score>();
+
+    public static Action<string>? Log;                   // where to send the SQL EF runs
+
+    protected override void OnConfiguring(DbContextOptionsBuilder options) => options
+        .UseSqlite("Data Source=scores.db")
+        .LogTo(m => Log?.Invoke(m), [DbLoggerCategory.Database.Command.Name], Microsoft.Extensions.Logging.LogLevel.Information);
+
+    protected override void OnModelCreating(ModelBuilder model)
+    {
+        model.Entity<Player>().HasIndex(p => p.Name).IsUnique();
+        model.Entity<Score>().Property(s => s.Game).HasMaxLength(20);
+        model.Entity<Score>().HasIndex(s => new { s.Game, s.Points });   // fast "top scores for a game"
+    }
+}
+```
+
+`dotnet ef migrations add InitialCreate` generated a migration whose `Up` method creates both tables, their keys, the foreign key from `Scores.PlayerId` to `Players.Id` with cascading delete, and three indexes (the two from `OnModelCreating` plus one EF adds for the foreign key). The program applies it and then exercises each idea from this lesson:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+
+File.Delete("scores.db");
+var sql = new List<string>();
+GameDb.Log = m => sql.Add(m);
+
+using (var db = new GameDb())
+{
+    db.Database.Migrate();                                       // create the tables from the migration
+
+    var ana = new Player { Name = "ana" };
+    var kiri = new Player { Name = "kiri" };
+    ana.Scores.Add(new Score { Game = "rally", Points = 4200, At = new DateTime(2026, 12, 1) });
+    ana.Scores.Add(new Score { Game = "kart", Points = 800, At = new DateTime(2026, 12, 2) });
+    kiri.Scores.Add(new Score { Game = "rally", Points = 5100, At = new DateTime(2026, 12, 3) });
+    db.Players.AddRange(ana, kiri);
+    sql.Clear();
+    int saved = db.SaveChanges();
+    Console.WriteLine($"1. SaveChanges wrote {saved} rows in {sql.Count} commands");
+}
+
+using (var db = new GameDb())
+{
+    sql.Clear();
+    var top = db.Scores
+        .Where(s => s.Game == "rally" && s.Points > 1000)
+        .OrderByDescending(s => s.Points)
+        .Select(s => new { s.Player.Name, s.Points })
+        .Take(10)
+        .ToList();
+    Console.WriteLine("2. Top rally scores: " + string.Join(", ", top.Select(t => $"{t.Name} {t.Points}")));
+    Console.WriteLine(Sql(sql[0]));
+}
+
+using (var db = new GameDb())
+{
+    sql.Clear();
+    foreach (var p in db.Players.ToList())                        // N+1: one query for players...
+        Console.WriteLine($"   {p.Name}: {db.Scores.Count(s => s.PlayerId == p.Id)} scores");   // ...plus one per player
+    Console.WriteLine($"3. N+1 version ran {sql.Count} queries");
+
+    sql.Clear();
+    var counts = db.Players.Select(p => new { p.Name, Count = p.Scores.Count }).ToList();
+    Console.WriteLine($"   one query: {string.Join(", ", counts.Select(c => $"{c.Name} {c.Count}"))} ({sql.Count} query)");
+    Console.WriteLine(Sql(sql[0]));
+}
+
+using (var db = new GameDb())
+{
+    var kiri = db.Players.Include(p => p.Scores).Single(p => p.Name == "kiri");
+    kiri.Scores[0].Points += 50;                                   // EF notices this change
+    kiri.Scores.Add(new Score { Game = "kart", Points = 950, At = new DateTime(2026, 12, 4) });
+    db.ChangeTracker.DetectChanges();
+    Console.WriteLine("4. Change tracker before saving:");
+    foreach (var e in db.ChangeTracker.Entries())
+        Console.WriteLine($"   {e.Entity.GetType().Name,-6} {e.State}");
+    sql.Clear();
+    db.SaveChanges();
+    foreach (var cmd in sql) Console.WriteLine(Sql(cmd));
+}
+
+try
+{
+    using var db = new GameDb();
+    var bad = db.Scores.Where(s => Rules.IsLucky(s.Points)).ToList();    // a C# method EF can't translate
+}
+catch (InvalidOperationException e)
+{
+    Console.WriteLine("5. " + string.Join("\n   ", e.Message.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Take(6)));
+}
+
+
+static string Sql(string log)
+{
+    int i = log.IndexOf("]\n", StringComparison.Ordinal);       // EF's log: a header line, then the SQL
+    var lines = (i >= 0 ? log[(i + 2)..] : log).Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToList();
+    int indent = lines.Min(l => l.Length - l.TrimStart().Length);
+    return string.Join("\n", lines.Select(l => "   " + l[indent..]));
+}
+
+static class Rules { public static bool IsLucky(int n) => n % 7 == 0; }
+```
+
+Its real output, with the SQL that EF sent:
+
+```text
+1. SaveChanges wrote 5 rows in 5 commands
+2. Top rally scores: kiri 5100, ana 4200
+   SELECT "p"."Name", "s0"."Points"
+   FROM (
+       SELECT "s"."PlayerId", "s"."Points"
+       FROM "Scores" AS "s"
+       WHERE "s"."Game" = 'rally' AND "s"."Points" > 1000
+       ORDER BY "s"."Points" DESC
+       LIMIT @p
+   ) AS "s0"
+   INNER JOIN "Players" AS "p" ON "s0"."PlayerId" = "p"."Id"
+   ORDER BY "s0"."Points" DESC
+   ana: 2 scores
+   kiri: 1 scores
+3. N+1 version ran 3 queries
+   one query: ana 2, kiri 1 (1 query)
+   SELECT "p"."Name", (
+       SELECT COUNT(*)
+       FROM "Scores" AS "s"
+       WHERE "p"."Id" = "s"."PlayerId") AS "Count"
+   FROM "Players" AS "p"
+4. Change tracker before saving:
+   Score  Added
+   Score  Modified
+   Player Unchanged
+   UPDATE "Scores" SET "Points" = @p0
+   WHERE "Id" = @p1
+   RETURNING 1;
+   INSERT INTO "Scores" ("At", "Game", "PlayerId", "Points")
+   VALUES (@p0, @p1, @p2, @p3)
+   RETURNING "Id";
+5. The LINQ expression 'DbSet<Score>()
+   .Where(s => Rules.IsLucky(s.Points))' could not be translated. Additional information:
+   Translation of method 'Rules.IsLucky' failed. ... Either rewrite the query in a form that can be
+   translated, or switch to client evaluation explicitly by inserting a call to 'AsEnumerable', ...
+```
+
+What it shows:
+
+1. Saving two new players and their three scores took five `INSERT` commands, one transaction. EF filled in each `Id` from the database and set each score's `PlayerId` from the navigation property.
+2. The LINQ query became one SQL statement: the `Where` and `OrderBy` became `WHERE` and `ORDER BY`, `Take(10)` became `LIMIT @p` (a parameter), and using `s.Player.Name` in the `Select` became an `INNER JOIN`. Only two columns came back.
+3. The loop ran three queries for two players (N+1). Projecting `p.Scores.Count` instead gave the same answer in one query.
+4. The change tracker saw one modified score and one added score; `SaveChanges` sent an `UPDATE` of only the `Points` column and one `INSERT`.
+5. A query calling an ordinary C# method can't be translated, and EF says so instead of quietly loading the whole table into memory. Either express the condition in translatable terms (`s.Points % 7 == 0` works) or deliberately switch to in-memory filtering with `AsEnumerable()` after narrowing the query down.
+
+### Plugging it into the API
+
+The API from Applied 5 talks only to `IScoreStore`, so a database-backed store is one new class and two changed registration lines. The `DbContext` takes its options from DI, and the store is scoped, like the context it uses:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+
+public class ScoreRow                                    // the table row; the API's Score record stays as it is
+{
+    public int Id { get; set; }
+    public required string Game { get; set; }
+    public required string Player { get; set; }
+    public int Points { get; set; }
+    public DateTimeOffset At { get; set; }
+}
+
+public class ScoresDb(DbContextOptions<ScoresDb> options) : DbContext(options)
+{
+    public DbSet<ScoreRow> Scores => Set<ScoreRow>();
+
+    protected override void OnModelCreating(ModelBuilder model)
+    {
+        model.Entity<ScoreRow>().Property(s => s.Game).HasMaxLength(20);
+        model.Entity<ScoreRow>().Property(s => s.Player).HasMaxLength(16);
+        model.Entity<ScoreRow>().HasIndex(s => new { s.Game, s.Points });
+    }
+}
+
+public sealed class EfScoreStore(ScoresDb db, TimeProvider clock) : IScoreStore   // scoped: one per request
+{
+    public Score Add(NewScore s)
+    {
+        var row = new ScoreRow { Game = s.Game, Player = s.Player, Points = s.Points, At = clock.GetUtcNow() };
+        db.Scores.Add(row);
+        db.SaveChanges();
+        return new Score(row.Game, row.Player, row.Points, row.At);
+    }
+
+    public IReadOnlyList<Score> Top(string game, int count) =>
+        db.Scores.AsNoTracking()                                  // read-only: skip change tracking
+            .Where(s => s.Game == game)
+            .OrderByDescending(s => s.Points)
+            .Take(count)
+            .Select(s => new Score(s.Game, s.Player, s.Points, s.At))
+            .ToList();
+
+    public bool Clear(string game) => db.Scores.Where(s => s.Game == game).ExecuteDelete() > 0;   // one DELETE, no loading
+}
+```
+
+```csharp
+// In Program.cs, replacing the in-memory store:
+builder.Services.AddDbContext<ScoresDb>(o => o.UseSqlite("Data Source=scores.db"));   // scoped by default
+builder.Services.AddScoped<IScoreStore, EfScoreStore>();
+```
+
+With these changes the API's endpoints were unchanged, and the same requests as in Applied 5 returned the same JSON, now stored in `scores.db`, surviving restarts. `ExecuteDelete` removes a game's scores with a single `DELETE ... WHERE` without loading them first, and `AsNoTracking` makes the read-only top-scores query cheaper. For a production service, make the interface asynchronous (`Task<Score> AddAsync(...)` with `SaveChangesAsync` and `ToListAsync`) so request threads aren't blocked waiting for the database (Core 10).
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why can EF Core translate db.Scores.Where(s => s.Points > 1000) into SQL?", o:["It decompiles your IL","The lambda is passed as an expression tree, which EF can read and translate","It runs the lambda on every row in memory","SQL is built into C#"], a:1, w:"IQueryable methods take Expression<Func<...>>, a data structure describing the code."},
+{q:"When does a LINQ query against a DbSet actually run?", o:["When you write it","When you enumerate it: ToList, First, Count, foreach","When the context is created","When SaveChanges is called"], a:1, w:"Until then it's only a description being built up."},
+{q:"What does the change tracker let SaveChanges do?", o:["Send every column of every entity","Send only the statements for what actually changed","Skip transactions","Undo changes"], a:1, w:"It compares current values with the snapshot taken when entities were loaded."},
+{q:"A page shows 50 players and their score counts, and runs 51 queries. What is this called and how do you fix it?", o:["A deadlock; add a lock","The N+1 problem; project or Include so one query fetches everything","A migration; run database update","Normal; nothing to fix"], a:1, w:"Each round trip has a fixed cost; ask for all the data at once."},
+{q:"What is a migration?", o:["A copy of the database","Generated C# that changes the schema to match the model, kept in source control","A backup","A LINQ query"], a:1, w:"dotnet ef migrations add writes it; database update or Migrate() applies it."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Teach the translator a method
+
+Extend program 1's `SqlWriter` so that `s.Player.StartsWith("a")` (on a string column) translates to `"Player" LIKE @p0` with the parameter `a%`.
+
+<details>
+<summary>Show a solution</summary>
+
+Add one case to `Translate`, before the fallback:
+
+```csharp
+MethodCallExpression { Method.Name: "StartsWith", Object: MemberExpression column } call
+    when call.Arguments[0] is ConstantExpression prefix
+    => $"{Translate(column)} LIKE {Parameter(prefix.Value + "%")}",
+```
+
+Real EF also escapes `%` and `_` inside the prefix, so a player name containing them can't widen the match.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fix the slow leaderboard
+
+This endpoint is slow with many players. Find two problems and rewrite it.
+
+```csharp
+app.MapGet("/leaderboard", (GameDb db) =>
+{
+    var result = new List<object>();
+    foreach (var p in db.Players.ToList())
+    {
+        var best = db.Scores.Where(s => s.PlayerId == p.Id).ToList().Max(s => s.Points);
+        result.Add(new { p.Name, best });
+    }
+    return result.OrderByDescending(r => ((dynamic)r).best).Take(10);
+});
+```
+
+<details>
+<summary>Show a solution</summary>
+
+It runs one query per player (N+1), loads every score of each player into memory just to find the maximum, and sorts and trims in memory after loading everything. One query does all of it in the database:
+
+```csharp
+app.MapGet("/leaderboard", (GameDb db) =>
+    db.Players
+        .Where(p => p.Scores.Any())
+        .Select(p => new { p.Name, Best = p.Scores.Max(s => s.Points) })
+        .OrderByDescending(x => x.Best)
+        .Take(10)
+        .AsNoTracking()
+        .ToList());
+```
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Add a column
+
+You want to store which car each score was set with. List the steps to add a `Car` column to `Score` in a project that already has a database with real data in it.
+
+<details>
+<summary>Show the answer</summary>
+
+1. Add `public string? Car { get; set; }` to `Score` (nullable, so existing rows are valid; or give it a default value in `OnModelCreating` with `HasDefaultValue("unknown")`).
+2. Run `dotnet ef migrations add AddCarToScore`. Read the generated migration: it should contain one `AddColumn` call, and nothing that drops data.
+3. Apply it with `dotnet ef database update` locally, and in production with `Migrate()` at start-up or a generated SQL script (`dotnet ef migrations script`) that a person reviews first.
+4. Commit the model change and the migration together.
+
+</details>
+</div>
