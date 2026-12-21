@@ -1,0 +1,477 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Records and equality"
+track: o
+module: o7
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Many types are just data: an order, a coordinate, a message, a configuration. Records give you those types in one line, with value equality, a readable ToString, deconstruction and non-destructive copies with with. This lesson also untangles equality in C#: value versus reference equality, ==, Equals, IEquatable<T> and ReferenceEquals. The project is an immutable order model you can share safely."
+next:
+  href: lessons/generics/
+  label: "Next: Generics"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Same object, or same values?
+
+<Fig name="o7-records" wide caption="Two separate objects holding the same data are <b>not equal</b> if they're ordinary classes: <code>==</code> asks whether they're the same object. For <b>records</b>, <code>==</code> compares the values, property by property, so the two orders are equal." />
+
+Three ideas carry this lesson:
+
+1. **A record is a class (or struct) designed to hold data.** `record Order(int Id, string Item, int Quantity);` declares the type, a constructor, three read-only properties, value equality, `ToString`, `Deconstruct` and `with` support, all from one line.
+2. **Value equality is about what an object contains.** Two `Order` records with the same id, item and quantity are equal and have equal hash codes, so they work as dictionary keys and in hash sets the way you'd expect.
+3. **Immutable data is easy to share.** A record with positional properties can't be changed after it's created. To "change" one you make a copy with `with`. Nobody holding the old one is surprised, and two threads can read it at once without locks.
+
+## <span class="sec-tag">The theory</span>Records, with and the many kinds of equal
+
+### Positional records
+
+```csharp
+record Order(int Id, string Item, int Quantity);          // a class
+record struct Point(double X, double Y);                  // a mutable struct
+readonly record struct Money(decimal Amount, string Currency);   // an immutable struct
+```
+
+The parameters become `init`-only properties for `record` and `readonly record struct` (a plain `record struct` gets `get; set;`). You can add more members in a body, override `ToString`, add validation, or implement interfaces, just like a class.
+
+### Records with a body
+
+```csharp
+record Product(string Name, decimal Price)
+{
+    public decimal Price { get; init; } = Price >= 0 ? Price : throw new ArgumentOutOfRangeException(nameof(Price));
+    public bool IsFree => Price == 0;
+}
+```
+
+Redeclaring a positional property lets you add a check; the parameter `Price` initialises it.
+
+### with expressions
+
+`var bigger = order with { Quantity = 5 };` copies every property, then changes the ones listed. The copy is *shallow*: if a property holds a list, the copy shares the same list.
+
+### Equality in C#
+
+| Question | How to ask it |
+|---|---|
+| Are these the same object? | `ReferenceEquals(a, b)` |
+| Are these equal in value? | `a.Equals(b)`, or `==` when the type defines it |
+| Default for classes | `==` and `Equals` mean "same object" |
+| Default for structs | `Equals` compares every field (slowly, using reflection); `==` isn't defined |
+| Records | `==` and `Equals` compare every property; `GetHashCode` matches |
+| Strings | `==` compares characters (string overrides it) |
+
+To give your own class value equality, implement `IEquatable<T>`, override `Equals(object?)` and `GetHashCode` together, and add `==` and `!=` operators. Records write all of that for you, which is their biggest practical advantage.
+
+### Records and inheritance
+
+A record can derive from another record. Equality then also checks that both objects are the same record type, so a `Square(2)` never equals a `Rectangle(2, 2)` even if every shared property matches. A record can't derive from an ordinary class, and a class can't derive from a record.
+
+<Callout kind="core">
+The compiler writes a record's members as ordinary C#: a constructor, the properties, <code>Equals(Order? other)</code> comparing each field with <code>EqualityComparer&lt;T&gt;.Default</code>, a matching <code>GetHashCode</code>, <code>==</code> and <code>!=</code>, a <code>PrintMembers</code> helper used by <code>ToString</code>, <code>Deconstruct</code>, and a hidden copy constructor plus a <code>&lt;Clone&gt;$</code> method that <code>with</code> calls before setting the changed properties. There's no runtime magic: decompile a record and you'll see about a hundred lines. Core 8 does exactly that.
+</Callout>
+
+## <span class="sec-tag">The code</span>Records at work
+
+<Run title="1. A record in one line">
+
+```csharp
+var a = new Order(7, "lamp", 2);
+var b = new Order(7, "lamp", 2);
+var c = new Order(8, "lamp", 2);
+
+Console.WriteLine(a);
+Console.WriteLine($"a == b: {a == b}, a.Equals(b): {a.Equals(b)}, same object: {ReferenceEquals(a, b)}");
+Console.WriteLine($"a == c: {a == c}");
+Console.WriteLine($"hash codes match: {a.GetHashCode() == b.GetHashCode()}");
+
+var (id, item, qty) = a;                       // deconstruction
+Console.WriteLine($"order {id}: {qty} x {item}");
+// a.Quantity = 3;                             // error CS8852: init-only property
+
+record Order(int Id, string Item, int Quantity);
+```
+
+```text
+Order { Id = 7, Item = lamp, Quantity = 2 }
+a == b: True, a.Equals(b): True, same object: False
+a == c: False
+hash codes match: True
+order 7: 2 x lamp
+```
+
+</Run>
+
+<Run title="2. The same type as a class, written by hand">
+
+```csharp
+var a = new OrderClass(7, "lamp", 2);
+var b = new OrderClass(7, "lamp", 2);
+Console.WriteLine(a);
+Console.WriteLine($"a == b: {a == b}, Equals: {a.Equals(b)}");
+
+var set = new HashSet<OrderClass> { a, b };
+Console.WriteLine($"set holds {set.Count} orders");
+
+class OrderClass(int id, string item, int quantity)
+{
+    public int Id { get; } = id;
+    public string Item { get; } = item;
+    public int Quantity { get; } = quantity;
+}
+```
+
+```text
+OrderClass
+a == b: False, Equals: False
+set holds 2 orders
+```
+
+</Run>
+
+Without records you'd need about forty lines of `Equals`, `GetHashCode`, `==`, `!=` and `ToString` to make `OrderClass` behave like the record in program 1. With them missing, two orders with identical contents are different, and a hash set keeps both.
+
+<Run title="3. with: non-destructive changes">
+
+```csharp
+var original = new Character("Ana", "Mage", Level: 3, Gold: 120);
+var levelled = original with { Level = original.Level + 1 };
+var rich = levelled with { Gold = 999 };
+
+Console.WriteLine(original);
+Console.WriteLine(levelled);
+Console.WriteLine(rich);
+Console.WriteLine($"original changed? {original.Level != 3}");
+
+var party = new Party("Hawks", new List<string> { "Ana" });
+var copy = party with { Name = "Ravens" };
+copy.Members.Add("Bo");                          // shallow copy: the list is shared!
+Console.WriteLine($"{party.Name}: {string.Join(",", party.Members)} / {copy.Name}: {string.Join(",", copy.Members)}");
+
+record Character(string Name, string Class, int Level, int Gold);
+record Party(string Name, List<string> Members);
+```
+
+```text
+Character { Name = Ana, Class = Mage, Level = 3, Gold = 120 }
+Character { Name = Ana, Class = Mage, Level = 4, Gold = 120 }
+Character { Name = Ana, Class = Mage, Level = 4, Gold = 999 }
+original changed? False
+Hawks: Ana,Bo / Ravens: Ana,Bo
+```
+
+</Run>
+
+The last line shows the catch: `with` copies the *reference* to the list, so both parties share one list. For truly immutable records, use immutable collections such as `ImmutableList<T>` (Advanced 6) or copy the list yourself.
+
+<Run title="4. Record structs and validation">
+
+```csharp
+var p = new Point(3, 4);
+p.X = 10;                                    // record struct: properties are settable
+Console.WriteLine($"{p}, length {p.Length}");
+
+var price = new Product("Book", 12.99m);
+Console.WriteLine($"{price}, free? {price.IsFree}");
+try { _ = new Product("Bad", -1m); }
+catch (ArgumentOutOfRangeException) { Console.WriteLine("negative price refused"); }
+
+var m1 = new Money(5m, "EUR");
+var m2 = m1 with { Amount = 7m };
+Console.WriteLine($"{m1} -> {m2}, still equal? {m1 == m2}");
+
+record struct Point(double X, double Y)
+{
+    public readonly double Length => Math.Sqrt(X * X + Y * Y);
+}
+
+record Product(string Name, decimal Price)
+{
+    public decimal Price { get; init; } = Price >= 0 ? Price : throw new ArgumentOutOfRangeException(nameof(Price));
+    public bool IsFree => Price == 0;
+}
+
+readonly record struct Money(decimal Amount, string Currency);
+```
+
+```text
+Point { X = 10, Y = 4, Length = 10.770329614269007 }, length 10.770329614269007
+Product { Name = Book, Price = 12.99, IsFree = False }, free? False
+negative price refused
+Money { Amount = 5, Currency = EUR } -> Money { Amount = 7, Currency = EUR }, still equal? False
+```
+
+</Run>
+
+<Run title="5. Records as dictionary keys">
+
+```csharp
+var prices = new Dictionary<Route, decimal>
+{
+    [new Route("Dhaka", "Sylhet")] = 15m,
+    [new Route("Dhaka", "Chittagong")] = 12m,
+};
+
+var asked = new Route("Dhaka", "Sylhet");          // a new object, equal in value
+Console.WriteLine($"price: {prices[asked]}");
+Console.WriteLine($"unknown route known? {prices.ContainsKey(new Route("Sylhet", "Dhaka"))}");
+
+var visits = new HashSet<Route>();
+foreach (var r in new[] { asked, new Route("Dhaka", "Sylhet"), new Route("Dhaka", "Chittagong") })
+    Console.WriteLine($"{r.From} to {r.To}: first time? {visits.Add(r)}");
+
+record Route(string From, string To);
+```
+
+```text
+price: 15
+unknown route known? False
+Dhaka to Sylhet: first time? True
+Dhaka to Sylhet: first time? False
+Dhaka to Chittagong: first time? True
+```
+
+</Run>
+
+Value equality is what makes this work: the `Route` used to look up a price is a different object from the one stored, but it's equal, with the same hash code, so the dictionary finds it.
+
+<Run title="6. Equality by hand: IEquatable<T> and ==">
+
+```csharp
+var a = new Isbn("978-0-441-17271-9");
+var b = new Isbn("9780441172719");
+Console.WriteLine($"{a} == {b}: {a == b}");
+Console.WriteLine($"in a set: {new HashSet<Isbn> { a, b }.Count} item");
+Console.WriteLine($"same object: {ReferenceEquals(a, b)}");
+
+class Isbn : IEquatable<Isbn>
+{
+    public string Digits { get; }
+    public Isbn(string text) => Digits = new string(text.Where(char.IsDigit).ToArray());
+
+    public bool Equals(Isbn? other) => other is not null && Digits == other.Digits;
+    public override bool Equals(object? obj) => Equals(obj as Isbn);
+    public override int GetHashCode() => Digits.GetHashCode();
+    public static bool operator ==(Isbn? x, Isbn? y) => x is null ? y is null : x.Equals(y);
+    public static bool operator !=(Isbn? x, Isbn? y) => !(x == y);
+    public override string ToString() => Digits;
+}
+```
+
+```text
+9780441172719 == 9780441172719: True
+in a set: 1 item
+same object: False
+```
+
+</Run>
+
+Sometimes a record's "every property" rule isn't what you want. Here two ISBNs are equal when their *digits* match, even if one was typed with hyphens. That needs a hand-written class, and these five members are the complete, correct set.
+
+## <span class="sec-tag">The project</span>An immutable order model
+
+Orders move through states (placed, paid, shipped) and accumulate lines. Every operation returns a *new* `Order`, so earlier versions stay valid. That makes an undo history and safe sharing between parts of a program trivial.
+
+<Run title="7. Immutable orders">
+
+```csharp
+using System.Collections.Immutable;
+
+var history = new List<Order>();
+var order = Order.Create(1001, "Ana");                            history.Add(order);
+order = order.AddLine(new Line("Keyboard", 1, 49.99m));          history.Add(order);
+order = order.AddLine(new Line("Cable", 2, 4.50m));              history.Add(order);
+order = order.AddLine(new Line("Keyboard", 1, 49.99m));          history.Add(order);
+order = order.Pay();                                             history.Add(order);
+order = order.Ship("TRK-42");                                    history.Add(order);
+
+foreach (var (o, i) in history.Select((o, i) => (o, i)))
+    Console.WriteLine($"v{i}: {o.Status,-7} {o.Lines.Count} lines, total {o.Total,6:F2}");
+
+Console.WriteLine($"v2 is still exactly as it was: {history[2].Lines.Count} lines, {history[2].Status}");
+try { history[5].AddLine(new Line("Mouse", 1, 19m)); }
+catch (InvalidOperationException e) { Console.WriteLine($"refused: {e.Message}"); }
+Console.WriteLine(string.Join("\n", order.Lines.Select(l => $"  {l.Quantity} x {l.Product} @ {l.UnitPrice}")));
+
+record Line(string Product, int Quantity, decimal UnitPrice)
+{
+    public decimal Subtotal => Quantity * UnitPrice;
+}
+
+enum Status { Placed, Paid, Shipped }
+
+record Order(int Id, string Customer, ImmutableList<Line> Lines, Status Status, string? Tracking)
+{
+    public static Order Create(int id, string customer) => new(id, customer, ImmutableList<Line>.Empty, Status.Placed, null);
+
+    public decimal Total => Lines.Sum(l => l.Subtotal);
+
+    public Order AddLine(Line line)
+    {
+        if (Status != Status.Placed) throw new InvalidOperationException($"order is already {Status}");
+        int i = Lines.FindIndex(l => l.Product == line.Product && l.UnitPrice == line.UnitPrice);
+        var lines = i < 0 ? Lines.Add(line) : Lines.SetItem(i, Lines[i] with { Quantity = Lines[i].Quantity + line.Quantity });
+        return this with { Lines = lines };
+    }
+
+    public Order Pay() => Status == Status.Placed && Lines.Count > 0
+        ? this with { Status = Status.Paid }
+        : throw new InvalidOperationException("only a placed order with lines can be paid");
+
+    public Order Ship(string tracking) => Status == Status.Paid
+        ? this with { Status = Status.Shipped, Tracking = tracking }
+        : throw new InvalidOperationException("only a paid order can ship");
+}
+```
+
+```text
+v0: Placed  0 lines, total   0.00
+v1: Placed  1 lines, total  49.99
+v2: Placed  2 lines, total  58.99
+v3: Placed  2 lines, total 108.98
+v4: Paid    2 lines, total 108.98
+v5: Shipped 2 lines, total 108.98
+v2 is still exactly as it was: 2 lines, Placed
+refused: order is already Shipped
+  2 x Keyboard @ 49.99
+  2 x Cable @ 4.50
+```
+
+</Run>
+
+`ImmutableList<T>` returns a new list from `Add` and `SetItem` instead of changing the old one, and it shares most of its internal structure with the previous version, so keeping every version is cheap. Records plus immutable collections give you data that can't be changed behind your back, which removes a whole class of bugs in large programs.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"record P(int X); new P(1) == new P(1) is...", o:["false: different objects","true: records compare values","a compile error","true only for record structs"], a:1, w:"Records generate == and Equals that compare every property."},
+{q:"What does var b = a with { X = 5 }; do to a?", o:["Sets a.X to 5","Nothing: b is a new copy with X set to 5","Makes b refer to a","Deletes a"], a:1, w:"with is non-destructive. It clones, then sets the listed properties on the clone."},
+{q:"A record holds a List<string>. After var copy = rec with { };, copy.List.Add(\"x\") ...", o:["only changes copy","also changes rec's list, because the copy is shallow","throws","doesn't compile"], a:1, w:"with copies the reference to the list. Use immutable collections for deep immutability."},
+{q:"For an ordinary class with no overrides, what does a == b check?", o:["Every field","Whether a and b are the same object","Their hash codes","Their ToString output"], a:1, w:"Classes default to reference equality."},
+{q:"If you override Equals, what else must you override?", o:["ToString","GetHashCode","GetType","Nothing"], a:1, w:"Equal objects must have equal hash codes, or hash sets and dictionaries break."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Contacts without duplicates
+
+Write `record Contact(string Name, string Email)` and add the same contact twice (separate `new` calls) plus a different one to a `HashSet<Contact>`. Then change the record so that emails compare without caring about case, by normalising the email in a validated property.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Contacts">
+
+```csharp
+var set = new HashSet<Contact>
+{
+    new("Ana", "ana@example.com"),
+    new("Ana", "ANA@Example.com"),
+    new("Bo", "bo@example.com"),
+};
+Console.WriteLine($"{set.Count} unique contacts");
+foreach (var c in set) Console.WriteLine(c);
+
+record Contact(string Name, string Email)
+{
+    public string Email { get; init; } = Email.Trim().ToLowerInvariant();
+}
+```
+
+```text
+2 unique contacts
+Contact { Name = Ana, Email = ana@example.com }
+Contact { Name = Bo, Email = bo@example.com }
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Undo with records
+
+Write `record Doc(string Text, int Cursor)` and a stack of versions. Apply three edits (type "Hello", type ", world", move the cursor to 0), then undo twice, printing the document each time.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Undo">
+
+```csharp
+var undo = new Stack<Doc>();
+var doc = new Doc("", 0);
+
+void Apply(Doc next) { undo.Push(doc); doc = next; Console.WriteLine($"edit: \"{doc.Text}\" cursor {doc.Cursor}"); }
+void Undo() { doc = undo.Pop(); Console.WriteLine($"undo: \"{doc.Text}\" cursor {doc.Cursor}"); }
+
+Apply(doc.Type("Hello"));
+Apply(doc.Type(", world"));
+Apply(doc with { Cursor = 0 });
+Undo();
+Undo();
+
+record Doc(string Text, int Cursor)
+{
+    public Doc Type(string s) => new(Text.Insert(Cursor, s), Cursor + s.Length);
+}
+```
+
+```text
+edit: "Hello" cursor 5
+edit: "Hello, world" cursor 12
+edit: "Hello, world" cursor 0
+undo: "Hello, world" cursor 12
+undo: "Hello" cursor 5
+```
+
+</Run>
+
+Because every version is immutable, the stack just keeps references to old documents. No copying, no risk of an old version changing.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Records and inheritance
+
+Write `abstract record Shape;`, `record Rect(double W, double H) : Shape;` and `record Square(double Side) : Rect(Side, Side);`. Is `new Square(2)` equal to `new Rect(2, 2)`? Print both and explain.
+
+<details>
+<summary>Show the answer</summary>
+
+<Run title="Record equality and type">
+
+```csharp
+var sq = new Square(2);
+var rect = new Rect(2, 2);
+Console.WriteLine(sq);
+Console.WriteLine(rect);
+Console.WriteLine($"equal: {sq == rect}");
+Console.WriteLine($"two squares equal: {new Square(2) == new Square(2)}");
+
+abstract record Shape;
+record Rect(double W, double H) : Shape;
+record Square(double Side) : Rect(Side, Side);
+```
+
+```text
+Square { W = 2, H = 2, Side = 2 }
+Rect { W = 2, H = 2 }
+equal: False
+two squares equal: True
+```
+
+</Run>
+
+They aren't equal even though `W` and `H` match: record equality also requires both objects to be the same record type, using a hidden `EqualityContract` property. That keeps equality symmetric: if a square equalled a rectangle, then a rectangle would have to equal a square too, and a third shape would break the rules.
+
+</details>
+</div>

@@ -1,0 +1,570 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Generics"
+track: o
+module: o8
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Generics let you write one class or method that works with any type, while the compiler still checks every use. List<T>, Dictionary<TKey,TValue> and LINQ are all generic. You'll write generic classes and methods, limit them with constraints, use default(T), write generic interfaces, meet covariance and contravariance with in and out, and see static abstract members for generic maths. The project is your own Stack<T> and a Result<T> type for errors."
+next:
+  href: lessons/nullability/
+  label: "Next: Nullability"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A template with a type-shaped hole
+
+<Fig name="o8-generics" wide caption="<code>Box&lt;T&gt;</code> is written once. Each use fills <code>T</code> with a real type, and the compiler checks that use as if you'd written a separate class for it. That gives you reuse without giving up type safety." />
+
+Three ideas carry this lesson:
+
+1. **A type parameter is a placeholder for a type.** In `class Box<T>`, `T` stands for whatever type the caller chooses. `Box<int>` and `Box<string>` are different types, each fully checked.
+2. **Generics replace `object` and casts.** Before generics, collections held `object`, so every read needed a cast that could fail at run time, and value types were boxed. `List<int>` stores real `int`s and never needs a cast.
+3. **Constraints say what `T` must be able to do.** Inside a generic method you can only use what every possible `T` supports. `where T : IComparable<T>` promises that `T` can be compared, so you may call `CompareTo`.
+
+## <span class="sec-tag">The theory</span>Generic types, methods and constraints
+
+### Generic classes
+
+```csharp
+class Box<T>
+{
+    private T value;
+    public Box(T value) => this.value = value;
+    public T Get() => value;
+}
+
+var b = new Box<int>(42);
+int n = b.Get();               // no cast
+```
+
+Type parameters are usually named `T`, or `TKey`, `TValue`, `TResult` when there are several. A class can have as many as it needs: `Dictionary<TKey, TValue>`.
+
+### Generic methods
+
+```csharp
+static T Largest<T>(T a, T b) where T : IComparable<T> => a.CompareTo(b) >= 0 ? a : b;
+
+Largest(3, 7);                 // T is inferred as int
+Largest("pear", "apple");      // T is string
+```
+
+The compiler usually *infers* the type arguments from the arguments, so you rarely write `Largest<int>(3, 7)`.
+
+### Constraints
+
+| Constraint | Means |
+|---|---|
+| `where T : class` | `T` is a reference type |
+| `where T : struct` | `T` is a non-nullable value type |
+| `where T : notnull` | `T` isn't a nullable type |
+| `where T : new()` | `T` has a public parameterless constructor, so you can write `new T()` |
+| `where T : SomeBase` | `T` is `SomeBase` or derives from it |
+| `where T : ISomething` | `T` implements the interface |
+| `where T : U` | `T` is or derives from another type parameter |
+
+Combine them with commas: `where T : class, IComparable<T>, new()`.
+
+### default(T)
+
+`default(T)` (or just `default` where the type is known) is the zero value of `T`: `0` for numbers, `false`, `null` for references. It's how generic code says "nothing yet" without knowing the type.
+
+### Generic interfaces and variance
+
+Interfaces can be generic too: `IComparable<T>`, `IEnumerable<T>`, `IRepository<T>`. Some are *variant*:
+
+- `IEnumerable<out T>` is **covariant**: an `IEnumerable<string>` can be used as an `IEnumerable<object>`, because it only ever hands `T`s *out*, and every string is an object.
+- `IComparer<in T>` and `Action<in T>` are **contravariant**: an `IComparer<object>` can be used as an `IComparer<string>`, because it only takes `T`s *in*, and something that can compare any objects can compare strings.
+- `List<T>` is neither, because it both takes and returns `T`. A `List<string>` can't be a `List<object>`, or you could add a number to a list of strings.
+
+### Static abstract members and generic maths
+
+An interface can require a `static` member: `static abstract T Zero { get; }`. Since .NET 7 the numeric types implement interfaces like `INumber<T>`, so you can write one `Sum<T>` that works for `int`, `double`, `decimal` and any other number type.
+
+<Callout kind="core">
+.NET generics are real at run time, not erased as in Java. For reference types, all instantiations share one copy of the JIT-compiled code, because every reference is the same size; <code>List&lt;string&gt;</code> and <code>List&lt;Player&gt;</code> run the same machine code. For each value type, the JIT compiles a separate, specialised copy, so <code>List&lt;int&gt;</code> works directly on <code>int</code>s with no boxing, as fast as hand-written code. Core 7 shows how the runtime shares and specialises generic code.
+</Callout>
+
+## <span class="sec-tag">The code</span>Generics at work
+
+<Run title="1. A generic class">
+
+```csharp
+var number = new Box<int>(42);
+var word = new Box<string>("hello");
+var pair = new Box<(string, int)>(("Ana", 3));
+
+Console.WriteLine($"{number.Get() + 1}, {word.Get().ToUpper()}, {pair.Get().Item1}");
+Console.WriteLine($"{number}  {word}  {pair}");
+// number.Put("oops");            // error CS1503: cannot convert from 'string' to 'int'
+Console.WriteLine($"Box<int> and Box<string> are different types: {typeof(Box<int>) != typeof(Box<string>)}");
+
+class Box<T>(T value)
+{
+    private T value = value;
+    public T Get() => value;
+    public void Put(T newValue) => value = newValue;
+    public override string ToString() => $"Box<{typeof(T).Name}>({value})";
+}
+```
+
+```text
+43, HELLO, Ana
+Box<Int32>(42)  Box<String>(hello)  Box<ValueTuple`2>((Ana, 3))
+Box<int> and Box<string> are different types: True
+```
+
+</Run>
+
+<Run title="2. Generic methods and type inference">
+
+```csharp
+Console.WriteLine(Largest(3, 7));
+Console.WriteLine(Largest("pear", "apple"));
+Console.WriteLine(Largest(2.5, -1.0));
+
+int[] nums = [4, 8, 15, 16, 23, 42];
+Console.WriteLine(string.Join(",", Reversed(nums)));
+Console.WriteLine(string.Join(",", Reversed(["a", "b", "c"])));
+
+var (lo, hi) = MinMax(new[] { 9, 2, 7 });
+Console.WriteLine($"min {lo}, max {hi}");
+Swap(ref lo, ref hi);
+Console.WriteLine($"swapped: {lo}, {hi}");
+
+static T Largest<T>(T a, T b) where T : IComparable<T> => a.CompareTo(b) >= 0 ? a : b;
+
+static T[] Reversed<T>(T[] items)
+{
+    var result = new T[items.Length];
+    for (int i = 0; i < items.Length; i++) result[i] = items[items.Length - 1 - i];
+    return result;
+}
+
+static (T Min, T Max) MinMax<T>(IEnumerable<T> items) where T : IComparable<T>
+{
+    using var e = items.GetEnumerator();
+    if (!e.MoveNext()) throw new ArgumentException("empty");
+    T min = e.Current, max = e.Current;
+    while (e.MoveNext())
+    {
+        if (e.Current.CompareTo(min) < 0) min = e.Current;
+        if (e.Current.CompareTo(max) > 0) max = e.Current;
+    }
+    return (min, max);
+}
+
+static void Swap<T>(ref T a, ref T b) => (a, b) = (b, a);
+```
+
+```text
+7
+pear
+2.5
+42,23,16,15,8,4
+c,b,a
+min 2, max 9
+swapped: 9, 2
+```
+
+</Run>
+
+<Run title="3. Constraints and default(T)">
+
+```csharp
+Console.WriteLine(FirstOrFallback(new List<string>(), "none"));
+Console.WriteLine(FirstOrFallback(new List<int> { 5, 6 }, -1));
+Console.WriteLine($"default int: {DefaultOf<int>()}, default string is null: {DefaultOf<string>() is null}");
+
+var pool = new Pool<Bullet>();
+var b1 = pool.Take(); b1.Speed = 50;
+pool.Return(b1);
+var b2 = pool.Take();
+Console.WriteLine($"reused the same bullet: {ReferenceEquals(b1, b2)}, speed reset: {b2.Speed}");
+
+var bag = new Inventory<Weapon>();
+bag.Add(new Sword());
+bag.Add(new Bow());
+Console.WriteLine($"total damage {bag.TotalDamage()}");
+
+static T FirstOrFallback<T>(List<T> list, T fallback) => list.Count > 0 ? list[0] : fallback;
+static T? DefaultOf<T>() => default;
+
+class Pool<T> where T : class, IResettable, new()
+{
+    private readonly Stack<T> free = new();
+    public T Take() => free.Count > 0 ? free.Pop() : new T();
+    public void Return(T item) { item.Reset(); free.Push(item); }
+}
+
+interface IResettable { void Reset(); }
+class Bullet : IResettable { public int Speed; public void Reset() => Speed = 0; }
+
+abstract class Weapon { public abstract int Damage { get; } }
+class Sword : Weapon { public override int Damage => 12; }
+class Bow : Weapon { public override int Damage => 8; }
+
+class Inventory<T> where T : Weapon
+{
+    private readonly List<T> items = new();
+    public void Add(T item) => items.Add(item);
+    public int TotalDamage() => items.Sum(w => w.Damage);     // allowed: T is a Weapon
+}
+```
+
+```text
+none
+5
+default int: 0, default string is null: True
+reused the same bullet: True, speed reset: 0
+total damage 20
+```
+
+</Run>
+
+`Pool<T>` needs three constraints: `class` so it can hold references, `IResettable` to call `Reset`, and `new()` to create new items. Object pools like this are common in games, where creating thousands of bullets per second would keep the garbage collector busy; Applied 2 builds one for Unity.
+
+<Run title="4. Generic interfaces">
+
+```csharp
+IRepository<Player> players = new MemoryRepository<Player>();
+players.Add(new Player(1, "Ana"));
+players.Add(new Player(2, "Bo"));
+Console.WriteLine(players.Get(2)?.Name ?? "missing");
+Console.WriteLine(players.Get(9)?.Name ?? "missing");
+
+IRepository<Item> items = new MemoryRepository<Item>();
+items.Add(new Item(10, "Potion", 25));
+Console.WriteLine($"{items.All().Count()} item(s), first: {items.All().First().Name}");
+
+interface IEntity { int Id { get; } }
+
+interface IRepository<T> where T : IEntity
+{
+    void Add(T item);
+    T? Get(int id);
+    IEnumerable<T> All();
+}
+
+class MemoryRepository<T> : IRepository<T> where T : class, IEntity
+{
+    private readonly Dictionary<int, T> store = new();
+    public void Add(T item) => store[item.Id] = item;
+    public T? Get(int id) => store.GetValueOrDefault(id);
+    public IEnumerable<T> All() => store.Values;
+}
+
+record Player(int Id, string Name) : IEntity;
+record Item(int Id, string Name, int Price) : IEntity;
+```
+
+```text
+Bo
+missing
+1 item(s), first: Potion
+```
+
+</Run>
+
+One repository class serves players, items and anything else with an `Id`. The same shape appears in real data-access code (Applied 6), with a database instead of a dictionary.
+
+<Run title="5. Covariance and contravariance">
+
+```csharp
+List<string> words = ["kiwi", "fig", "banana"];
+
+IEnumerable<object> things = words;            // covariance: out T
+foreach (object o in things) Console.Write($"{o} ");
+Console.WriteLine();
+
+// List<object> list = words;                  // error CS0029: List<T> isn't variant
+
+IComparer<object> byText = Comparer<object>.Create((a, b) => string.Compare(a?.ToString(), b?.ToString(), StringComparison.Ordinal));
+words.Sort(byText);                            // contravariance: an IComparer<object> works as an IComparer<string>
+Console.WriteLine(string.Join(" ", words));
+
+Action<object> print = o => Console.WriteLine($"printing {o}");
+Action<string> printString = print;            // contravariance on a delegate
+printString("text");
+
+Func<string> make = () => "made";
+Func<object> makeObject = make;                // covariance on a delegate
+Console.WriteLine(makeObject());
+```
+
+```text
+kiwi fig banana 
+banana fig kiwi
+printing text
+made
+```
+
+</Run>
+
+The rule of thumb: you can widen what comes **out** (a source of strings is a source of objects) and narrow what goes **in** (something that accepts any object accepts strings). The `out` and `in` keywords on the interface's type parameter tell the compiler which directions are safe.
+
+<Run title="6. Generic maths with INumber<T>">
+
+```csharp
+using System.Numerics;
+
+Console.WriteLine(Sum([1, 2, 3, 4]));
+Console.WriteLine(Sum([1.5, 2.25]));
+Console.WriteLine(Sum([0.10m, 0.20m]));
+Console.WriteLine(Average([2, 3, 3]));
+Console.WriteLine(Clamp(15, 0, 10) + " " + Clamp(-0.5, 0.0, 1.0));
+
+static T Sum<T>(IEnumerable<T> values) where T : INumber<T>
+{
+    T total = T.Zero;                        // a static abstract member
+    foreach (T v in values) total += v;      // + is defined by the interface
+    return total;
+}
+
+static double Average<T>(T[] values) where T : INumber<T> =>
+    double.CreateChecked(Sum(values)) / values.Length;
+
+static T Clamp<T>(T value, T min, T max) where T : INumber<T> =>
+    T.Max(min, T.Min(max, value));
+```
+
+```text
+10
+3.75
+0.30
+2.6666666666666665
+10 0
+```
+
+</Run>
+
+One `Sum` works for `int`, `double` and `decimal`. Before .NET 7 you'd have needed three copies, or a slow version using `dynamic`. `T.Zero` and `T.Max` are static members called *on the type parameter*, which is only possible because `INumber<T>` declares them as `static abstract`.
+
+## <span class="sec-tag">The project</span>Your own Stack&lt;T&gt; and Result&lt;T&gt;
+
+A stack built from an array that grows, exactly like the real `Stack<T>`, plus a `Result<T>` that carries either a value or an error message, so failures can be returned instead of thrown.
+
+<Run title="7. Stack<T> and Result<T>">
+
+```csharp
+var stack = new MyStack<string>();
+foreach (string w in "to be or not".Split(' ')) stack.Push(w);
+Console.WriteLine($"count {stack.Count}, capacity {stack.Capacity}, top {stack.Peek()}");
+while (stack.TryPop(out var w)) Console.Write($"{w} ");
+Console.WriteLine();
+
+var numbers = new MyStack<int>();
+for (int i = 1; i <= 10; i++) numbers.Push(i * i);
+Console.WriteLine($"count {numbers.Count}, capacity {numbers.Capacity}, popped {numbers.Pop()}");
+
+foreach (string input in new[] { "42", "-7", "abc", "" })
+{
+    Result<int> r = ParseAge(input);
+    Console.WriteLine(r.Match(age => $"\"{input}\": age {age}", error => $"\"{input}\": error, {error}"));
+}
+
+Result<int> total = ParseAge("30").Then(a => a + 1 < 120 ? Result<int>.Ok(a + 1) : Result<int>.Fail("too old"));
+Console.WriteLine($"next year: {total}");
+
+static Result<int> ParseAge(string text) =>
+    !int.TryParse(text, out int n) ? Result<int>.Fail("not a number")
+    : n < 0 ? Result<int>.Fail("negative")
+    : Result<int>.Ok(n);
+
+class MyStack<T>
+{
+    private T[] items = new T[4];
+    public int Count { get; private set; }
+    public int Capacity => items.Length;
+
+    public void Push(T item)
+    {
+        if (Count == items.Length) Array.Resize(ref items, items.Length * 2);
+        items[Count++] = item;
+    }
+
+    public T Peek() => Count > 0 ? items[Count - 1] : throw new InvalidOperationException("empty stack");
+
+    public T Pop()
+    {
+        T item = Peek();
+        items[--Count] = default!;           // let the garbage collector reclaim it
+        return item;
+    }
+
+    public bool TryPop(out T item)
+    {
+        if (Count == 0) { item = default!; return false; }
+        item = Pop();
+        return true;
+    }
+}
+
+readonly struct Result<T>
+{
+    private readonly T value;
+    public string? Error { get; }
+    public bool IsOk => Error is null;
+
+    private Result(T value, string? error) { this.value = value; Error = error; }
+    public static Result<T> Ok(T value) => new(value, null);
+    public static Result<T> Fail(string error) => new(default!, error);
+
+    public TOut Match<TOut>(Func<T, TOut> ok, Func<string, TOut> fail) => IsOk ? ok(value) : fail(Error!);
+    public Result<TOut> Then<TOut>(Func<T, Result<TOut>> next) => IsOk ? next(value) : Result<TOut>.Fail(Error!);
+    public override string ToString() => IsOk ? $"Ok({value})" : $"Fail({Error})";
+}
+```
+
+```text
+count 4, capacity 4, top not
+not or be to 
+count 10, capacity 16, popped 100
+"42": age 42
+"-7": error, negative
+"abc": error, not a number
+"": error, not a number
+next year: Ok(31)
+```
+
+</Run>
+
+`Pop` clears the slot it empties. Without that, the array would keep a reference to a popped object and stop the garbage collector from freeing it, a subtle leak in hand-written collections. `Result<T>.Match` and `Then` are generic methods inside a generic type, with their own type parameter `TOut`, so a `Result<int>` can turn into a `Result<string>` or anything else.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why is List<int> better than an ArrayList (a list of object) for ints?", o:["It isn't","No casts when reading, compile-time type checks, and no boxing","It's sorted","It uses less code"], a:1, w:"Generic collections know their element type. ArrayList stores objects, so every int is boxed and every read needs a cast."},
+{q:"Inside static void F<T>(T x), can you write x.CompareTo(y) with no constraint?", o:["Yes","No: without a constraint you can only use what every type has, the members of object","Only for ints","Only in Release builds"], a:1, w:"Add where T : IComparable<T> to promise that T has CompareTo."},
+{q:"What is default(T) when T is string?", o:["\"\"","null","0","It doesn't compile"], a:1, w:"default is the zero value: null for reference types, 0 for numbers, false for bool."},
+{q:"Can a List<string> be assigned to an IEnumerable<object> variable?", o:["No, never","Yes: IEnumerable<out T> is covariant","Only with a cast","Only if it's empty"], a:1, w:"IEnumerable only returns T, so a sequence of strings is safely a sequence of objects. List<object> wouldn't work, because List also accepts T."},
+{q:"What does where T : new() allow?", o:["T can be null","new T() inside the generic code","T must be a struct","T must be new to the program"], a:1, w:"The constraint guarantees a public parameterless constructor."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A generic Pair
+
+Write `record Pair<TFirst, TSecond>(TFirst First, TSecond Second)` with a `Swap()` method returning `Pair<TSecond, TFirst>`. Make a pair of a name and a score, swap it, and print both.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Pair">
+
+```csharp
+var p = new Pair<string, int>("Ana", 120);
+var q = p.Swap();
+Console.WriteLine($"{p}\n{q}");
+Console.WriteLine($"q.First + 1 = {q.First + 1}");
+
+record Pair<TFirst, TSecond>(TFirst First, TSecond Second)
+{
+    public Pair<TSecond, TFirst> Swap() => new(Second, First);
+}
+```
+
+```text
+Pair { First = Ana, Second = 120 }
+Pair { First = 120, Second = Ana }
+q.First + 1 = 121
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A ring buffer
+
+Write `RingBuffer<T>` with a fixed capacity that keeps only the most recent items: adding to a full buffer overwrites the oldest. Give it `Add`, `Count` and an `IEnumerable<T> Items()` that yields oldest first. Add 1 to 7 to a buffer of 5.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Ring buffer">
+
+```csharp
+var recent = new RingBuffer<int>(5);
+for (int i = 1; i <= 7; i++) recent.Add(i);
+Console.WriteLine($"count {recent.Count}: {string.Join(",", recent.Items())}");
+var log = new RingBuffer<string>(3);
+foreach (string s in new[] { "start", "jump", "hit", "die" }) log.Add(s);
+Console.WriteLine(string.Join(" > ", log.Items()));
+
+class RingBuffer<T>(int capacity)
+{
+    private readonly T[] slots = new T[capacity];
+    private int next;
+    public int Count { get; private set; }
+
+    public void Add(T item)
+    {
+        slots[next] = item;
+        next = (next + 1) % slots.Length;
+        if (Count < slots.Length) Count++;
+    }
+
+    public IEnumerable<T> Items()
+    {
+        int start = Count < slots.Length ? 0 : next;
+        for (int i = 0; i < Count; i++) yield return slots[(start + i) % slots.Length];
+    }
+}
+```
+
+```text
+count 5: 3,4,5,6,7
+jump > hit > die
+```
+
+</Run>
+
+`yield return` makes `Items` an iterator; Advanced 3 explains it.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Generic memoisation
+
+Write `static Func<TIn, TOut> Memoize<TIn, TOut>(Func<TIn, TOut> f) where TIn : notnull` that returns a function which remembers results in a dictionary. Use it to make a slow function fast, counting how many times the original actually runs.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Memoize">
+
+```csharp
+int calls = 0;
+Func<int, long> slowSquare = n => { calls++; return (long)n * n; };
+var fast = Memoize(slowSquare);
+
+foreach (int n in new[] { 3, 4, 3, 3, 4, 5 }) Console.Write($"{fast(n)} ");
+Console.WriteLine($"\nthe real function ran {calls} times for 6 calls");
+
+static Func<TIn, TOut> Memoize<TIn, TOut>(Func<TIn, TOut> f) where TIn : notnull
+{
+    var cache = new Dictionary<TIn, TOut>();
+    return x => cache.TryGetValue(x, out var y) ? y : cache[x] = f(x);
+}
+```
+
+```text
+9 16 9 9 16 25 
+the real function ran 3 times for 6 calls
+```
+
+</Run>
+
+`TIn : notnull` is needed because dictionary keys can't be null. The returned lambda keeps the `cache` alive between calls by capturing it, which Advanced 1 explains.
+
+</details>
+</div>

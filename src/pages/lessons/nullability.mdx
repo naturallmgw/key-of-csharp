@@ -1,0 +1,518 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Nullability"
+track: o
+module: o9
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Tony Hoare called null references his billion-dollar mistake. C# gives you two tools to stop paying for it: Nullable<T> for value types that might have no value, and nullable reference types, where the compiler tracks which variables might be null and warns before you dereference one. You'll learn ? and !, the null-state analysis, the attributes that teach it about your methods, and how to switch it on in an old project. The project makes an old program null-safe, warning by warning."
+next:
+  href: lessons/pattern-matching/
+  label: "Next: Pattern matching"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Null-state, line by line
+
+<Fig name="o9-nullability" wide caption="With nullable reference types on, the compiler follows every variable through your code and knows when it <b>might be null</b> and when it's <b>definitely not null</b>. Dereferencing a maybe-null variable is a warning; a check like <code>is null</code> or <code>??</code> changes the state." />
+
+Three ideas carry this lesson:
+
+1. **`?` on a type means "might be missing".** `int?` can hold a number or nothing. `string?` can hold text or null. Without the `?`, `string` promises never to be null, and the compiler holds you to it.
+2. **The compiler proves safety before the program runs.** It warns when you dereference something that might be null, or put a maybe-null value where a definitely-not-null one is expected. Fix the warnings and `NullReferenceException` mostly disappears.
+3. **It's a compile-time check only.** Nullable annotations don't change the compiled program. Data from outside (JSON, user input, old libraries) can still be null, so check at those edges.
+
+## <span class="sec-tag">The theory</span>Nullable value types and nullable references
+
+### Nullable value types
+
+A plain `int` always has a value. `int?`, short for `Nullable<int>`, adds "no value":
+
+```csharp
+int? age = null;
+if (age.HasValue) Console.WriteLine(age.Value);
+int shown = age ?? 0;                  // the usual way
+int? next = age + 1;                   // null: arithmetic with null gives null
+```
+
+It's for data that's genuinely optional: a score that hasn't been set, a database column that allows nulls.
+
+### Nullable reference types
+
+With `<Nullable>enable</Nullable>` (the default for new projects):
+
+- `string name` must never be null. Assigning `null` to it is a warning.
+- `string? name` may be null. Dereferencing it without a check is a warning.
+- The compiler tracks *null-state* through `if`, `is null`, `??`, `?.`, `return` and more.
+
+### The operators
+
+| Operator | Meaning |
+|---|---|
+| `a ?? b` | `a` unless it's null, then `b` |
+| `a ??= b` | assign `b` only if `a` is null |
+| `a?.B` | `a.B`, or null if `a` is null |
+| `a?[i]` | `a[i]`, or null if `a` is null |
+| `a!` | "trust me, it isn't null": silences the warning, checks nothing |
+| `is null`, `is not null` | the reliable null tests (they can't be fooled by an overloaded `==`) |
+
+Use `!` sparingly. It's a promise to the compiler; if you're wrong you get the crash anyway, just without a warning.
+
+### Teaching the compiler about your methods
+
+The analysis works inside a method, but needs help across calls. Attributes in `System.Diagnostics.CodeAnalysis` describe a method's null behaviour:
+
+- `[NotNullWhen(true)] out string? value`: "if I return true, `value` isn't null" (how `TryGetValue` and `TryParse` work).
+- `[MaybeNullWhen(false)]`: the reverse.
+- `[NotNull]` on a parameter: "after this call, the argument isn't null" (for guard methods).
+- `[MemberNotNull(nameof(field))]`: "this method sets that field" (for init helpers called from constructors).
+- `[return: NotNullIfNotNull(nameof(input))]`: "I return null only when given null".
+
+### Turning it on in an old project
+
+1. Add `<Nullable>enable</Nullable>` to the `.csproj`, or `#nullable enable` at the top of one file at a time.
+2. Read each warning. Decide: can this really be null? If yes, add `?` and handle it. If no, fix whatever lets the compiler think it could be.
+3. Initialise fields in constructors, or mark them `required`, or make them nullable.
+4. Use `!` only where you can prove the value is set, and leave a comment saying why.
+
+<Callout kind="core">
+A nullable reference type is a compile-time annotation, stored as attributes in the compiled assembly so that other projects see your intentions. <code>string</code> and <code>string?</code> are the same runtime type. <code>int?</code> is different: <code>Nullable&lt;int&gt;</code> is a real struct holding an <code>int</code> and a <code>bool</code> <code>HasValue</code> flag, eight bytes in all. Boxing a null <code>int?</code> gives a real <code>null</code> reference, and boxing a non-null one gives a boxed <code>int</code>, not a boxed <code>Nullable</code>. Core 3 explains boxing.
+</Callout>
+
+## <span class="sec-tag">The code</span>Null safety at work
+
+<Run title="1. Nullable value types" check="nowarn">
+
+```csharp
+int? best = null;
+Console.WriteLine($"has value? {best.HasValue}, shown as {best ?? 0}");
+
+foreach (int score in new[] { 40, 75, 60 })
+    if (best is null || score > best) best = score;
+if (best is int top) Console.WriteLine($"best {top}, has value? {best.HasValue}");
+
+int? missing = null;
+int? sum = missing + 5;
+Console.WriteLine($"null + 5 is null: {sum is null}");
+Console.WriteLine($"null > 5: {missing > 5}, null < 5: {missing < 5}, null == null: {missing == null}");
+
+double?[] readings = [21.5, null, 19.0, null, 22.5];
+var present = readings.Where(r => r.HasValue).Select(r => r!.Value).ToList();
+Console.WriteLine($"{present.Count} readings, average {present.Average():F2}");
+
+try { Console.WriteLine(missing.Value); }          // warning CS8629, on purpose
+catch (InvalidOperationException e) { Console.WriteLine($".Value on null: {e.Message}"); }
+```
+
+```text
+has value? False, shown as 0
+best 75, has value? True
+null + 5 is null: True
+null > 5: False, null < 5: False, null == null: True
+3 readings, average 21.00
+.Value on null: Nullable object must have a value.
+```
+
+</Run>
+
+Comparisons with null are always `false` (except `==` and `!=`), so `null > 5` and `null < 5` are both false. That's why the loop tests `best is null` first.
+
+<Run title="2. Nullable reference types and null-state">
+
+```csharp
+string Describe(string? nickname)
+{
+    // return nickname.ToUpper();           // warning CS8602: dereference of a possibly null reference
+    if (nickname is null) return "(no nickname)";
+    return nickname.ToUpper();               // fine: the compiler knows it isn't null here
+}
+
+Console.WriteLine(Describe("ace"));
+Console.WriteLine(Describe(null));
+
+string? found = FindUser(2);
+int length = found?.Length ?? 0;             // ?. then ??
+Console.WriteLine($"{found ?? "nobody"} has {length} letters");
+
+string name = FindUser(1) ?? throw new InvalidOperationException("user 1 must exist");
+Console.WriteLine($"user 1 is {name}, length {name.Length}");
+
+static string? FindUser(int id) => id == 1 ? "Ana" : null;
+```
+
+```text
+ACE
+(no nickname)
+nobody has 0 letters
+user 1 is Ana, length 3
+```
+
+</Run>
+
+The commented-out line is exactly the warning you'd see in your editor. After `if (nickname is null) return ...;` the compiler knows the rest of the method only runs with a real string.
+
+<Run title="3. ! versus a real check">
+
+```csharp
+var settings = new Dictionary<string, string?> { ["theme"] = "dark", ["font"] = null };
+
+string theme = settings["theme"]!;          // we know it's set: ! silences the warning
+Console.WriteLine($"theme {theme.ToUpper()}");
+
+string? font = settings["font"];
+Console.WriteLine($"font {font?.ToUpper() ?? "(default)"}");
+
+try
+{
+    string wrong = settings["font"]!;       // a false promise
+    Console.WriteLine(wrong.Length);
+}
+catch (NullReferenceException)
+{
+    Console.WriteLine("! didn't help: the value really was null");
+}
+```
+
+```text
+theme DARK
+font (default)
+! didn't help: the value really was null
+```
+
+</Run>
+
+<Run title="4. Attributes that teach the compiler">
+
+```csharp
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+
+var cache = new Cache();
+cache.Put("k1", "hello");
+
+if (cache.TryGet("k1", out string? value))
+    Console.WriteLine($"found {value.Length} chars");   // no warning, thanks to [NotNullWhen(true)]
+if (!cache.TryGet("k2", out value))
+    Console.WriteLine($"k2 missing, value is null: {value is null}");
+
+string? input = "  text  ";
+Guard.NotNull(input);
+Console.WriteLine($"[{input.Trim()}]");                  // no warning, thanks to [NotNull]
+
+Console.WriteLine(Normalise(null) ?? "(null in, null out)");
+Console.WriteLine(Normalise(" Hi ").Length);            // no warning: non-null in, non-null out
+
+[return: NotNullIfNotNull(nameof(s))]
+static string? Normalise(string? s) => s?.Trim().ToLowerInvariant();
+
+class Cache
+{
+    private readonly Dictionary<string, string> data = new();
+    public void Put(string key, string value) => data[key] = value;
+    public bool TryGet(string key, [NotNullWhen(true)] out string? value) => data.TryGetValue(key, out value);
+}
+
+static class Guard
+{
+    public static void NotNull([NotNull] string? value, [CallerArgumentExpression(nameof(value))] string? name = null)
+    {
+        if (value is null) throw new ArgumentNullException(name);
+    }
+}
+```
+
+```text
+found 5 chars
+k2 missing, value is null: True
+[text]
+(null in, null out)
+2
+```
+
+</Run>
+
+`[CallerArgumentExpression]` makes the compiler pass the text of the argument, so a failed guard reports `input` without you typing the name. `ArgumentNullException.ThrowIfNull` uses the same trick.
+
+<Run title="5. Fields, constructors and required">
+
+```csharp
+var p = new Profile("Ana");
+Console.WriteLine($"{p.Name}, bio: {p.Bio ?? "(none)"}, tags: {p.Tags.Count}");
+
+var q = new Settings { Server = "example.com" };
+Console.WriteLine($"{q.Server}:{q.Port}");
+
+var lazy = new LazyReport();
+lazy.Build();
+Console.WriteLine(lazy.Title);
+
+class Profile(string name)
+{
+    public string Name { get; } = name;           // set from the constructor: never null
+    public string? Bio { get; set; }              // genuinely optional
+    public List<string> Tags { get; } = [];       // initialised: never null
+}
+
+class Settings
+{
+    public required string Server { get; init; } // must be set by whoever creates it
+    public int Port { get; init; } = 443;
+}
+
+class LazyReport
+{
+    public string Title { get; private set; } = null!;   // set by Build(); ! documents a promise
+    public void Build() => Title = "Monthly report";
+}
+```
+
+```text
+Ana, bio: (none), tags: 0
+example.com:443
+Monthly report
+```
+
+</Run>
+
+Four honest answers to "this field isn't initialised" warnings: set it in the constructor, give it a default, make it `required`, or make it nullable. `= null!` is the escape hatch for fields set by a separate step, and deserves a comment.
+
+<Run title="6. Null at the edges: data from outside">
+
+```csharp
+using System.Text.Json;
+
+string json = """[{"Name":"Ana","Email":"ana@example.com"},{"Name":"Bo","Email":null},{"Email":"cy@example.com"}]""";
+List<User> users = JsonSerializer.Deserialize<List<User>>(json) ?? [];
+
+foreach (User u in users)
+{
+    // The record says Name is a non-null string, but JSON doesn't have to agree.
+    string name = u.Name ?? "(missing name)";
+    string email = string.IsNullOrEmpty(u.Email) ? "(no email)" : u.Email;
+    Console.WriteLine($"{name,-15} {email}");
+}
+
+record User(string Name, string? Email);
+```
+
+```text
+Ana             ana@example.com
+Bo              (no email)
+(missing name)  cy@example.com
+```
+
+</Run>
+
+The third user has no `Name`, so the deserializer left it null even though the type says `string`. The compiler can't see JSON coming, so data crossing into your program needs checking. Here `u.Name ?? ...` would normally earn a "can't be null" hint, but it's the right call at this boundary.
+
+## <span class="sec-tag">The project</span>Making an old program null-safe
+
+Here's a small "legacy" class written before nullable reference types. Turning the feature on produces warnings; each one is a real question about the code. The program shows the fixed version running, and the notes below list what each warning was.
+
+```csharp
+#nullable disable
+class Library                                     // before: compiles cleanly, crashes later
+{
+    private Dictionary<string, Book> books = new();
+    private Book lastBorrowed;                    // CS8618: non-nullable field uninitialised
+
+    public Book Find(string isbn)
+    {
+        books.TryGetValue(isbn, out Book b);
+        return b;                                 // CS8603: possible null return
+    }
+
+    public string LastTitle() => lastBorrowed.Title;          // CS8602: possible null dereference
+    public int TitleLength(string isbn) => Find(isbn).Title.Length;   // CS8602 again
+}
+```
+
+<Run title="7. The null-safe Library">
+
+```csharp
+var lib = new Library();
+lib.Add(new Book("978-1", "Dune", null));
+lib.Add(new Book("978-2", "Emma", "Austen"));
+
+Console.WriteLine(lib.Find("978-2")?.Title ?? "not found");
+Console.WriteLine(lib.Find("999")?.Title ?? "not found");
+Console.WriteLine($"last borrowed: {lib.LastTitle()}");
+lib.Borrow("978-1");
+Console.WriteLine($"last borrowed: {lib.LastTitle()}");
+Console.WriteLine($"title length: {lib.TitleLength("978-2")}, missing: {lib.TitleLength("x")}");
+foreach (var b in lib.All()) Console.WriteLine($"{b.Title} by {b.Author ?? "unknown author"}");
+
+record Book(string Isbn, string Title, string? Author);
+
+class Library
+{
+    private readonly Dictionary<string, Book> books = new();
+    private Book? lastBorrowed;                                   // fix 1: genuinely optional
+
+    public void Add(Book b) => books[b.Isbn] = b;
+    public IEnumerable<Book> All() => books.Values;
+
+    public Book? Find(string isbn) =>                             // fix 2: say it can be missing
+        books.TryGetValue(isbn, out Book? b) ? b : null;
+
+    public void Borrow(string isbn) => lastBorrowed = Find(isbn) ?? throw new KeyNotFoundException(isbn);
+
+    public string LastTitle() => lastBorrowed?.Title ?? "(nothing yet)";   // fix 3: handle null
+
+    public int? TitleLength(string isbn) => Find(isbn)?.Title.Length;     // fix 4: pass the null on
+}
+```
+
+```text
+Emma
+not found
+last borrowed: (nothing yet)
+last borrowed: Dune
+title length: 4, missing: 
+Dune by unknown author
+Emma by Austen
+```
+
+</Run>
+
+Each fix is a decision, not a trick. `lastBorrowed` really can be empty, so it became `Book?`. `Find` really can fail, so it says so in its return type, and every caller is now forced to think about the missing case. `TitleLength` passes "no book" on as `int?` rather than inventing a number. Note that `Author` was nullable from the start: some books have no known author, and the type says so.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"With nullable reference types on, what's the difference between string and string?", o:["None at run time; string promises never to be null, string? may be null, and the compiler checks the difference","string? is slower","string? is a different runtime type","string can't be empty"], a:0, w:"The annotation is checked at compile time and erased at run time."},
+{q:"What does x! do?", o:["Checks x for null and throws","Tells the compiler to treat x as not null, with no run-time check","Negates x","Makes x nullable"], a:1, w:"! only silences the warning. If x is null you still crash."},
+{q:"int? a = null; What is a + 1?", o:["1","null","0","It throws"], a:1, w:"Arithmetic on a null Nullable<T> gives null."},
+{q:"What does [NotNullWhen(true)] on an out parameter tell the compiler?", o:["The parameter is never null","If the method returns true, the out value isn't null","The method never returns true","Nothing at run time or compile time"], a:1, w:"That's how TryGetValue lets you use the value without a warning inside if (TryGetValue(...))."},
+{q:"Why check for null on data you deserialized, even when its type is non-nullable?", o:["You don't need to","The compiler can't see outside data; JSON can leave a non-nullable property null","Deserialization always returns null","It's faster"], a:1, w:"Annotations are promises inside your code. Data entering from outside must be validated."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Optional middle names
+
+Write `record Person(string First, string? Middle, string Last)` with a `FullName` property that skips a missing or blank middle name, and an `Initials` property. Test with and without a middle name.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Middle names">
+
+```csharp
+foreach (var p in new[] { new Person("Ada", "King", "Lovelace"), new Person("Alan", null, "Turing"), new Person("Grace", " ", "Hopper") })
+    Console.WriteLine($"{p.FullName,-22} {p.Initials}");
+
+record Person(string First, string? Middle, string Last)
+{
+    public string FullName => string.IsNullOrWhiteSpace(Middle) ? $"{First} {Last}" : $"{First} {Middle} {Last}";
+    public string Initials => $"{First[0]}{(string.IsNullOrWhiteSpace(Middle) ? "" : Middle.Trim()[0].ToString())}{Last[0]}";
+}
+```
+
+```text
+Ada King Lovelace      AKL
+Alan Turing            AT
+Grace Hopper           GH
+```
+
+</Run>
+
+`string.IsNullOrWhiteSpace` is annotated so that the compiler knows `Middle` isn't null after it returns `false`, which is why `Middle.Trim()` needs no `!`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Your own TryFind
+
+Write `static bool TryFindLongest(IEnumerable<string> words, [NotNullWhen(true)] out string? longest)` that returns `false` for an empty sequence. Use it without any `!` or extra null checks.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="TryFindLongest">
+
+```csharp
+using System.Diagnostics.CodeAnalysis;
+
+foreach (var words in new[] { new[] { "fig", "banana", "kiwi" }, Array.Empty<string>() })
+{
+    if (TryFindLongest(words, out string? longest))
+        Console.WriteLine($"longest: {longest} ({longest.Length} letters)");
+    else
+        Console.WriteLine("no words");
+}
+
+static bool TryFindLongest(IEnumerable<string> words, [NotNullWhen(true)] out string? longest)
+{
+    longest = null;
+    foreach (string w in words)
+        if (longest is null || w.Length > longest.Length) longest = w;
+    return longest is not null;
+}
+```
+
+```text
+longest: banana (6 letters)
+no words
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Fix the warnings
+
+With nullable enabled, this produces three warnings. Name each, then fix the class so it compiles cleanly without using `!`.
+
+```csharp
+class Player
+{
+    public string Name;
+    public Player? Partner;
+    public string PartnerName() => Partner.Name;
+    public int NameLength(string? s) => s.Length;
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+1. `Name` is non-nullable but never initialised (CS8618). Set it in a constructor.
+2. `Partner.Name` dereferences a maybe-null field (CS8602). Handle the null case.
+3. `s.Length` dereferences a maybe-null parameter (CS8602). Decide what "no string" means.
+
+<Run title="Clean Player">
+
+```csharp
+var ana = new Player("Ana");
+var bo = new Player("Bo") { Partner = ana };
+Console.WriteLine($"{bo.Name}'s partner: {bo.PartnerName()}; {ana.Name}'s partner: {ana.PartnerName()}");
+Console.WriteLine($"{Player.NameLength("Cy")} {Player.NameLength(null)}");
+
+class Player(string name)
+{
+    public string Name { get; } = name;
+    public Player? Partner { get; set; }
+    public string PartnerName() => Partner?.Name ?? "(solo)";
+    public static int NameLength(string? s) => s?.Length ?? 0;
+}
+```
+
+```text
+Bo's partner: Ana; Ana's partner: (solo)
+2 0
+```
+
+</Run>
+
+</details>
+</div>

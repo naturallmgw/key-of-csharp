@@ -1,0 +1,546 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Pattern matching"
+track: o
+module: o10
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Pattern matching lets you test a value's type, properties, position or contents and pull out the parts you need, all in one expression. Modern C# uses it everywhere, from null checks to parsing commands. You'll learn is patterns and switch expressions, type, constant, property, positional, relational and list patterns, the and, or and not combinators, guards with when, and discards. The project is a command parser for a text adventure."
+next:
+  href: lessons/linq/
+  label: "Next: LINQ"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Questions about shape
+
+<Fig name="o10-patterns" wide caption="Each arm of a switch expression is a <b>pattern</b>: a question about the value, such as &ldquo;is it a circle with radius 0?&rdquo; or &ldquo;is it a list starting with 1 and 2?&rdquo;. The arms are tried in order and the first match produces the result. Patterns can also declare variables for the parts they matched." />
+
+Three ideas carry this lesson:
+
+1. **A pattern tests and extracts at the same time.** `if (shape is Circle { Radius: > 0 } c)` checks the type, checks a property and gives you a typed variable `c`, in one line that reads like a sentence.
+2. **Switch expressions turn branching into a value.** Instead of a ladder of `if`/`else if` assigning a variable, you write a table: one pattern, one result, per line. The compiler warns if some input isn't covered.
+3. **Patterns compose.** Every pattern can contain others: a property pattern can hold a relational pattern, a list pattern can hold type patterns, and `and`, `or`, `not` and brackets combine them like a small logic language.
+
+## <span class="sec-tag">The theory</span>The patterns
+
+### Where patterns appear
+
+- `expr is pattern`, in an `if`, a `while` or any boolean expression.
+- `expr switch { pattern => result, ... }`, the switch expression.
+- `case pattern:` in a switch statement, optionally `case pattern when condition:`.
+
+### The kinds of pattern
+
+| Pattern | Example | Matches when |
+|---|---|---|
+| constant | `0`, `"quit"`, `null` | the value equals the constant |
+| type (declaration) | `Circle c` | the value is a `Circle`; binds it to `c` |
+| `var` | `var x` | always; binds the value to `x` |
+| discard | `_` | always; binds nothing |
+| relational | `> 100`, `<= 0` | the comparison is true |
+| property | `{ Radius: 0, Name: "x" }` | each listed property matches its sub-pattern |
+| positional | `(0, var y)` | the deconstructed parts match (tuples, records, `Deconstruct`) |
+| list | `[1, 2, ..]`, `[var first, .., var last]` | the sequence's elements match; `..` matches any run of elements |
+| logical | `> 0 and < 10`, `'a' or 'e'`, `not null` | combinations |
+
+Property patterns nest with a dot shortcut: `{ Address.City: "Dhaka" }` means `{ Address: { City: "Dhaka" } }`.
+
+### Guards
+
+A `when` clause adds any condition a pattern can't express: `Rect (var w, var h) when w == h => "square"`.
+
+### Exhaustiveness
+
+The compiler checks that a switch expression handles every possible input. If it can find a value that no arm matches, you get a warning, and at run time an unmatched value throws `SwitchExpressionException`. A final `_ =>` arm handles "anything else".
+
+### is not null
+
+`if (x is not null)` is the idiomatic null test. Unlike `x != null`, it can't be changed by a type that overloads `!=`.
+
+<Callout kind="core">
+The compiler turns a switch expression into a <em>decision tree</em>: it orders the type tests and comparisons so that each piece of information is checked once, sharing work between arms. Constant patterns on integers become jump tables, strings are compared with a computed hash first when there are many cases, and property values are read once and reused. Pattern matching is usually as fast as the hand-written <code>if</code> chain, and often faster. Core 8 shows the lowered code.
+</Callout>
+
+## <span class="sec-tag">The code</span>Patterns at work
+
+<Run title="1. Type patterns and is">
+
+```csharp
+object[] things = [42, "hello", 3.5, null!, new List<int> { 1, 2 }, 'x'];
+
+foreach (object? thing in things)
+{
+    string description = thing switch
+    {
+        int n => $"an int, doubled {n * 2}",
+        string s => $"a string of length {s.Length}",
+        double d => $"a double, rounded {Math.Round(d)}",
+        List<int> list => $"a list of {list.Count} ints",
+        null => "null",
+        _ => $"something else: {thing.GetType().Name}",
+    };
+    Console.WriteLine(description);
+}
+
+object maybe = "text";
+if (maybe is string { Length: > 2 } str) Console.WriteLine($"a longish string: {str}");
+if (maybe is not int) Console.WriteLine("not an int");
+```
+
+```text
+an int, doubled 84
+a string of length 5
+a double, rounded 4
+null
+a list of 2 ints
+something else: Char
+a longish string: text
+not an int
+```
+
+</Run>
+
+<Run title="2. Relational and logical patterns">
+
+```csharp
+foreach (int t in new[] { -5, 0, 12, 21, 30, 41 })
+{
+    string feel = t switch
+    {
+        < 0 => "freezing",
+        0 => "exactly zero",
+        > 0 and < 15 => "cold",
+        >= 15 and < 25 => "pleasant",
+        >= 25 and <= 35 => "hot",
+        _ => "dangerous",
+    };
+    Console.WriteLine($"{t,3} C: {feel}");
+}
+
+static bool IsVowel(char c) => char.ToLower(c) is 'a' or 'e' or 'i' or 'o' or 'u';
+static bool IsHexDigit(char c) => c is (>= '0' and <= '9') or (>= 'a' and <= 'f') or (>= 'A' and <= 'F');
+
+Console.WriteLine($"vowels in 'Pattern': {"Pattern".Count(IsVowel)}");
+Console.WriteLine($"'1F' is hex: {"1F".All(IsHexDigit)}, 'G7' is hex: {"G7".All(IsHexDigit)}");
+```
+
+```text
+ -5 C: freezing
+  0 C: exactly zero
+ 12 C: cold
+ 21 C: pleasant
+ 30 C: hot
+ 41 C: dangerous
+vowels in 'Pattern': 2
+'1F' is hex: True, 'G7' is hex: False
+```
+
+</Run>
+
+<Run title="3. Property patterns">
+
+```csharp
+List<Order> orders =
+[
+    new(1, "Ana", 250m, new("Dhaka", "BD"), Express: true),
+    new(2, "Bo", 40m, new("Paris", "FR"), Express: false),
+    new(3, "Cy", 0m, new("Dhaka", "BD"), Express: false),
+    new(4, "Dee", 900m, new("Lyon", "FR"), Express: true),
+];
+
+foreach (Order o in orders)
+{
+    decimal shipping = o switch
+    {
+        { Total: 0 } => 0m,                                    // free sample
+        { Express: true, Address.Country: "BD" } => 5m,
+        { Express: true } => 15m,
+        { Address.Country: "BD", Total: >= 100 } => 0m,         // free local shipping
+        { Address.Country: "BD" } => 2m,
+        _ => 8m,
+    };
+    Console.WriteLine($"order {o.Id} to {o.Address.City}: shipping {shipping}");
+}
+
+Console.WriteLine($"big French orders: {orders.Count(o => o is { Address.Country: "FR", Total: > 500 })}");
+
+record Address(string City, string Country);
+record Order(int Id, string Customer, decimal Total, Address Address, bool Express);
+```
+
+```text
+order 1 to Dhaka: shipping 5
+order 2 to Paris: shipping 8
+order 3 to Dhaka: shipping 0
+order 4 to Lyon: shipping 15
+big French orders: 1
+```
+
+</Run>
+
+The pricing rules read as a table, from the most specific to the most general. `Address.Country: "BD"` reaches into a nested object without any null checks of your own: if `Address` were null, the pattern would simply not match.
+
+<Run title="4. Positional patterns, tuples and guards">
+
+```csharp
+foreach (var (x, y) in new[] { (0, 0), (3, 0), (0, -2), (2, 2), (-1, 4) })
+{
+    string where = (x, y) switch
+    {
+        (0, 0) => "origin",
+        (_, 0) => "on the x axis",
+        (0, _) => "on the y axis",
+        var (a, b) when a == b => "on the diagonal",
+        ( > 0, > 0) => "top right",
+        ( < 0, > 0) => "top left",
+        _ => "below the x axis",
+    };
+    Console.WriteLine($"({x}, {y}): {where}");
+}
+
+Console.WriteLine(Rps("rock", "scissors"));
+Console.WriteLine(Rps("paper", "scissors"));
+Console.WriteLine(Rps("rock", "rock"));
+
+static string Rps(string a, string b) => (a, b) switch
+{
+    _ when a == b => "draw",
+    ("rock", "scissors") or ("scissors", "paper") or ("paper", "rock") => "first player wins",
+    _ => "second player wins",
+};
+```
+
+```text
+(0, 0): origin
+(3, 0): on the x axis
+(0, -2): on the y axis
+(2, 2): on the diagonal
+(-1, 4): top left
+first player wins
+second player wins
+draw
+```
+
+</Run>
+
+Switching on a tuple tests several values at once, and rock-paper-scissors becomes three lines of rules instead of nine `if` statements.
+
+<Run title="5. List patterns">
+
+```csharp
+foreach (int[] seq in new[] { new int[0], [7], [1, 2], [1, 2, 3, 4], [9, 8, 7], [5, 0, 0, 5] })
+{
+    string what = seq switch
+    {
+        [] => "empty",
+        [var only] => $"just {only}",
+        [1, 2, ..] => "starts with 1, 2",
+        [var first, .., var last] when first == last => $"starts and ends with {first}",
+        [_, .. var middle, _] => $"middle part has {middle.Length} items",
+    };
+    Console.WriteLine($"[{string.Join(",", seq)}] {what}");
+}
+
+string[] command = ["copy", "a.txt", "b.txt", "--force"];
+string plan = command switch
+{
+    ["copy", var from, var to, .. var flags] => $"copy {from} to {to}, flags: {string.Join(" ", flags)}",
+    ["delete", var file] => $"delete {file}",
+    ["help" or "-h" or "--help"] => "show help",
+    _ => "unknown command",
+};
+Console.WriteLine(plan);
+```
+
+```text
+[] empty
+[7] just 7
+[1,2] starts with 1, 2
+[1,2,3,4] starts with 1, 2
+[9,8,7] middle part has 1 items
+[5,0,0,5] starts and ends with 5
+copy a.txt to b.txt, flags: --force
+```
+
+</Run>
+
+`..` inside a list pattern matches any number of elements, and `.. var middle` captures them as a slice. The switch over `seq` has no `_` arm, yet the compiler is satisfied: the last arm handles every list of two or more, and the earlier arms cover zero and one.
+
+<Run title="6. Patterns in is, loops and validation">
+
+```csharp
+List<object?> inputs = [5, -3, "12", "abc", null, 7.0, new DateOnly(2026, 12, 21)];
+
+foreach (object? input in inputs)
+{
+    if (input is int i and > 0) Console.WriteLine($"{input}: a positive int");
+    else if (input is string s && int.TryParse(s, out int parsed)) Console.WriteLine($"{input}: text that parses to {parsed}");
+    else if (input is DateOnly { DayOfWeek: DayOfWeek.Saturday or DayOfWeek.Sunday } day) Console.WriteLine($"{day}: a weekend date");
+    else if (input is DateOnly d) Console.WriteLine($"{d}: a weekday date");
+    else if (input is null) Console.WriteLine("null: nothing there");
+    else Console.WriteLine($"{input}: not something we accept");
+}
+```
+
+```text
+5: a positive int
+-3: not something we accept
+12: text that parses to 12
+abc: not something we accept
+null: nothing there
+7: not something we accept
+12/21/2026: a weekday date
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A text adventure command parser
+
+The parser splits each line into words and matches the word list against patterns: verbs with or without objects, synonyms, directions, and the classic "go north" or just "n". Game state is a record, so each command produces the next state.
+
+<Run title="7. The adventure" stdin="look\ntake lamp\nn\ngo west\nuse lamp\ntake key\ninventory\ndance\nsouth\ndrop key\nquit">
+
+```csharp
+var state = new State("hall", [], []);
+var rooms = new Dictionary<string, Room>
+{
+    ["hall"] = new("A dusty hall.", new() { ["north"] = "library" }, ["lamp"]),
+    ["library"] = new("Tall shelves vanish into darkness.", new() { ["south"] = "hall", ["west"] = "vault" }, []),
+    ["vault"] = new("A tiny vault. Something glints.", new() { ["east"] = "library" }, ["key"]),
+};
+
+while (Console.ReadLine() is string line)
+{
+    Console.WriteLine($"> {line}");
+    string[] words = line.Trim().ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    (state, string reply) = Handle(words, state, rooms);
+    Console.WriteLine($"  {reply}");
+    if (reply == "Goodbye.") break;
+}
+
+static (State, string) Handle(string[] words, State s, Dictionary<string, Room> rooms)
+{
+    Room room = rooms[s.Room];
+    (State, string) Go(string d) => room.Exits.TryGetValue(d, out string? to)
+        ? (s with { Room = to }, rooms[to].Text)
+        : (s, "You can't go that way.");
+
+    return words switch
+    {
+        [] => (s, "Say something."),
+        ["quit" or "q"] => (s, "Goodbye."),
+        ["look" or "l"] => (s, $"{room.Text} Exits: {string.Join(", ", room.Exits.Keys)}. Here: {Listing(room.Items.Except(s.Taken))}"),
+        ["inventory" or "i"] => (s, $"You carry: {Listing(s.Carried)}"),
+        ["go", var w] when Dir(w) is string d => Go(d),
+        [var w] when Dir(w) is string d => Go(d),
+        ["go", _] => (s, "That isn't a direction."),
+        ["take" or "get", var item] when room.Items.Contains(item) && !s.Taken.Contains(item)
+            => (s with { Carried = [.. s.Carried, item], Taken = [.. s.Taken, item] }, $"Taken: {item}."),
+        ["take" or "get", var item] => (s, $"There's no {item} here."),
+        ["drop", var item] when s.Carried.Contains(item) => (s with { Carried = s.Carried.Where(c => c != item).ToArray() }, $"Dropped: {item}."),
+        ["use", "lamp"] when s.Carried.Contains("lamp") => (s, "The lamp flickers on. Shadows retreat."),
+        ["use", var item] => (s, $"You can't use the {item}."),
+        _ => (s, $"I don't know how to '{string.Join(" ", words)}'."),
+    };
+}
+
+static string? Dir(string word) => word switch
+{
+    "n" or "north" => "north",
+    "s" or "south" => "south",
+    "e" or "east" => "east",
+    "w" or "west" => "west",
+    _ => null,
+};
+
+static string Listing(IEnumerable<string> items) => items.Any() ? string.Join(", ", items) : "nothing";
+
+record Room(string Text, Dictionary<string, string> Exits, string[] Items);
+record State(string Room, string[] Carried, string[] Taken);
+```
+
+```text
+> look
+  A dusty hall. Exits: north. Here: lamp
+> take lamp
+  Taken: lamp.
+> n
+  Tall shelves vanish into darkness.
+> go west
+  A tiny vault. Something glints.
+> use lamp
+  The lamp flickers on. Shadows retreat.
+> take key
+  Taken: key.
+> inventory
+  You carry: lamp, key
+> dance
+  I don't know how to 'dance'.
+> south
+  You can't go that way.
+> drop key
+  Dropped: key.
+> quit
+  Goodbye.
+```
+
+</Run>
+
+Every command is one arm. Synonyms are `or` patterns, optional words are separate arms (an `or` pattern can't declare variables, so `go north` and `north` get one arm each), and `when` clauses check the game rules. Adding a new verb means adding one line, and the order of the arms is the order of priority. `[.. s.Carried, item]` is a collection expression that spreads the old array and adds one item, producing a new array; the state is never changed in place.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does if (x is Circle { Radius: > 1 } c) do?", o:["Assigns x to c always","Tests that x is a Circle whose Radius is over 1, and if so binds it to c","Creates a new Circle","Compares x and c"], a:1, w:"A type pattern with a nested property pattern, plus a declared variable."},
+{q:"In a switch expression, which arm runs when two arms both match?", o:["The last one","The first one","Both","It's a compile error"], a:1, w:"Arms are tried top to bottom, and the first match wins. The compiler errors if a later arm can never be reached."},
+{q:"What does [1, .., 9] match?", o:["Only [1, 9]","Any sequence that starts with 1 and ends with 9","Any sequence containing 1 and 9","Sequences of length 3"], a:1, w:".. matches any number of elements, including none."},
+{q:"What happens if no arm of a switch expression matches at run time?", o:["It returns default","It returns null","It throws SwitchExpressionException","Nothing"], a:2, w:"The compiler warns when it can find an unmatched input. Add a _ arm to handle everything else."},
+{q:"Why is x is not null preferred over x != null?", o:["It's faster to type","A type can overload != but can't change what a pattern means","It works on structs only","There's no difference"], a:1, w:"Patterns always test the actual reference, whatever operators the type defines."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Classify triangles
+
+Write `static string Classify(double a, double b, double c)` using a switch on a tuple, returning "not a triangle" (any side ≤ 0, or one side at least the sum of the other two), "equilateral", "isosceles" or "scalene".
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Triangles">
+
+```csharp
+foreach (var (a, b, c) in new[] { (3.0, 3.0, 3.0), (3.0, 3.0, 5.0), (3.0, 4.0, 5.0), (1.0, 2.0, 3.0), (0.0, 1.0, 1.0) })
+    Console.WriteLine($"{a}, {b}, {c}: {Classify(a, b, c)}");
+
+static string Classify(double a, double b, double c) => (a, b, c) switch
+{
+    _ when a <= 0 || b <= 0 || c <= 0 => "not a triangle",
+    _ when a + b <= c || a + c <= b || b + c <= a => "not a triangle",
+    _ when a == b && b == c => "equilateral",
+    _ when a == b || b == c || a == c => "isosceles",
+    _ => "scalene",
+};
+```
+
+```text
+3, 3, 3: equilateral
+3, 3, 5: isosceles
+3, 4, 5: scalene
+1, 2, 3: not a triangle
+0, 1, 1: not a triangle
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An expression evaluator
+
+Represent arithmetic as records: `Num(double V)`, `Add(Expr L, Expr R)`, `Mul(Expr L, Expr R)`, `Neg(Expr E)`. Write `Eval` and `Show` with switch expressions, and a `Simplify` that turns `x * 1`, `1 * x`, `x + 0` and `--x` into `x`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Expressions">
+
+```csharp
+Expr e = new Add(new Mul(new Num(3), new Num(1)), new Neg(new Neg(new Num(4))));
+Console.WriteLine($"{Show(e)} = {Eval(e)}");
+Expr s = Simplify(e);
+Console.WriteLine($"simplified: {Show(s)} = {Eval(s)}");
+
+static double Eval(Expr e) => e switch
+{
+    Num(var v) => v,
+    Add(var l, var r) => Eval(l) + Eval(r),
+    Mul(var l, var r) => Eval(l) * Eval(r),
+    Neg(var x) => -Eval(x),
+    _ => throw new ArgumentException("unknown expression"),
+};
+
+static string Show(Expr e) => e switch
+{
+    Num(var v) => v.ToString(),
+    Add(var l, var r) => $"({Show(l)} + {Show(r)})",
+    Mul(var l, var r) => $"{Show(l)} * {Show(r)}",
+    Neg(var x) => $"-{Show(x)}",
+    _ => "?",
+};
+
+static Expr Simplify(Expr e) => e switch
+{
+    Mul(var x, Num(1)) => Simplify(x),
+    Mul(Num(1), var x) => Simplify(x),
+    Add(var x, Num(0)) => Simplify(x),
+    Add(Num(0), var x) => Simplify(x),
+    Neg(Neg(var x)) => Simplify(x),
+    Add(var l, var r) => new Add(Simplify(l), Simplify(r)),
+    Mul(var l, var r) => new Mul(Simplify(l), Simplify(r)),
+    Neg(var x) => new Neg(Simplify(x)),
+    _ => e,
+};
+
+abstract record Expr;
+record Num(double V) : Expr;
+record Add(Expr L, Expr R) : Expr;
+record Mul(Expr L, Expr R) : Expr;
+record Neg(Expr E) : Expr;
+```
+
+```text
+(3 * 1 + --4) = 7
+simplified: (3 + 4) = 7
+```
+
+</Run>
+
+This is how compilers, including Roslyn, rewrite code: a tree of records and a switch with patterns for each rule.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Validate a date string
+
+Using a list pattern on the result of `Split('-')`, accept strings of the form `YYYY-MM-DD` where each part is digits of the right length and the month is 1 to 12. Print which of `2026-12-21`, `2026-13-01`, `26-1-1` and `2026-02` are valid.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Date shapes">
+
+```csharp
+foreach (string text in new[] { "2026-12-21", "2026-13-01", "26-1-1", "2026-02" })
+    Console.WriteLine($"{text,-11} {(IsValid(text) ? "valid" : "invalid")}");
+
+static bool IsValid(string text) => text.Split('-') switch
+{
+    [{ Length: 4 } y, { Length: 2 } m, { Length: 2 } d]
+        when (y + m + d).All(char.IsDigit) && int.Parse(m) is >= 1 and <= 12 && int.Parse(d) is >= 1 and <= 31 => true,
+    _ => false,
+};
+```
+
+```text
+2026-12-21  valid
+2026-13-01  invalid
+26-1-1      invalid
+2026-02     invalid
+```
+
+</Run>
+
+A real program would use `DateOnly.TryParseExact`, which also knows how many days each month has. The pattern version shows how list, property and relational patterns combine.
+
+</details>
+</div>

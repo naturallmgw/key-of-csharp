@@ -29,10 +29,10 @@ export const T = [
 ['o4','Inheritance','i','Base classes and base(), protected, virtual, override and sealed, abstract classes, the members every object has: ToString, Equals and GetHashCode','A shape hierarchy that computes areas and draws itself','inheritance'],
 ['o5','Interfaces and polymorphism','i','Declaring and implementing interfaces, explicit implementation, default interface methods, IComparable<T> and IEnumerable<T>, interface or abstract class?','Swappable sorting and scoring strategies','interfaces-and-polymorphism'],
 ['o6','Structs, enums and value types','i','struct, readonly struct, enum and [Flags], default values, when a struct beats a class and when it hurts','A Vector2 type like the one in Unity','structs-and-enums'],
-['o7','Records and equality','i','record class and record struct, positional records, with expressions, value equality vs reference equality, IEquatable<T>, == and ReferenceEquals','An immutable order model you can safely share'],
-['o8','Generics','i','Generic classes and methods, constraints with where, default(T), generic interfaces, covariance and contravariance with in and out','Your own Stack<T> and a Result<T> type for errors'],
-['o9','Nullability','i','int? and Nullable<T>, nullable reference types, ? and !, the compiler\'s null-state analysis, [NotNullWhen] and friends, turning it on in an old project','Make an old project null-safe, warning by warning'],
-['o10','Pattern matching','i','is patterns, switch expressions, type, property, positional, relational and list patterns, and, or and not, discards','A command parser for a text adventure'],
+['o7','Records and equality','i','record class and record struct, positional records, with expressions, value equality vs reference equality, IEquatable<T>, == and ReferenceEquals','An immutable order model you can safely share','records-and-equality'],
+['o8','Generics','i','Generic classes and methods, constraints with where, default(T), generic interfaces, covariance and contravariance with in and out','Your own Stack<T> and a Result<T> type for errors','generics'],
+['o9','Nullability','i','int? and Nullable<T>, nullable reference types, ? and !, the compiler\'s null-state analysis, [NotNullWhen] and friends, turning it on in an old project','Make an old project null-safe, warning by warning','nullability'],
+['o10','Pattern matching','i','is patterns, switch expressions, type, property, positional, relational and list patterns, and, or and not, discards','A command parser for a text adventure','pattern-matching'],
 ['o11','Operators, indexers and conversions','a','Operator overloading, implicit and explicit conversions, indexers, Deconstruct, custom ToString formats','A Money type that cannot add euros to dollars']]},
 
 {id:'a',num:'III',name:'Advanced C#',tag:'Advanced',blurb:'The features that make C# productive and fast: delegates, LINQ, async/await, threads, spans, reflection, source generators, interop and testing.',mods:[
