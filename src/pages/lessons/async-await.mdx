@@ -1,0 +1,517 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Async and await"
+track: a
+module: a8
+meta: about 60 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Most programs spend their time waiting: for the network, the disk, a database. async and await let a method wait without holding a thread hostage, so one thread can juggle hundreds of downloads and a game or app stays responsive. You'll learn Task, async all the way down, running work at once with WhenAll, cancellation, exceptions, ValueTask and async streams, and build a downloader with progress and cancel."
+next:
+  href: lessons/threads-and-parallelism/
+  label: "Next: Threads and parallelism"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Waiting without a thread
+
+<Fig name="a8-async" wide caption="While an awaited operation is in flight, no thread is blocked on it. The method is parked, and when the result arrives it resumes. Three waits can overlap, so the total is the longest, not the sum." />
+
+Three ideas carry this lesson:
+
+1. **A Task is a promise of a result.** `Task<string>` means "a string, later". You can start one, pass it around, and `await` it when you need the value.
+2. **`await` pauses the method, not the thread.** The method returns to its caller at the first `await` of something unfinished. When the awaited thing completes, the rest of the method runs.
+3. **Async is for waiting; parallelism is for computing.** Await I/O to stay responsive and overlap waits. To use more CPU cores, see Advanced 9.
+
+## <span class="sec-tag">The theory</span>Tasks, await and the rules
+
+### Writing an async method
+
+```csharp
+async Task<int> CountWordsAsync(string url)
+{
+    using var http = new HttpClient();
+    string page = await http.GetStringAsync(url);    // pauses here; no thread is held
+    return page.Split(' ').Length;                    // runs when the page arrives
+}
+```
+
+- Mark the method `async` and return `Task`, `Task<T>` or `ValueTask<T>` (or `void` only for event handlers).
+- Name it with an `Async` suffix.
+- Inside, `await` any task. The method's own return statement gives a plain `T`; the compiler wraps it in the task.
+
+### Starting versus awaiting
+
+Calling an async method starts it. `await` waits for it. To run things at the same time, start them all first, then await them together:
+
+```csharp
+Task<string> a = GetAsync(urlA), b = GetAsync(urlB);   // both in flight
+string[] pages = await Task.WhenAll(a, b);              // wait for both
+```
+
+`await GetAsync(urlA); await GetAsync(urlB);` waits for the first before even starting the second.
+
+### Async all the way down
+
+Never block on a task with `.Result` or `.Wait()` in code that could have awaited. At best it wastes a thread; in UI apps and old ASP.NET it can deadlock. If a method calls something async, it usually becomes async too, up to `Main`, which can be `async Task Main` (top-level statements can use `await` directly).
+
+### Cancellation
+
+Pass a `CancellationToken` down through every async call. The caller creates a `CancellationTokenSource` and calls `Cancel()` (or `CancelAfter`). Well-behaved methods stop and throw `OperationCanceledException`.
+
+### Exceptions
+
+An exception inside an async method is stored in its task and re-thrown at the `await`. With `WhenAll`, `await` throws the first exception; every exception is in `task.Exception.InnerExceptions`. An `async void` method's exception can't be caught by its caller and may crash the process: that's why `async void` is only for event handlers.
+
+### ValueTask and async streams
+
+`ValueTask<T>` avoids allocating a `Task` when the result is often ready immediately (a cache hit). Await it once only. `IAsyncEnumerable<T>` with `await foreach` gives you a sequence whose items arrive over time: `yield return` inside an `async` method.
+
+<Callout kind="core">
+The compiler turns an <code>async</code> method into a state machine, much like an iterator: locals become fields, and each <code>await</code> is a numbered resume point. At an <code>await</code> on an unfinished task, the method registers a continuation and returns. When the task completes, the continuation calls <code>MoveNext</code> on the state machine, often on a thread-pool thread. If a <code>SynchronizationContext</code> was present (a UI thread), the continuation is posted back to it, which is why blocking that thread with <code>.Result</code> deadlocks: the continuation needs the very thread you're blocking. <code>ConfigureAwait(false)</code> in library code says "I don't need to come back". Core 9 takes the machine apart.
+</Callout>
+
+## <span class="sec-tag">The code</span>Async at work
+
+These programs use `Task.Delay` as a stand-in for network calls, so they run anywhere, including in your browser.
+
+<Run title="1. A first async method">
+
+```csharp
+Console.WriteLine("asking for the weather...");
+Task<string> pending = FetchWeatherAsync("Dhaka");
+Console.WriteLine($"started; task finished yet? {pending.IsCompleted}");
+string weather = await pending;
+Console.WriteLine($"got: {weather}; finished now? {pending.IsCompleted}");
+
+static async Task<string> FetchWeatherAsync(string city)
+{
+    Console.WriteLine($"  sending request for {city}");
+    await Task.Delay(200);                         // pretend network wait
+    Console.WriteLine("  response arrived");
+    return $"{city}: 27 C, humid";
+}
+```
+
+```text
+asking for the weather...
+  sending request for Dhaka
+started; task finished yet? False
+  response arrived
+got: Dhaka: 27 C, humid; finished now? True
+```
+
+</Run>
+
+The line "started" prints before "response arrived": the method returned at its `await`, and the caller kept going.
+
+<Run title="2. One after another, or all at once">
+
+```csharp
+using System.Diagnostics;
+
+string[] pages = ["home", "about", "shop", "blog"];
+
+var sw = Stopwatch.StartNew();
+foreach (var p in pages) await DownloadAsync(p);
+long sequential = sw.ElapsedMilliseconds;
+
+sw.Restart();
+var tasks = pages.Select(DownloadAsync).ToList();   // all four start now
+string[] results = await Task.WhenAll(tasks);
+long together = sw.ElapsedMilliseconds;
+
+Console.WriteLine(string.Join(", ", results));
+Console.WriteLine($"one after another took at least 800 ms: {sequential >= 800}");
+Console.WriteLine($"all at once took under 400 ms: {together < 400}");
+
+static async Task<string> DownloadAsync(string page)
+{
+    await Task.Delay(200);
+    return $"{page} ({page.Length * 1000} bytes)";
+}
+```
+
+```text
+home (4000 bytes), about (5000 bytes), shop (4000 bytes), blog (4000 bytes)
+one after another took at least 800 ms: True
+all at once took under 400 ms: True
+```
+
+</Run>
+
+<Run title="3. WhenAny: the first answer wins">
+
+```csharp
+var servers = new[] { ("tokyo", 300), ("frankfurt", 120), ("virginia", 220) };
+var tasks = servers.Select(s => PingAsync(s.Item1, s.Item2)).ToList();
+
+Task<string> first = await Task.WhenAny(tasks);
+Console.WriteLine($"fastest: {await first}");
+
+var timeout = Task.Delay(150);
+var slow = PingAsync("sydney", 400);
+Console.WriteLine(await Task.WhenAny(slow, timeout) == timeout ? "sydney timed out" : "sydney answered");
+
+static async Task<string> PingAsync(string server, int ms)
+{
+    await Task.Delay(ms);
+    return server;
+}
+```
+
+```text
+fastest: frankfurt
+sydney timed out
+```
+
+</Run>
+
+<Run title="4. Cancellation">
+
+```csharp
+using var cts = new CancellationTokenSource();
+cts.CancelAfter(350);                              // give up after 350 ms
+
+try
+{
+    for (int i = 1; i <= 10; i++)
+    {
+        await Task.Delay(100, cts.Token);
+        Console.WriteLine($"chunk {i} done");
+    }
+}
+catch (OperationCanceledException)
+{
+    Console.WriteLine("cancelled, cleaning up");
+}
+
+Console.WriteLine(await SumSlowlyAsync([1, 2, 3], CancellationToken.None));
+
+static async Task<int> SumSlowlyAsync(int[] values, CancellationToken token)
+{
+    int total = 0;
+    foreach (var v in values)
+    {
+        token.ThrowIfCancellationRequested();       // check between pieces of work
+        await Task.Delay(10, token);
+        total += v;
+    }
+    return total;
+}
+```
+
+```text
+chunk 1 done
+chunk 2 done
+chunk 3 done
+cancelled, cleaning up
+6
+```
+
+</Run>
+
+<Run title="5. Exceptions in async code">
+
+```csharp
+try { await FailingAsync("one", 10); }
+catch (InvalidOperationException e) { Console.WriteLine($"caught: {e.Message}"); }
+
+var all = Task.WhenAll(FailingAsync("a", 10), FailingAsync("b", 40), OkAsync());
+try { await all; }
+catch (InvalidOperationException e)
+{
+    Console.WriteLine($"await gave the first: {e.Message}");
+    Console.WriteLine($"all of them: {string.Join(", ", all.Exception!.InnerExceptions.Select(x => x.Message))}");
+}
+
+Task notAwaited = FailingAsync("forgotten", 10);         // starts, fails, nobody looks
+await Task.Delay(50);
+Console.WriteLine($"forgotten task faulted: {notAwaited.IsFaulted}, and nothing was printed");
+
+static async Task FailingAsync(string name, int ms) { await Task.Delay(ms); throw new InvalidOperationException($"{name} failed"); }
+static async Task OkAsync() => await Task.Delay(5);
+```
+
+```text
+caught: one failed
+await gave the first: a failed
+all of them: a failed, b failed
+forgotten task faulted: True, and nothing was printed
+```
+
+</Run>
+
+A task nobody awaits swallows its exception silently. Always await (or deliberately observe) every task you start.
+
+<Run title="6. ValueTask and a cache">
+
+```csharp
+var cache = new PriceCache();
+long before = GC.GetAllocatedBytesForCurrentThread();
+for (int i = 0; i < 1000; i++) await cache.GetAsync("apple");
+long after = GC.GetAllocatedBytesForCurrentThread();
+Console.WriteLine($"price {await cache.GetAsync("apple")}, misses {cache.Misses}");
+Console.WriteLine($"1000 cached reads allocated under 1 KB: {after - before < 1024}");
+
+class PriceCache
+{
+    private readonly Dictionary<string, decimal> prices = new();
+    public int Misses { get; private set; }
+
+    public ValueTask<decimal> GetAsync(string item) =>
+        prices.TryGetValue(item, out var p) ? ValueTask.FromResult(p) : new ValueTask<decimal>(LoadAsync(item));
+
+    private async Task<decimal> LoadAsync(string item)
+    {
+        Misses++;
+        await Task.Delay(20);                     // slow database
+        return prices[item] = 1.25m;
+    }
+}
+```
+
+```text
+price 1.25, misses 1
+1000 cached reads allocated under 1 KB: True
+```
+
+</Run>
+
+<Run title="7. Async streams">
+
+```csharp
+await foreach (var reading in ReadSensorAsync(5))
+    Console.WriteLine($"{reading.Time} ms: {reading.Value:0.0} C");
+
+using var cts = new CancellationTokenSource(250);
+try
+{
+    await foreach (var r in ReadSensorAsync(100).WithCancellation(cts.Token))
+        Console.WriteLine($"live: {r.Value:0.0}");
+}
+catch (OperationCanceledException) { Console.WriteLine("stopped listening"); }
+
+static async IAsyncEnumerable<(int Time, double Value)> ReadSensorAsync(int count,
+    [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token = default)
+{
+    for (int i = 0; i < count; i++)
+    {
+        await Task.Delay(100, token);
+        yield return (i * 100, 20 + i * 0.5);
+    }
+}
+```
+
+```text
+0 ms: 20.0 C
+100 ms: 20.5 C
+200 ms: 21.0 C
+300 ms: 21.5 C
+400 ms: 22.0 C
+live: 20.0
+live: 20.5
+stopped listening
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A downloader with progress and cancel
+
+Download a batch of files at once, at most three at a time so the server isn't flooded, report progress as each finishes, and cancel the whole batch cleanly after a time limit. The "network" is simulated so the run is the same every time; swap `FakeNetwork.GetAsync` for `HttpClient.GetByteArrayAsync` to make it real.
+
+<Run title="8. Downloader">
+
+```csharp
+var files = new[] { ("a.zip", 120), ("b.zip", 80), ("c.zip", 200), ("d.zip", 60), ("e.zip", 150), ("f.zip", 400), ("g.zip", 90) };
+var progress = new Progress<string>(msg => Console.WriteLine($"  {msg}"));
+
+using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+var downloader = new Downloader(maxAtOnce: 3);
+var result = await downloader.DownloadAllAsync(files, progress, cts.Token);
+
+await Task.Delay(20);                                 // let the last progress messages print
+Console.WriteLine($"finished {result.Done.Count}: {string.Join(", ", result.Done)}");
+Console.WriteLine($"cancelled {result.Cancelled.Count}: {string.Join(", ", result.Cancelled)}");
+
+class Downloader(int maxAtOnce)
+{
+    private readonly SemaphoreSlim slots = new(maxAtOnce);
+
+    public async Task<(List<string> Done, List<string> Cancelled)> DownloadAllAsync(
+        (string Name, int Ms)[] files, IProgress<string> progress, CancellationToken token)
+    {
+        var done = new List<string>();
+        var cancelled = new List<string>();
+        int finished = 0;
+
+        async Task One((string Name, int Ms) file)
+        {
+            try
+            {
+                await slots.WaitAsync(token);                 // wait for a free slot
+                try
+                {
+                    byte[] data = await FakeNetwork.GetAsync(file.Name, file.Ms, token);
+                    lock (done) done.Add(file.Name);
+                    progress.Report($"{Interlocked.Increment(ref finished)}/{files.Length} {file.Name} ({data.Length} bytes)");
+                }
+                finally { slots.Release(); }
+            }
+            catch (OperationCanceledException) { lock (cancelled) cancelled.Add(file.Name); }
+        }
+
+        await Task.WhenAll(files.Select(One));
+        done.Sort(); cancelled.Sort();
+        return (done, cancelled);
+    }
+}
+
+static class FakeNetwork
+{
+    public static async Task<byte[]> GetAsync(string name, int ms, CancellationToken token)
+    {
+        await Task.Delay(ms, token);
+        return new byte[ms * 10];
+    }
+}
+```
+
+```text
+  1/7 b.zip (800 bytes)
+  2/7 a.zip (1200 bytes)
+  3/7 d.zip (600 bytes)
+  4/7 c.zip (2000 bytes)
+  5/7 e.zip (1500 bytes)
+  6/7 g.zip (900 bytes)
+finished 6: a.zip, b.zip, c.zip, d.zip, e.zip, g.zip
+cancelled 1: f.zip
+```
+
+</Run>
+
+`SemaphoreSlim` keeps at most three downloads in flight. `Progress<T>` delivers reports safely; in a UI app it raises them on the UI thread. Every download honours the token, so the slow `f.zip` is abandoned at the time limit instead of holding the program up.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does await do when the task isn't finished yet?", o:["Blocks the thread until it finishes","Returns from the method; the rest runs when the task completes","Starts a new thread","Throws"], a:1, w:"The method is suspended and its thread is free to do other work."},
+{q:"You await three 200 ms downloads one after another. Roughly how long does it take?", o:["200 ms","600 ms","Under 100 ms","It depends on the CPU count"], a:1, w:"Each await waits before the next starts. Start all three first and use Task.WhenAll to overlap them."},
+{q:"Why avoid .Result on a task in app code?", o:["It's slower to type","It blocks a thread and can deadlock with a UI synchronization context","It loses the value","It's not allowed"], a:1, w:"Await instead: async all the way down."},
+{q:"When is async void acceptable?", o:["Always","For event handlers only","For Main","For library methods"], a:1, w:"Callers can't await or catch an async void method, so keep it to event handlers."},
+{q:"What's the job of a CancellationToken?", o:["Kill the thread immediately","Ask the operation to stop; well-behaved code checks it and throws OperationCanceledException","Set a timeout on the GC","Make the task faster"], a:1, w:"Cancellation is cooperative: you pass the token down and the work checks it."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A timeout helper
+
+Write `WithTimeout<T>(Task<T> task, int ms)` that returns the task's result, or throws `TimeoutException` if it takes longer. Test with a fast and a slow task. (.NET also has `task.WaitAsync(TimeSpan)`; write your own with `WhenAny` first.)
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Timeout helper">
+
+```csharp
+Console.WriteLine(await WithTimeout(Slow("fast", 50), 200));
+try { Console.WriteLine(await WithTimeout(Slow("slow", 500), 200)); }
+catch (TimeoutException e) { Console.WriteLine(e.Message); }
+try { await Slow("built in", 500).WaitAsync(TimeSpan.FromMilliseconds(100)); }
+catch (TimeoutException) { Console.WriteLine("WaitAsync timed out too"); }
+
+static async Task<T> WithTimeout<T>(Task<T> task, int ms)
+{
+    if (await Task.WhenAny(task, Task.Delay(ms)) == task) return await task;
+    throw new TimeoutException($"gave up after {ms} ms");
+}
+
+static async Task<string> Slow(string name, int ms) { await Task.Delay(ms); return $"{name} finished"; }
+```
+
+```text
+fast finished
+gave up after 200 ms
+WaitAsync timed out too
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Retry with backoff
+
+Write `RetryAsync(Func<Task<T>> action, int attempts)` that waits 50, 100, 200 ms between failed attempts, and stops early if a token is cancelled.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Async retry">
+
+```csharp
+int calls = 0;
+var value = await RetryAsync(async () =>
+{
+    calls++;
+    await Task.Delay(5);
+    if (calls < 3) throw new HttpRequestException($"503 on try {calls}");
+    return "payload";
+}, attempts: 4, CancellationToken.None);
+Console.WriteLine($"{value} after {calls} tries");
+
+static async Task<T> RetryAsync<T>(Func<Task<T>> action, int attempts, CancellationToken token)
+{
+    int delay = 50;
+    for (int i = 1; ; i++)
+    {
+        try { return await action(); }
+        catch (Exception e) when (i < attempts && e is not OperationCanceledException)
+        {
+            Console.WriteLine($"  try {i} failed ({e.Message}), waiting {delay} ms");
+            await Task.Delay(delay, token);
+            delay *= 2;
+        }
+    }
+}
+```
+
+```text
+  try 1 failed (503 on try 1), waiting 50 ms
+  try 2 failed (503 on try 2), waiting 100 ms
+payload after 3 tries
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Find the problems
+
+```csharp
+public async void LoadButton_Click(object sender, EventArgs e)
+{
+    var data = LoadDataAsync().Result;
+    foreach (var id in ids) await SaveAsync(id);
+    _ = SendEmailAsync();
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- `async void` is fine here only because it's an event handler, but exceptions must be caught inside, or they crash the app.
+- `.Result` blocks the UI thread and can deadlock, because `LoadDataAsync`'s continuation wants the UI thread back. Use `await LoadDataAsync()`.
+- The loop saves one at a time. If the saves are independent, start them together: `await Task.WhenAll(ids.Select(SaveAsync))`, perhaps limited with a `SemaphoreSlim`.
+- `_ = SendEmailAsync()` fires and forgets: if it fails, nobody will ever know. Await it, or hand it to something that logs failures.
+
+</details>
+</div>

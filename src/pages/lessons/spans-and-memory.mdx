@@ -1,0 +1,432 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Spans and fast memory"
+track: a
+module: a10
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Span<T> lets you work on a slice of an array, a string or a block of stack memory without copying it. It's how modern .NET parses text, numbers and network data so quickly. You'll learn Span<T>, ReadOnlySpan<T> and Memory<T>, stackalloc, ref structs and their rules, ArrayPool<T>, and how to measure allocations, then build a CSV parser that allocates nothing per row."
+next:
+  href: lessons/value-reference/
+  label: "Next: Value types, reference types and boxing"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A window, not a copy
+
+<Fig name="a10-spans" wide caption="Substring copies characters into a new string. A span is just a pointer and a length into memory that already exists, so slicing it is free and the garbage collector has nothing to clean up." />
+
+Three ideas carry this lesson:
+
+1. **A span is a view.** `Span<T>` is a reference to some memory plus a length. Slicing, indexing and passing it around copy nothing.
+2. **Spans work over any memory.** An array, part of a string, a `stackalloc` buffer on the stack, or native memory: one type, one set of methods, all bounds-checked.
+3. **Spans live only on the stack.** `Span<T>` is a `ref struct`, so it can't be stored in a field of a class, boxed, or kept across an `await`. When you need that, use `Memory<T>`.
+
+## <span class="sec-tag">The theory</span>Spans, memory and pools
+
+### The types
+
+| Type | What it is | Can live on the heap? |
+|---|---|---|
+| `Span<T>` | read-write view | no, stack only |
+| `ReadOnlySpan<T>` | read-only view; what `string.AsSpan()` gives you | no |
+| `Memory<T>` / `ReadOnlyMemory<T>` | a storable handle; call `.Span` to work with it | yes |
+
+### Slicing and parsing
+
+```csharp
+ReadOnlySpan<char> line = "ana,42,Dhaka";
+int comma = line.IndexOf(',');
+ReadOnlySpan<char> name = line[..comma];         // "ana", no allocation
+int age = int.Parse(line[(comma + 1)..line.LastIndexOf(',')]);   // parse straight from the span
+```
+
+Most of .NET's parsing and formatting APIs accept spans: `int.Parse`, `double.TryParse`, `Guid.Parse`, `TryFormat`, `Encoding.UTF8.GetBytes`, `string.Create`.
+
+### stackalloc
+
+`Span<byte> buffer = stackalloc byte[256];` takes memory from the current stack frame: no heap allocation, freed automatically when the method returns. Keep it small (a few KB at most), because the stack is only about 1 MB, and never in a loop that could run many times.
+
+### ref struct rules
+
+A `ref struct` (like `Span<T>`) may only live on the stack: no fields in classes, no boxing, no use in lambdas that capture it, no use across `await` or `yield`. C# 13 relaxed some of this (ref structs can implement interfaces and be used as generic arguments with `allows ref struct`), but the core rule stands: the compiler guarantees a span never outlives the memory it points at.
+
+### ArrayPool&lt;T&gt;
+
+For buffers too big for the stack, rent from `ArrayPool<T>.Shared` and return when done. The array you get may be larger than requested and may contain old data. Never use it after returning it.
+
+<Callout kind="core">
+A <code>Span&lt;T&gt;</code> is two fields: a <em>managed reference</em> (<code>ref T</code>) to the first element and an <code>int</code> length. A managed reference can point into the middle of an object, at a stack slot, or at native memory, and the GC knows how to update it if the object moves. That's exactly why spans must stay on the stack: the GC can track interior references in stack frames cheaply, but not in arbitrary heap objects. Indexing a span compiles to a bounds check plus a pointer add, and the JIT removes the check in simple loops, so span code runs as fast as raw pointers.
+</Callout>
+
+## <span class="sec-tag">The code</span>Spans at work
+
+<Run title="1. Slicing without copying">
+
+```csharp
+int[] numbers = [10, 20, 30, 40, 50, 60];
+Span<int> middle = numbers.AsSpan(1, 4);       // 20 30 40 50
+middle[0] = 99;                                // writes into the array
+middle.Slice(2).Fill(7);                       // last two of the view become 7
+Console.WriteLine(string.Join(" ", numbers));
+
+ReadOnlySpan<char> text = "The quick brown fox";
+ReadOnlySpan<char> word = text.Slice(4, 5);
+Console.WriteLine($"[{word}] starts at index 4, length {word.Length}");
+Console.WriteLine($"ends with fox: {text.EndsWith("fox")}, has 'brown' at {text.IndexOf("brown")}");
+```
+
+```text
+10 99 30 7 7 60
+[quick] starts at index 4, length 5
+ends with fox: True, has 'brown' at 10
+```
+
+</Run>
+
+<Run title="2. Substring versus span: allocations">
+
+```csharp
+string line = "2026-12-21,Dhaka,27.5";
+
+long Measure(Action a) { long b = GC.GetAllocatedBytesForCurrentThread(); a(); return GC.GetAllocatedBytesForCurrentThread() - b; }
+double total = 0;
+
+long withStrings = Measure(() =>
+{
+    for (int i = 0; i < 10_000; i++)
+    {
+        string[] parts = line.Split(',');
+        total += double.Parse(parts[2]);
+    }
+});
+
+long withSpans = Measure(() =>
+{
+    for (int i = 0; i < 10_000; i++)
+    {
+        ReadOnlySpan<char> s = line;
+        total += double.Parse(s[(s.LastIndexOf(',') + 1)..]);
+    }
+});
+
+Console.WriteLine($"Split and Parse: {withStrings / 10_000} bytes per line");
+Console.WriteLine($"spans:           {withSpans / 10_000} bytes per line");
+Console.WriteLine(total);
+```
+
+```text
+Split and Parse: 160 bytes per line
+spans:           0 bytes per line
+550000
+```
+
+</Run>
+
+<Run title="3. stackalloc and formatting into a buffer">
+
+```csharp
+Span<char> buffer = stackalloc char[64];
+double price = 1234.5;
+
+if (price.TryFormat(buffer, out int written, "N2"))
+    Console.WriteLine($"formatted into the stack: {buffer[..written]} ({written} chars)");
+
+Span<byte> bytes = stackalloc byte[16];
+Random.Shared.NextBytes(bytes);
+bytes.Clear();
+bytes[0] = 0xCA; bytes[1] = 0xFE;
+Console.WriteLine(Convert.ToHexString(bytes[..4]));
+
+static int SumDigits(int n)
+{
+    Span<char> digits = stackalloc char[11];
+    n.TryFormat(digits, out int len);
+    int sum = 0;
+    foreach (char c in digits[..len]) if (char.IsDigit(c)) sum += c - '0';
+    return sum;
+}
+Console.WriteLine(SumDigits(987654321));
+```
+
+```text
+formatted into the stack: 1,234.50 (8 chars)
+CAFE0000
+45
+```
+
+</Run>
+
+<Run title="4. What the compiler won't let you do">
+
+```csharp
+var holder = new Holder();
+holder.Keep("hello".AsMemory(1, 3));                  // Memory<T> can be stored
+Console.WriteLine(holder.Show());
+
+Console.WriteLine(await CountVowelsAsync("asynchronous".AsMemory()));
+
+static async Task<int> CountVowelsAsync(ReadOnlyMemory<char> text)
+{
+    await Task.Delay(1);
+    int n = 0;
+    foreach (char c in text.Span) if ("aeiou".Contains(c)) n++;   // use .Span only between awaits
+    return n;
+}
+
+class Holder
+{
+    private ReadOnlyMemory<char> saved;              // a Span field here would be error CS8345
+    public void Keep(ReadOnlyMemory<char> m) => saved = m;
+    public string Show() => $"kept [{saved.Span}]";
+}
+
+// Each of these is a compile error:
+//   class Bad { Span<int> s; }                         CS8345: field of a ref struct type in a class
+//   object o = stackalloc int[4];                       can't box a span
+//   async Task F() { Span<int> s = ...; await X(); s[0] = 1; }   span can't live across await
+```
+
+```text
+kept [ell]
+4
+```
+
+</Run>
+
+<Run title="5. ArrayPool">
+
+```csharp
+using System.Buffers;
+
+long Measure(Action a) { long b = GC.GetAllocatedBytesForCurrentThread(); a(); return GC.GetAllocatedBytesForCurrentThread() - b; }
+
+long fresh = Measure(() => { for (int i = 0; i < 100; i++) { var buf = new byte[64 * 1024]; buf[0] = 1; } });
+long pooled = Measure(() =>
+{
+    for (int i = 0; i < 100; i++)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try { buf[0] = 1; }
+        finally { ArrayPool<byte>.Shared.Return(buf); }
+    }
+});
+
+Console.WriteLine($"new arrays: {fresh / 1024} KB allocated");
+Console.WriteLine($"rented:     under 100 KB allocated: {pooled < 100 * 1024}");
+
+byte[] rented = ArrayPool<byte>.Shared.Rent(1000);
+Console.WriteLine($"asked for 1000 bytes, got {rented.Length}");
+ArrayPool<byte>.Shared.Return(rented);
+```
+
+```text
+new arrays: 6402 KB allocated
+rented:     under 100 KB allocated: True
+asked for 1000 bytes, got 1024
+```
+
+</Run>
+
+Always use only the first `n` items you asked for, because the rented array can be bigger, and never touch it after `Return`: another part of the program may already be using it.
+
+<Run title="6. string.Create and UTF-8">
+
+```csharp
+string id = string.Create(12, 42, (span, n) =>
+{
+    "ORDER-".AsSpan().CopyTo(span);
+    n.TryFormat(span[6..], out int w, "000000");     // write straight into the new string's memory
+});
+Console.WriteLine(id);
+
+ReadOnlySpan<byte> utf8 = "café"u8;                   // a UTF-8 literal: no allocation at all
+Console.WriteLine($"{utf8.Length} bytes: {Convert.ToHexString(utf8)}");
+
+Span<byte> encoded = stackalloc byte[32];
+int count = System.Text.Encoding.UTF8.GetBytes("naïve ☕", encoded);
+Console.WriteLine($"'naïve ☕' is {count} UTF-8 bytes");
+```
+
+```text
+ORDER-000042
+5 bytes: 636166C3A9
+'naïve ☕' is 10 UTF-8 bytes
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A CSV parser that allocates nothing per row
+
+A parser for lines like `Dhaka,2026-12-21,27.5,81` that sums temperatures per city. The parsing works entirely on spans: no `Split`, no substrings. The only allocations are one per distinct city name (stored as a dictionary key) and the dictionary itself, so a million rows cost the same memory as ten.
+
+<Run title="7. Zero-allocation CSV">
+
+```csharp
+var lines = new List<string>();
+string[] cities = ["Dhaka", "Sylhet", "Khulna"];
+for (int i = 0; i < 30_000; i++) lines.Add($"{cities[i % 3]},2026-12-{i % 28 + 1:00},{20 + i % 10 + i % 3 * 2}.5,{60 + i % 30}");
+
+var parser = new TempParser();
+foreach (var l in lines.Take(30)) parser.Add(l);          // warm up: city names allocated once
+
+long before = GC.GetAllocatedBytesForCurrentThread();
+foreach (var l in lines) parser.Add(l);
+long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+foreach (var (city, avg) in parser.Averages()) Console.WriteLine($"{city,-7} average {avg:0.00} C");
+Console.WriteLine($"rows parsed: {parser.Rows:N0}, bytes allocated while parsing: {allocated}");
+
+class TempParser
+{
+    private readonly Dictionary<string, (double Sum, int Count)> stats = new();
+    private readonly Dictionary<string, (double Sum, int Count)>.AlternateLookup<ReadOnlySpan<char>> bySpan;
+    public int Rows { get; private set; }
+
+    public TempParser() => bySpan = stats.GetAlternateLookup<ReadOnlySpan<char>>();
+
+    public void Add(ReadOnlySpan<char> line)
+    {
+        Span<Range> fields = stackalloc Range[5];
+        if (line.Split(fields, ',') != 4) return;
+
+        ReadOnlySpan<char> city = line[fields[0]];
+        if (!double.TryParse(line[fields[2]], System.Globalization.CultureInfo.InvariantCulture, out double temp)) return;
+
+        ref var entry = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(bySpan, city, out _);
+        entry = (entry.Sum + temp, entry.Count + 1);
+        Rows++;
+    }
+
+    public IEnumerable<(string City, double Avg)> Averages() =>
+        stats.OrderBy(kv => kv.Key).Select(kv => (kv.Key, kv.Value.Sum / kv.Value.Count));
+}
+```
+
+```text
+Dhaka   average 25.00 C
+Khulna  average 29.00 C
+Sylhet  average 27.00 C
+rows parsed: 30,030, bytes allocated while parsing: 0
+```
+
+</Run>
+
+Three tools make this work: `MemoryExtensions.Split` into a stackalloc'd array of `Range`s, `double.TryParse` reading straight from the span, and .NET 9's *alternate lookup*, which lets a `Dictionary<string, ...>` be searched with a `ReadOnlySpan<char>` key so no string is created just to look a city up.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does \"hello world\".AsSpan(6, 5) allocate?", o:["A new string \"world\"","Nothing; it's a view onto the existing string","A char array","Five chars on the stack"], a:1, w:"A span is a reference plus a length into memory that already exists."},
+{q:"Why can't a class have a Span<T> field?", o:["Spans are too big","Span is a ref struct and must stay on the stack","Classes can't hold structs","It's allowed"], a:1, w:"Spans may point at stack memory; storing one on the heap could outlive what it points to."},
+{q:"You need to hold a slice across an await. What do you use?", o:["Span<T>","Memory<T>, and take .Span between awaits","A pointer","stackalloc"], a:1, w:"Memory<T> is an ordinary struct that can live on the heap and across awaits."},
+{q:"What's the main risk of stackalloc?", o:["It's slow","Too large a buffer can overflow the stack","It leaks memory","It isn't bounds-checked"], a:1, w:"The stack is small (about 1 MB). Keep stackalloc buffers small, and fall back to ArrayPool for big ones."},
+{q:"After ArrayPool<T>.Shared.Return(buffer), what may you do with buffer?", o:["Keep using it","Nothing: someone else may rent it now","Only read it","Resize it"], a:1, w:"Returning hands the array back to the pool. Using it afterwards corrupts someone else's data."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Count words without allocating
+
+Write `int CountWords(ReadOnlySpan<char> text)` that counts words separated by spaces or punctuation, with no `Split`. Check it allocates nothing.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Span word count">
+
+```csharp
+string sample = "Spans are fast, safe; and   allocation-free!";
+long before = GC.GetAllocatedBytesForCurrentThread();
+int words = CountWords(sample);
+long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+Console.WriteLine($"{words} words, {allocated} bytes allocated");
+
+static int CountWords(ReadOnlySpan<char> text)
+{
+    int count = 0;
+    bool inWord = false;
+    foreach (char c in text)
+    {
+        bool letter = char.IsLetterOrDigit(c) || c == '-';
+        if (letter && !inWord) count++;
+        inWord = letter;
+    }
+    return count;
+}
+```
+
+```text
+6 words, 0 bytes allocated
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Reverse in place
+
+Write `void ReverseWords(Span<char> text)` that reverses the order of words in place ("one two three" becomes "three two one") using the reverse-everything-then-each-word trick.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Reverse words in place">
+
+```csharp
+char[] text = "the key of c sharp".ToCharArray();
+ReverseWords(text);
+Console.WriteLine(new string(text));
+
+static void ReverseWords(Span<char> s)
+{
+    s.Reverse();                                         // "prahs c fo yek eht"
+    int start = 0;
+    for (int i = 0; i <= s.Length; i++)
+    {
+        if (i == s.Length || s[i] == ' ')
+        {
+            s[start..i].Reverse();                        // un-reverse each word
+            start = i + 1;
+        }
+    }
+}
+```
+
+```text
+sharp c of key the
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Spot the bugs
+
+```csharp
+byte[] buf = ArrayPool<byte>.Shared.Rent(100);
+int n = stream.Read(buf);
+ArrayPool<byte>.Shared.Return(buf);
+Process(buf.AsSpan(0, n));
+
+Span<int> MakeBuffer() { Span<int> s = stackalloc int[10]; return s; }
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- The pooled buffer is used *after* being returned; another thread could already be writing into it. Process first, return in a `finally` afterwards. Also `stream.Read(buf)` may fill up to `buf.Length`, which can be more than 100.
+- `MakeBuffer` returns a span pointing into its own stack frame, which disappears when the method returns. The compiler rejects it (CS8352). Pass a span in instead, or return an array.
+
+</details>
+</div>

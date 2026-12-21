@@ -1,0 +1,464 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Threads and parallelism"
+track: a
+module: a9
+meta: about 60 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "A modern computer has many CPU cores, and a program that uses only one leaves most of the machine idle. This lesson shows how to split work across cores with Parallel.For and PLINQ, what threads and the thread pool are, why shared data goes wrong (race conditions and deadlocks), how lock and Interlocked fix it, and how Channels pass work safely between threads. The project is a producer and consumer pipeline."
+next:
+  href: lessons/spans-and-memory/
+  label: "Next: Spans and fast memory"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Two threads, one variable
+
+<Fig name="a9-race" wide caption="count++ is really read, add, write. When two threads interleave those steps, one update vanishes. That's a race condition, and it's the central danger of threads." />
+
+Three ideas carry this lesson:
+
+1. **Parallelism uses more cores for CPU work.** Split independent work into pieces and let several threads compute at once. Async (Advanced 8) is for waiting; parallelism is for computing.
+2. **Shared mutable data is the danger.** Threads reading the same data are fine. Threads writing the same data need synchronisation, or updates get lost and objects get corrupted.
+3. **Prefer not sharing.** The safest parallel code gives each thread its own data and combines the results at the end, or passes messages through a thread-safe channel.
+
+## <span class="sec-tag">The theory</span>Threads, the pool, and staying safe
+
+### Threads and the thread pool
+
+A `Thread` is an operating-system thread: its own stack (about 1 MB reserved), scheduled by the OS onto a core. Creating one is expensive, so .NET keeps a **thread pool** of ready threads. `Task.Run`, `Parallel`, PLINQ and async continuations all use the pool. You rarely create a `Thread` yourself; use one only for a long-running dedicated job.
+
+### Parallel loops and PLINQ
+
+```csharp
+Parallel.For(0, 1000, i => results[i] = Compute(i));        // each index once, across cores
+Parallel.ForEach(files, file => Process(file));
+var total = numbers.AsParallel().Where(IsPrime).Count();    // PLINQ
+```
+
+These split the work into chunks for the pool's threads. They help when each item takes real CPU time; for tiny items the coordination costs more than it saves. Order isn't preserved unless you ask (`AsOrdered()`).
+
+### Making shared data safe
+
+- `lock (gate) { ... }` lets only one thread at a time run the block. Use a private `readonly object` (or .NET 9's `System.Threading.Lock`) as the gate.
+- `Interlocked.Increment(ref count)`, `Add`, `CompareExchange` do single updates atomically, without a lock.
+- Concurrent collections (Advanced 6) and `Channel<T>` are already safe.
+- Immutable data never needs locking.
+
+### Deadlocks
+
+If thread 1 holds lock A and waits for B, while thread 2 holds B and waits for A, both wait forever. Avoid it by always taking locks in the same order, keeping locked sections short, and never calling unknown code (events, callbacks) while holding a lock.
+
+### Channels
+
+`Channel<T>` is a thread-safe queue designed for async producer/consumer code: producers `await writer.WriteAsync(item)`, consumers `await foreach (var item in reader.ReadAllAsync())`. A *bounded* channel makes fast producers wait when consumers fall behind (back-pressure).
+
+<Callout kind="core">
+Races are worse than "lost updates". CPUs and the JIT may reorder reads and writes, and each core has its own cache, so without synchronisation one thread may not see another's write at all, or may see writes in a different order. <code>lock</code>, <code>Interlocked</code> and <code>volatile</code> insert <em>memory barriers</em> that forbid those reorderings. A lock on .NET is cheap when there's no contention (a single atomic instruction) and expensive when threads fight over it (they spin, then sleep in the kernel). Core 10 covers the memory model properly.
+</Callout>
+
+## <span class="sec-tag">The code</span>Threads at work
+
+<Run title="1. Threads and the pool">
+
+```csharp
+Console.WriteLine($"this machine reports {Environment.ProcessorCount} logical cores");
+Console.WriteLine($"main thread id {Environment.CurrentManagedThreadId}");
+
+var dedicated = new Thread(() => Console.WriteLine($"  dedicated thread, pool thread? {Thread.CurrentThread.IsThreadPoolThread}"));
+dedicated.Start();
+dedicated.Join();                                        // wait for it to finish
+
+await Task.Run(() => Console.WriteLine($"  Task.Run, pool thread? {Thread.CurrentThread.IsThreadPoolThread}"));
+
+int[] squares = new int[8];
+Parallel.For(0, squares.Length, i => squares[i] = i * i);  // each index written by exactly one thread
+Console.WriteLine(string.Join(" ", squares));
+```
+
+```text
+this machine reports 4 logical cores
+main thread id 1
+  dedicated thread, pool thread? False
+  Task.Run, pool thread? True
+0 1 4 9 16 25 36 49
+```
+
+</Run>
+
+Writing `squares[i]` from many threads is safe because each index belongs to exactly one iteration: nothing is shared.
+
+<Run title="2. A race condition" check="skip">
+
+```csharp
+int unsafeCount = 0;
+Parallel.For(0, 1_000_000, _ => unsafeCount++);
+Console.WriteLine($"unsafe:      {unsafeCount:N0} (expected 1,000,000)");
+
+int interlockedCount = 0;
+Parallel.For(0, 1_000_000, _ => Interlocked.Increment(ref interlockedCount));
+Console.WriteLine($"Interlocked: {interlockedCount:N0}");
+
+int lockedCount = 0;
+var gate = new Lock();
+Parallel.For(0, 1_000_000, _ => { lock (gate) lockedCount++; });
+Console.WriteLine($"lock:        {lockedCount:N0}");
+```
+
+```text
+unsafe:      985,823 (expected 1,000,000)
+Interlocked: 1,000,000
+lock:        1,000,000
+```
+
+</Run>
+
+The first number changes every run (and on a single-core machine it may happen to be right). That's what makes races so nasty: tests pass, then production loses data.
+
+<Run title="3. Don't share: per-thread totals">
+
+```csharp
+using System.Diagnostics;
+
+long[] data = Enumerable.Range(1, 2_000_000).Select(i => (long)i).ToArray();
+
+long total = 0;
+Parallel.ForEach(
+    System.Collections.Concurrent.Partitioner.Create(0, data.Length),
+    () => 0L,                                               // each thread starts its own subtotal
+    (range, _, subtotal) =>
+    {
+        for (int i = range.Item1; i < range.Item2; i++) subtotal += data[i];
+        return subtotal;
+    },
+    subtotal => Interlocked.Add(ref total, subtotal));     // combine once per thread
+
+Console.WriteLine($"parallel sum {total:N0}");
+Console.WriteLine($"check        {data.Sum():N0}");
+```
+
+```text
+parallel sum 2,000,001,000,000
+check        2,000,001,000,000
+```
+
+</Run>
+
+Each thread adds into its own local variable with no synchronisation, and only touches the shared total once at the end. That's both correct and fast.
+
+<Run title="4. PLINQ">
+
+```csharp
+static bool IsPrime(int n)
+{
+    if (n < 2) return false;
+    for (int d = 2; d * d <= n; d++) if (n % d == 0) return false;
+    return true;
+}
+
+var range = Enumerable.Range(1, 300_000);
+int sequential = range.Count(IsPrime);
+int parallel = range.AsParallel().Count(IsPrime);
+Console.WriteLine($"primes up to 300,000: {sequential} sequential, {parallel} parallel");
+
+var firstTen = range.AsParallel().AsOrdered().Where(IsPrime).Take(10);
+Console.WriteLine(string.Join(" ", firstTen));
+var unordered = range.Take(20).AsParallel().Where(IsPrime).ToList();
+Console.WriteLine($"without AsOrdered you get the same {unordered.Count} items, possibly shuffled");
+```
+
+```text
+primes up to 300,000: 25997 sequential, 25997 parallel
+2 3 5 7 11 13 17 19 23 29
+without AsOrdered you get the same 8 items, possibly shuffled
+```
+
+</Run>
+
+<Run title="5. A deadlock, and how to avoid it">
+
+```csharp
+var a = new Account("A", 100);
+var b = new Account("B", 100);
+
+var t1 = Task.Run(() => { for (int i = 0; i < 10_000; i++) Account.Transfer(a, b, 1); });
+var t2 = Task.Run(() => { for (int i = 0; i < 10_000; i++) Account.Transfer(b, a, 1); });
+bool finished = Task.WaitAll([t1, t2], TimeSpan.FromSeconds(5));
+Console.WriteLine($"finished without deadlock: {finished}; balances {a.Balance} + {b.Balance} = {a.Balance + b.Balance}");
+
+class Account(string id, decimal balance)
+{
+    public string Id { get; } = id;
+    public decimal Balance { get; private set; } = balance;
+    private readonly Lock gate = new();
+
+    public static void Transfer(Account from, Account to, decimal amount)
+    {
+        // Always lock in the same order (by Id), whichever direction the money goes.
+        var (first, second) = string.CompareOrdinal(from.Id, to.Id) < 0 ? (from, to) : (to, from);
+        lock (first.gate)
+        lock (second.gate)
+        {
+            from.Balance -= amount;
+            to.Balance += amount;
+        }
+    }
+}
+```
+
+```text
+finished without deadlock: True; balances 100 + 100 = 200
+```
+
+</Run>
+
+If `Transfer` locked `from` then `to`, thread 1 (A to B) could hold A while thread 2 (B to A) held B, each waiting for the other forever. Locking in a fixed order makes that cycle impossible.
+
+<Run title="6. Channels between threads">
+
+```csharp
+using System.Threading.Channels;
+
+var channel = Channel.CreateBounded<int>(capacity: 2);
+
+var producer = Task.Run(async () =>
+{
+    for (int i = 1; i <= 5; i++)
+    {
+        await channel.Writer.WriteAsync(i);                  // waits when the channel is full
+        Console.WriteLine($"produced {i}");
+    }
+    channel.Writer.Complete();
+});
+
+int sum = 0;
+await foreach (var item in channel.Reader.ReadAllAsync())
+{
+    await Task.Delay(30);                                    // a slow consumer
+    sum += item;
+}
+await producer;
+Console.WriteLine($"consumed everything, sum {sum}");
+```
+
+```text
+produced 1
+produced 2
+produced 3
+produced 4
+produced 5
+consumed everything, sum 15
+```
+
+</Run>
+
+<Run title="7. Thread-local randomness">
+
+```csharp
+var counts = new int[6];
+Parallel.For(0, 600_000, _ =>
+{
+    int face = Random.Shared.Next(6);                // Random.Shared is thread-safe
+    Interlocked.Increment(ref counts[face]);
+});
+Console.WriteLine($"every face rolled about 100,000 times: {counts.All(c => c is > 97_000 and < 103_000)}");
+Console.WriteLine($"total rolls {counts.Sum():N0}");
+```
+
+```text
+every face rolled about 100,000 times: True
+total rolls 600,000
+```
+
+</Run>
+
+A single `new Random()` shared between threads isn't safe: concurrent calls can corrupt it so that it returns only zeros. `Random.Shared` is built for this.
+
+## <span class="sec-tag">The project</span>A producer and consumer pipeline
+
+A three-stage pipeline: one reader produces lines, three parser workers turn them into records in parallel, and one writer aggregates the results. Bounded channels connect the stages, so a slow stage makes the earlier ones wait rather than filling memory.
+
+<Run title="8. Pipeline">
+
+```csharp
+using System.Threading.Channels;
+
+var lines = Channel.CreateBounded<string>(10);
+var records = Channel.CreateBounded<Sale>(10);
+
+var reader = Task.Run(async () =>
+{
+    var rng = new Random(3);
+    string[] cities = ["Dhaka", "Chittagong", "Sylhet"];
+    for (int i = 0; i < 300; i++)
+        await lines.Writer.WriteAsync($"{cities[i % 3]},{rng.Next(1, 50)}");
+    await lines.Writer.WriteAsync("broken line");
+    lines.Writer.Complete();
+});
+
+int badLines = 0;
+var parsers = Enumerable.Range(0, 3).Select(_ => Task.Run(async () =>
+{
+    await foreach (var line in lines.Reader.ReadAllAsync())
+    {
+        var parts = line.Split(',');
+        if (parts.Length == 2 && int.TryParse(parts[1], out int qty))
+            await records.Writer.WriteAsync(new Sale(parts[0], qty));
+        else
+            Interlocked.Increment(ref badLines);
+    }
+})).ToArray();
+
+var closer = Task.Run(async () => { await Task.WhenAll(parsers); records.Writer.Complete(); });
+
+var totals = new SortedDictionary<string, int>();        // only this loop touches it: no lock needed
+int count = 0;
+await foreach (var sale in records.Reader.ReadAllAsync())
+{
+    totals[sale.City] = totals.GetValueOrDefault(sale.City) + sale.Qty;
+    count++;
+}
+await Task.WhenAll(reader, closer);
+
+Console.WriteLine($"{count} sales, {badLines} bad line");
+foreach (var (city, qty) in totals) Console.WriteLine($"  {city,-11} {qty}");
+
+record Sale(string City, int Qty);
+```
+
+```text
+300 sales, 1 bad line
+  Chittagong  2540
+  Dhaka       2538
+  Sylhet      2501
+```
+
+</Run>
+
+No locks anywhere except one `Interlocked`: the channels do the synchronisation, and each piece of mutable state (the totals) belongs to exactly one task. The order sales arrive in varies from run to run, but the totals never do.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Async and parallelism solve different problems. Which one uses more CPU cores?", o:["Async","Parallelism","Both equally","Neither"], a:1, w:"Async overlaps waiting. Parallelism computes on several cores at once."},
+{q:"Why can count++ from many threads lose updates?", o:["Integers are too small","It's a read, an add and a write that can interleave","The GC moves the variable","It can't"], a:1, w:"Use Interlocked.Increment or a lock to make the update atomic."},
+{q:"Two threads each hold one lock and wait for the other's. What is this?", o:["A race condition","A deadlock","A memory leak","Starvation"], a:1, w:"Always acquire locks in a consistent order to avoid it."},
+{q:"What does a bounded channel do when it's full?", o:["Drops items","Throws","Makes the writer wait until there's room","Grows without limit"], a:2, w:"That waiting is back-pressure: fast producers can't outrun slow consumers."},
+{q:"Which is the safest way to sum numbers in parallel?", o:["All threads add to one shared variable","Each thread keeps its own subtotal, combined once at the end","Use a static field","Use async"], a:1, w:"Not sharing is both faster and safer than synchronising every update."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Parallel word count
+
+Count words in 200 generated "documents" in parallel, using `ConcurrentDictionary`, and check the total against a sequential count.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Parallel word count">
+
+```csharp
+using System.Collections.Concurrent;
+
+string[] vocab = ["alpha", "beta", "gamma", "delta"];
+var docs = Enumerable.Range(0, 200).Select(d => string.Join(' ', Enumerable.Range(0, 50).Select(w => vocab[(d * 7 + w) % 4]))).ToArray();
+
+var counts = new ConcurrentDictionary<string, int>();
+Parallel.ForEach(docs, doc =>
+{
+    foreach (var w in doc.Split(' ')) counts.AddOrUpdate(w, 1, (_, n) => n + 1);
+});
+
+var sequential = docs.SelectMany(d => d.Split(' ')).CountBy(w => w).ToDictionary();
+foreach (var w in vocab) Console.WriteLine($"{w,-6} {counts[w]} (sequential {sequential[w]})");
+```
+
+```text
+alpha  2500 (sequential 2500)
+beta   2500 (sequential 2500)
+gamma  2500 (sequential 2500)
+delta  2500 (sequential 2500)
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fix the cache
+
+This cache is used from many threads. What can go wrong, and how do you fix it?
+
+```csharp
+class Cache
+{
+    private readonly Dictionary<string, string> items = new();
+    public string Get(string key)
+    {
+        if (!items.ContainsKey(key)) items[key] = Load(key);
+        return items[key];
+    }
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+Two threads can both see the key missing and both call `Load` (wasted work); worse, concurrent writes can corrupt the `Dictionary`, causing exceptions or infinite loops. Fixes:
+
+<Run title="Thread-safe cache">
+
+```csharp
+using System.Collections.Concurrent;
+
+var cache = new Cache();
+Parallel.For(0, 1000, i => cache.Get($"key{i % 10}"));
+Console.WriteLine($"loads: {cache.Loads}");
+
+class Cache
+{
+    private readonly ConcurrentDictionary<string, Lazy<string>> items = new();
+    private int loads;
+    public int Loads => loads;
+
+    public string Get(string key) =>
+        items.GetOrAdd(key, k => new Lazy<string>(() => Load(k))).Value;
+
+    private string Load(string key) { Interlocked.Increment(ref loads); Thread.Sleep(5); return key.ToUpper(); }
+}
+```
+
+```text
+loads: 10
+```
+
+</Run>
+
+`GetOrAdd` alone can still call the factory twice in a race; wrapping the value in `Lazy<T>` makes sure `Load` runs exactly once per key.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>When not to go parallel
+
+For each, would `Parallel.For` help? (a) adding 1,000 small numbers, (b) resizing 500 photos, (c) appending lines to one file, (d) calling 50 web APIs.
+
+<details>
+<summary>Show the answer</summary>
+
+- (a) No: each item is a few nanoseconds of work; splitting it across threads costs more than it saves.
+- (b) Yes: each photo is independent and CPU-heavy. Classic parallel work.
+- (c) No: every iteration writes to one shared file, so they'd just queue behind a lock (and the order would be scrambled).
+- (d) Not `Parallel.For`: the work is waiting, not computing. Use async with `Task.WhenAll` and a limit (Advanced 8's downloader).
+
+</details>
+</div>
