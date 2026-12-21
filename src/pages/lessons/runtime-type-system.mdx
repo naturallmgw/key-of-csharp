@@ -1,0 +1,406 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The type system in the runtime"
+track: k
+module: k7
+meta: about 50 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Every object knows its type because its second hidden word points at a method table: the runtime's description of the type, including where each virtual method's code lives. You'll find that pointer in real objects, follow a virtual call and an interface call through it, see how generics share code for reference types and specialise it for value types, and measure what each kind of call costs."
+next:
+  href: lessons/compiler-lowering/
+  label: "Next: What the compiler writes for you"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>One pointer to the type
+
+<Fig name="k7-types" wide caption="Every object's method table pointer leads to its type's MethodTable: base type, interface map and a slot for each virtual method. A virtual call loads the object's method table, loads the slot, and jumps." />
+
+Three ideas carry this lesson:
+
+1. **Types are data at run time.** Each loaded type has one `MethodTable` (plus a less-used `EEClass`) in memory. Every object of that type points at it. `GetType()`, `is`, casts and virtual calls all start by reading that pointer.
+2. **Polymorphism is indirection.** A virtual call is "find this object's slot 4 and jump there". Subclasses get a copy of their parent's slots with overridden ones replaced. Interfaces add one more step to find the right slots.
+3. **Generics are compiled per shape.** All reference-type arguments share one compiled copy of a generic method (a reference is a reference); each value type gets its own specialised copy, which is why `List<int>` is as fast as a hand-written int list.
+
+## <span class="sec-tag">The theory</span>Method tables and dispatch
+
+### What a MethodTable holds
+
+- the instance size and flags (is it a value type? does it have a finalizer? contains references?)
+- a pointer to the parent type's MethodTable
+- the *vtable*: one slot per virtual method, inherited slots first, in the same order as the parent's
+- the interface map: which interfaces it implements
+- for generics, the type arguments
+
+`System.Type` objects are a managed view of this; `typeof(Dog).TypeHandle.Value` is the MethodTable's address.
+
+### Calls
+
+| Call | What runs |
+|---|---|
+| static or non-virtual instance | direct call to a known address; often inlined |
+| virtual | load the object's MethodTable, load the slot, call it |
+| interface | *virtual stub dispatch*: a small stub caches the last type seen at that call site and jumps directly if the next object has the same type; it falls back to a lookup otherwise |
+| delegate | load the delegate's target and method pointer, call |
+
+Then the JIT does its best to remove the indirection: `sealed` types and PGO-guarded devirtualisation (Core 4) turn many virtual and interface calls back into direct, inlinable ones.
+
+### Casting and `is`
+
+Checking `obj is Dog` compares the object's MethodTable with Dog's, and walks up the parent chain if needed. Casting to an interface checks the interface map. Both are fast but not free; checks against `sealed` types are a single comparison.
+
+### Generics
+
+For `List<T>`, the runtime creates one MethodTable per instantiation: `List<string>`, `List<object>` and `List<int>` are different types with different statics. But the *code* for methods is shared between all reference-type instantiations, using a hidden "generic context" argument to find out what `T` is when it matters. Each value-type instantiation gets its own machine code, specialised for that type's size and operations. That's why `T : INumber<T>` maths on `int` compiles to plain integer instructions.
+
+<Callout kind="core">
+The object header (the 8 bytes before the method table pointer) is a multipurpose word: it can hold a thin lock (the owning thread's ID and a recursion count, Core 10), a cached hash code from <code>RuntimeHelpers.GetHashCode</code>, or an index into the <em>sync block table</em> when it needs more than fits. Array MethodTables also record the element type, which is how <code>object[] a = new string[1]; a[0] = 5;</code> throws <code>ArrayTypeMismatchException</code>: every store into an array of a non-sealed reference type checks the element's type, a hidden cost of array covariance.
+</Callout>
+
+## <span class="sec-tag">The code</span>The type system at work
+
+<Run title="1. Finding an object's method table">
+
+```csharp
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+object rex = new Dog(), fido = new Dog(), tom = new Cat();
+
+Console.WriteLine($"rex and fido share a method table: {MethodTableOf(rex) == MethodTableOf(fido)}");
+Console.WriteLine($"rex and tom share a method table: {MethodTableOf(rex) == MethodTableOf(tom)}");
+Console.WriteLine($"it is typeof(Dog).TypeHandle.Value: {MethodTableOf(rex) == typeof(Dog).TypeHandle.Value}");
+Console.WriteLine($"one Type object per type: {ReferenceEquals(rex.GetType(), typeof(Dog))}");
+Console.WriteLine($"a boxed int's method table is Int32's: {MethodTableOf(42) == typeof(int).TypeHandle.Value}");
+
+// A reference is the address of the object's method table pointer; read the word it points at.
+static IntPtr MethodTableOf(object o) => Marshal.ReadIntPtr(Unsafe.As<object, IntPtr>(ref o));
+
+class Dog { public string Name = "dog"; }
+class Cat { public string Name = "cat"; }
+```
+
+```text
+rex and fido share a method table: True
+rex and tom share a method table: False
+it is typeof(Dog).TypeHandle.Value: True
+one Type object per type: True
+a boxed int's method table is Int32's: True
+```
+
+</Run>
+
+Every `Dog` points at the same method table, and `typeof(Dog)` is just a handle to it. Reading raw memory like this is for learning only: the object could move between the two steps in a real program with other threads allocating.
+
+<Run title="2. Virtual slots: inherited, overridden, hidden">
+
+```csharp
+Animal[] zoo = [new Animal(), new Dog(), new Puppy()];
+foreach (var a in zoo)
+    Console.WriteLine($"{a.GetType().Name,-6} Speak: {a.Speak(),-12} Eat: {a.Eat(),-12} Name: {a.Name()}");
+
+Dog d = new Puppy();
+Console.WriteLine($"through a Dog variable, Name: {d.Name()}");
+
+class Animal
+{
+    public virtual string Speak() => "...";
+    public virtual string Eat() => "food";
+    public string Name() => "animal";                 // not virtual: chosen by the variable's type
+}
+class Dog : Animal
+{
+    public override string Speak() => "woof";          // replaces Animal's slot
+    public new string Name() => "dog";                 // a new method that hides, not overrides
+}
+class Puppy : Dog
+{
+    public override string Speak() => "yip";           // replaces the slot again
+    public override string Eat() => "milk";
+}
+```
+
+```text
+Animal Speak: ...          Eat: food         Name: animal
+Dog    Speak: woof         Eat: food         Name: animal
+Puppy  Speak: yip          Eat: milk         Name: animal
+through a Dog variable, Name: dog
+```
+
+</Run>
+
+`Speak` and `Eat` go through the slot in each object's method table, so the real type decides. `Name` isn't virtual: the compiler picks the method from the variable's static type, `Animal`, every time in the loop, and `Dog.Name` only when the variable is typed `Dog`. `new` hides without overriding; it's almost always a sign of a design mistake.
+
+<Run title="3. Generic code is shared for reference types">
+
+```csharp
+IntPtr Code<T>() => typeof(List<T>).GetMethod("Add")!.MethodHandle.GetFunctionPointer();
+
+Console.WriteLine($"List<string>.Add and List<object>.Add share machine code: {Code<string>() == Code<object>()}");
+Console.WriteLine($"List<Uri>.Add shares it too: {Code<Uri>() == Code<object>()}");
+Console.WriteLine($"List<int>.Add has its own: {Code<int>() != Code<object>()}");
+Console.WriteLine($"List<long>.Add has its own: {Code<long>() != Code<int>()}");
+
+Console.WriteLine($"but they are all different types: {typeof(List<string>) != typeof(List<object>)}");
+Console.WriteLine($"with separate statics: {Counter<string>.Bump()} {Counter<string>.Bump()} {Counter<object>.Bump()} {Counter<int>.Bump()}");
+
+static class Counter<T> { private static int count; public static int Bump() => ++count; }
+```
+
+```text
+List<string>.Add and List<object>.Add share machine code: True
+List<Uri>.Add shares it too: True
+List<int>.Add has its own: True
+List<long>.Add has its own: True
+but they are all different types: True
+with separate statics: 1 2 1 1
+```
+
+</Run>
+
+One compiled `Add` serves every reference type, because storing a reference is the same instructions whatever it points to. `int` and `long` need different instructions (4 versus 8 bytes), so each gets its own. Static fields always belong to the specific instantiation: `Counter<string>` counted to 2 while `Counter<object>` started at 1.
+
+<Run title="4. Value-type generics are specialised, not boxed">
+
+```csharp
+using System.Numerics;
+
+long Bytes(Action a) { a(); long b = GC.GetAllocatedBytesForCurrentThread(); a(); return GC.GetAllocatedBytesForCurrentThread() - b; }
+
+int[] numbers = Enumerable.Range(1, 1000).ToArray();
+int total = 0;
+long generic = Bytes(() => total = SumGeneric<int>(numbers));
+int genericSum = total;
+long viaObject = Bytes(() => total = SumObjects(numbers));
+long viaInterface = Bytes(() => total = SumComparable(numbers));
+
+Console.WriteLine($"generic INumber<T> sum: {genericSum}, {generic} bytes allocated");
+Console.WriteLine($"sum through object:      {viaObject} bytes allocated");
+Console.WriteLine($"through IComparable:     {viaInterface} bytes allocated");
+
+static T SumGeneric<T>(T[] items) where T : INumber<T> { T s = T.Zero; foreach (var x in items) s += x; return s; }
+static int SumObjects(int[] items) { int s = 0; foreach (object x in items) s += (int)x; return s; }
+static int SumComparable(int[] items) { int s = 0; foreach (IComparable x in items) s += x.CompareTo(0); return s; }
+```
+
+```text
+generic INumber<T> sum: 500500, 0 bytes allocated
+sum through object:      24000 bytes allocated
+through IComparable:     48000 bytes allocated
+```
+
+</Run>
+
+`SumGeneric<int>` is compiled specifically for `int`: `s += x` becomes one `add` instruction, nothing boxed. Treating each `int` as `object` boxes it: a thousand 24-byte allocations. The interface version is worse still, because `IComparable.CompareTo(object)` also boxes its argument, the `0`, on every call. That difference is why generics replaced the `ArrayList` era.
+
+<Run title="5. Casts and type checks">
+
+```csharp
+object[] things = [new Dog(), new Cat(), "hello", 42, new Puppy()];
+
+foreach (var t in things)
+{
+    string kind = t switch
+    {
+        Puppy => "a Puppy (also a Dog and an Animal)",
+        Dog => "a Dog",
+        IPet p => $"some other pet: {p.Nickname}",
+        int n => $"an int {n} (unboxed by the pattern)",
+        _ => $"a {t.GetType().Name}",
+    };
+    Console.WriteLine(kind);
+}
+
+Console.WriteLine($"Dog assignable to Animal: {typeof(Animal).IsAssignableFrom(typeof(Dog))}");
+Console.WriteLine($"Cat implements IPet: {typeof(IPet).IsAssignableFrom(typeof(Cat))}");
+
+object[] strings = new string[1];
+try { strings[0] = 5; }
+catch (ArrayTypeMismatchException) { Console.WriteLine("a string[] seen as object[] still refuses an int: every store is checked"); }
+
+interface IPet { string Nickname { get; } }
+class Animal { }
+class Dog : Animal { }
+sealed class Puppy : Dog { }
+class Cat : Animal, IPet { public string Nickname => "Tom"; }
+```
+
+```text
+a Dog
+some other pet: Tom
+a String
+an int 42 (unboxed by the pattern)
+a Puppy (also a Dog and an Animal)
+Dog assignable to Animal: True
+Cat implements IPet: True
+a string[] seen as object[] still refuses an int: every store is checked
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>Measure virtual, interface and direct calls
+
+The same tiny method, called five ways, a hundred million times. To stop PGO from guessing the type (which would hide the differences), the array mixes three implementations.
+
+<Run title="6. Call costs" check="skip release">
+
+```csharp
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+const int N = 100_000_000;
+Shape[] shapes = [new Square(2), new Circle(1), new Tri(3)];
+IArea[] areas = [new Square(2), new Circle(1), new Tri(3)];
+Func<double>[] funcs = [new Square(2).Area, new Circle(1).Area, new Tri(3).Area];
+Square sq = new(2);
+
+double Time(Func<double> f) { f(); var sw = Stopwatch.StartNew(); f(); return sw.Elapsed.TotalMilliseconds; }
+
+var results = new (string Name, double Ms)[]
+{
+    ("direct, inlined (sealed)", Time(() => { double s = 0; for (int i = 0; i < N; i++) s += sq.Area(); return s; })),
+    ("direct, not inlined", Time(() => { double s = 0; for (int i = 0; i < N; i++) s += AreaNoInline(sq); return s; })),
+    ("virtual (3 types)", Time(() => { double s = 0; for (int i = 0; i < N; i++) s += shapes[i % 3].Area(); return s; })),
+    ("interface (3 types)", Time(() => { double s = 0; for (int i = 0; i < N; i++) s += areas[i % 3].Area(); return s; })),
+    ("delegate (3 targets)", Time(() => { double s = 0; for (int i = 0; i < N; i++) s += funcs[i % 3](); return s; })),
+};
+double baseline = results[0].Ms;
+foreach (var (name, ms) in results) Console.WriteLine($"{name,-26} {ms,6:0} ms  {ms / baseline,5:0.0}x");
+
+[MethodImpl(MethodImplOptions.NoInlining)] static double AreaNoInline(Square s) => s.Area();
+
+interface IArea { double Area(); }
+abstract class Shape : IArea { public abstract double Area(); }
+sealed class Square(double s) : Shape { public override double Area() => s * s; }
+sealed class Circle(double r) : Shape { public override double Area() => 3.14159 * r * r; }
+sealed class Tri(double b) : Shape { public override double Area() => b * b / 2; }
+```
+
+```text
+direct, inlined (sealed)       56 ms    1.0x
+direct, not inlined           203 ms    3.6x
+virtual (3 types)             202 ms    3.6x
+interface (3 types)           242 ms    4.3x
+delegate (3 targets)          240 ms    4.3x
+```
+
+</Run>
+
+The direct, inlined call is the floor: the JIT sees the whole thing and keeps values in registers. Losing inlining alone cost about as much as virtual dispatch: much of a call's price is the call itself and what it stops the optimiser from doing. Interface and delegate calls add a little more: a dispatch stub or a delegate's target to load. A few nanoseconds is nothing for a method doing real work, but it matters in tight loops over millions of small objects, which is exactly where games and data processing spend their time. The fixes are the ones from Core 4: `sealed`, small hot methods, and letting PGO see one dominant type.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does every object's method table pointer point at?", o:["The object's first field","Its type's MethodTable, shared by all objects of that type","The garbage collector","The stack"], a:1, w:"GetType, casts and virtual calls all start by reading it."},
+{q:"How does a virtual call find the code to run?", o:["By name, at run time","Through the slot for that method in the object's method table","It's always inlined","Through reflection"], a:1, w:"Subclasses copy their parent's slots and replace the overridden ones."},
+{q:"Do List<string> and List<object> share the machine code for Add?", o:["No, every instantiation has its own","Yes: reference-type instantiations share code","Only in Debug builds","Only if they're in the same assembly"], a:1, w:"A reference is the same size whatever it points to. Value types each get their own code."},
+{q:"Do Counter<string> and Counter<object> share static fields?", o:["Yes","No, each instantiation is a separate type with its own statics","Only readonly ones","Only in .NET Framework"], a:1, w:"Shared code, separate types."},
+{q:"Why does a method marked new behave differently from an override?", o:["It's faster","It adds a separate method instead of replacing the virtual slot, so the variable's static type decides which runs","It can't be called","It's private"], a:1, w:"Hiding is resolved at compile time; overriding at run time."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Sealed checks
+
+Time `obj is Final` against `obj is Base` on a deep hierarchy, where `Final` is sealed and the object is five levels down. Explain any difference.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Type check cost" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+object[] objs = Enumerable.Range(0, 1000).Select(i => i % 2 == 0 ? (object)new Final() : new L3()).ToArray();
+double Time(Func<int> f) { f(); var sw = Stopwatch.StartNew(); for (int r = 0; r < 20_000; r++) f(); return sw.Elapsed.TotalMilliseconds; }
+
+double sealedCheck = Time(() => { int n = 0; foreach (var o in objs) if (o is Final) n++; return n; });
+double baseCheck = Time(() => { int n = 0; foreach (var o in objs) if (o is L1) n++; return n; });
+Console.WriteLine($"is Final (sealed): {sealedCheck,5:0} ms");
+Console.WriteLine($"is L1 (base):      {baseCheck,5:0} ms");
+
+class L1 { } class L2 : L1 { } class L3 : L2 { } class L4 : L3 { } sealed class Final : L4 { }
+```
+
+```text
+is Final (sealed):    94 ms
+is L1 (base):        120 ms
+```
+
+</Run>
+
+`is Final` is one comparison: since nothing can derive from a sealed class, the object's method table either is `Final`'s or it isn't. `is L1` may have to walk up the parent chain from `Final` through `L4`, `L3` and `L2`. The runtime has fast paths that keep the difference small, but sealing is still the cheapest check there is.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Generic statics as a cache
+
+Use a static generic class as a per-type cache: `TypeInfo<T>.Name` should compute `typeof(T).Name.ToUpper()` once per type and reuse it. Show that the computation runs once per `T`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Per-type cache">
+
+```csharp
+Console.WriteLine(TypeInfo<string>.Name);
+Console.WriteLine(TypeInfo<string>.Name);
+Console.WriteLine(TypeInfo<int>.Name);
+Console.WriteLine(TypeInfo<List<int>>.Name);
+Console.WriteLine($"computed {Log.Count} times");
+
+static class Log { public static int Count; }
+
+static class TypeInfo<T>
+{
+    public static readonly string Name = Compute();
+    private static string Compute() { Log.Count++; Console.WriteLine($"  computing for {typeof(T)}"); return typeof(T).Name.ToUpperInvariant(); }
+}
+```
+
+```text
+  computing for System.String
+STRING
+STRING
+  computing for System.Int32
+INT32
+  computing for System.Collections.Generic.List`1[System.Int32]
+LIST`1
+computed 3 times
+```
+
+</Run>
+
+Each instantiation has its own static field, initialised the first time that instantiation is used, with no dictionary lookup at all. `EqualityComparer<T>.Default` and `ArrayPool<T>.Shared` use this trick.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Explain the output
+
+Why does this print `Base`, not `Derived`?
+
+```csharp
+Base b = new Derived();
+Console.WriteLine(b.Who());
+class Base { public string Who() => "Base"; }
+class Derived : Base { public new string Who() => "Derived"; }
+```
+
+<details>
+<summary>Show the answer</summary>
+
+`Who` isn't virtual, so there's no slot in the method table for it. The compiler emits a direct call chosen from the variable's static type, `Base`. `Derived.Who` is a separate method that only a `Derived`-typed variable would call. To get `Derived`, make `Base.Who` `virtual` and `Derived.Who` an `override`; then the call goes through the object's slot.
+
+</details>
+</div>

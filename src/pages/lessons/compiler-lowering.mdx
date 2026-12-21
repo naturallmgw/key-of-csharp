@@ -1,0 +1,473 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "What the compiler writes for you"
+track: k
+module: k8
+meta: about 50 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Much of C# is shorthand. foreach, using, lambdas, closures, iterators, records and string interpolation all get rewritten by the compiler into plainer C# before any IL is produced. That step is called lowering. You'll write each feature out by hand to see what it really means, find the hidden classes and members the compiler adds, and finish by listing every compiler-generated member in a program and explaining each one."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Sugar, and what's under it
+
+<Fig name="k8-lowering" wide caption="Each high-level feature on the left is rewritten into the plainer code on the right before IL is emitted. Nothing in C# needs runtime magic: it all becomes ordinary classes, fields and calls." />
+
+Three ideas carry this lesson:
+
+1. **Lowering keeps the runtime simple.** The CLR knows nothing about `foreach`, lambdas, `async` or records. The compiler turns them into features the runtime already has: loops, try/finally, classes and method calls.
+2. **Hidden code has real costs.** A closure is a class you didn't write, allocated when you didn't see `new`. Knowing what's generated tells you where the allocations and indirections are.
+3. **You can always look.** The generated names use characters like `<` and `>` that C# forbids, so they can't clash with yours, but reflection, a decompiler or sharplab.io shows them all.
+
+## <span class="sec-tag">The theory</span>What becomes what
+
+| You write | The compiler writes |
+|---|---|
+| `foreach (var x in list)` | `var e = list.GetEnumerator(); try { while (e.MoveNext()) { var x = e.Current; ... } } finally { e.Dispose(); }` (a plain indexed loop for arrays and spans) |
+| `using var r = Open();` | `var r = Open(); try { ... } finally { r?.Dispose(); }` |
+| `lock (gate) { ... }` | `Monitor.Enter(gate, ref taken); try { ... } finally { if (taken) Monitor.Exit(gate); }` (or `Lock.EnterScope()` for the `Lock` type) |
+| `x => x * factor` capturing `factor` | a class `<>c__DisplayClass0_0` with a field `factor` and a method holding the lambda body |
+| `x => x * 2` capturing nothing | a cached delegate in a static field of a class `<>c` |
+| an iterator with `yield return` | a nested class `<Name>d__N` implementing `IEnumerable<T>` and `IEnumerator<T>`, with a state field |
+| an `async` method | a struct `<Name>d__N` implementing `IAsyncStateMachine` (Core 9) |
+| `$"{a} and {b}"` | a `DefaultInterpolatedStringHandler` with `AppendLiteral` and `AppendFormatted` calls |
+| `record Point(int X, int Y)` | a class with properties, a constructor, `Equals`, `GetHashCode`, `ToString`, `PrintMembers`, `Deconstruct`, `<Clone>$` and `EqualityContract` |
+| `x?.Length ?? 0` | a temporary, a null test and two branches |
+| top-level statements | a class `Program` with a method `<Main>$` |
+
+<Callout kind="core">
+The names in angle brackets are "unspeakable": legal in IL metadata, illegal in C# source, so they can never collide with your names and you can't call them directly. The pattern tells you what generated them: <code>&lt;&gt;c__DisplayClass</code> for captured variables, <code>&lt;&gt;c</code> for non-capturing lambdas, <code>d__</code> for iterator and async state machines, <code>&lt;Main&gt;$</code> for top-level code, <code>g__Name|0_0</code> for local functions, and <code>k__BackingField</code> for auto-property fields. Decompilers like ILSpy translate them back into the friendly syntax unless you turn that off, which is the fastest way to learn what a feature costs.
+</Callout>
+
+## <span class="sec-tag">The code</span>Writing it out by hand
+
+Each program runs the friendly form and the lowered form side by side and shows they behave the same.
+
+<Run title="1. foreach and using, lowered">
+
+```csharp
+var items = new List<string> { "do", "re", "mi" };
+
+Console.Write("foreach:  ");
+foreach (var s in items) Console.Write($"{s} ");
+Console.WriteLine();
+
+Console.Write("lowered:  ");
+List<string>.Enumerator e = items.GetEnumerator();     // a struct enumerator: no allocation
+try
+{
+    while (e.MoveNext())
+    {
+        string s = e.Current;
+        Console.Write($"{s} ");
+    }
+}
+finally { e.Dispose(); }
+Console.WriteLine();
+
+using (var r = new Res("friendly")) Console.WriteLine("  using it");
+
+Res r2 = new Res("lowered");
+try { Console.WriteLine("  using it"); }
+finally { if (r2 != null) ((IDisposable)r2).Dispose(); }
+
+class Res(string name) : IDisposable { public void Dispose() => Console.WriteLine($"  dispose {name}"); }
+```
+
+```text
+foreach:  do re mi 
+lowered:  do re mi 
+  using it
+  dispose friendly
+  using it
+  dispose lowered
+```
+
+</Run>
+
+`List<T>` returns a *struct* enumerator, and `foreach` uses it directly, so iterating a `List` allocates nothing. Iterate the same list through an `IEnumerable<T>` variable and the enumerator gets boxed: one allocation per loop.
+
+<Run title="2. A closure, written out">
+
+```csharp
+int factor = 3;
+Func<int, int> friendly = x => x * factor;
+factor = 10;
+Console.WriteLine($"friendly: {friendly(2)}");
+
+// What the compiler generated:
+var display = new DisplayClass();       // one object holds every captured variable of the scope
+display.factor = 3;
+Func<int, int> lowered = display.Lambda;
+display.factor = 10;                    // the "local" is really this field now
+Console.WriteLine($"lowered:  {lowered(2)}");
+
+sealed class DisplayClass
+{
+    public int factor;
+    public int Lambda(int x) => x * factor;
+}
+```
+
+```text
+friendly: 20
+lowered:  20
+```
+
+</Run>
+
+There's no copy of `factor` anywhere: the variable itself moved into a heap object, and both the method and the lambda use that object's field. That's why closures see later changes (Advanced 1), and why capturing costs an allocation.
+
+<Run title="3. Finding the hidden classes">
+
+```csharp
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+foreach (var t in typeof(Sample).GetNestedTypes(BindingFlags.NonPublic | BindingFlags.Public).OrderBy(t => t.Name))
+{
+    bool generated = t.GetCustomAttribute<CompilerGeneratedAttribute>() is not null;
+    Console.WriteLine($"{t.Name,-28} generated: {generated}");
+    foreach (var f in t.GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+        Console.WriteLine($"    field {f.FieldType.Name,-22} {f.Name}");
+}
+
+class Sample
+{
+    public Func<int, int> Capture(int factor) => x => x * factor;        // needs a display class
+    public Func<int, int> NoCapture() => x => x * 2;                     // a cached static lambda
+    public IEnumerable<int> Count(int to) { for (int i = 1; i <= to; i++) yield return i; }   // an iterator
+    public async Task<int> LaterAsync() { await Task.Yield(); return 1; }                   // a state machine
+}
+```
+
+```text
+<>c                          generated: True
+    field <>c                    <>9
+    field Func`2                 <>9__1_0
+<>c__DisplayClass0_0         generated: True
+    field Int32                  factor
+<Count>d__2                  generated: True
+    field Int32                  <>1__state
+    field Int32                  <>2__current
+    field Int32                  <>l__initialThreadId
+    field Int32                  to
+    field Int32                  <>3__to
+    field Sample                 <>4__this
+    field Int32                  <i>5__1
+<LaterAsync>d__3             generated: True
+    field Int32                  <>1__state
+    field AsyncTaskMethodBuilder`1 <>t__builder
+    field Sample                 <>4__this
+    field YieldAwaiter           <>u__1
+```
+
+</Run>
+
+Four features, four hidden types. The display class holds the captured parameter; `<>c` holds the cached non-capturing lambda; the iterator class holds `to`, `i`, the current value and a state number; the async state machine holds the builder and an awaiter. Core 9 opens up that last one.
+
+<Run title="4. An iterator, written out">
+
+```csharp
+Console.WriteLine(string.Join(" ", Friendly(4)));
+Console.WriteLine(string.Join(" ", new Lowered(4)));
+
+static IEnumerable<int> Friendly(int to)
+{
+    for (int i = 1; i <= to; i++) yield return i * i;
+}
+
+// Roughly what the compiler generates for Friendly (simplified: the real one is also its own enumerable).
+sealed class Lowered(int to) : IEnumerable<int>, IEnumerator<int>
+{
+    private int state;          // 0 = not started, 1 = paused after a yield, -1 = finished
+    private int i;              // the local, now a field
+    public int Current { get; private set; }
+
+    public bool MoveNext()
+    {
+        switch (state)
+        {
+            case 0: i = 1; goto check;                    // start of the method
+            case 1: i++; goto check;                      // resume after "yield return"
+            default: return false;
+        }
+    check:
+        if (i <= to) { Current = i * i; state = 1; return true; }   // yield return i * i
+        state = -1;
+        return false;
+    }
+
+    public IEnumerator<int> GetEnumerator() => this;
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => this;
+    object System.Collections.IEnumerator.Current => Current;
+    public void Reset() => throw new NotSupportedException();
+    public void Dispose() => state = -1;
+}
+```
+
+```text
+1 4 9 16
+1 4 9 16
+```
+
+</Run>
+
+<Run title="5. String interpolation, written out">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+string name = "Ana";
+int score = 9800;
+double ratio = 0.8765;
+
+string friendly = $"{name} scored {score:N0} ({ratio:P1})";
+
+var handler = new DefaultInterpolatedStringHandler(literalLength: 10, formattedCount: 3);
+handler.AppendFormatted(name);
+handler.AppendLiteral(" scored ");
+handler.AppendFormatted(score, "N0");
+handler.AppendLiteral(" (");
+handler.AppendFormatted(ratio, "P1");
+handler.AppendLiteral(")");
+string lowered = handler.ToStringAndClear();
+
+Console.WriteLine(friendly);
+Console.WriteLine(lowered);
+Console.WriteLine($"same text: {friendly == lowered}");
+```
+
+```text
+Ana scored 9,800 (87.6 %)
+Ana scored 9,800 (87.6 %)
+same text: True
+```
+
+</Run>
+
+The handler writes into a pooled buffer and formats `score` and `ratio` straight into it with `ISpanFormattable`, so no intermediate strings and no boxing: only the final string is allocated. Older compilers produced `string.Format(...)`, which boxed every value. The same pattern lets `Debug.Assert` and logging libraries skip formatting entirely when the message won't be used.
+
+## <span class="sec-tag">The project</span>Explain every generated member
+
+A small program using several features, and a reflection tool that lists every member the compiler added, everything with an unspeakable name or the `[CompilerGenerated]` attribute. Under the output is what each one is.
+
+<Run title="6. Generated member inventory" check="nowarn">
+
+```csharp
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+
+foreach (var type in new[] { typeof(Note), typeof(Score) }.Concat(typeof(Score).GetNestedTypes(All)))
+{
+    Console.WriteLine($"{type.Name}");
+    foreach (var m in type.GetMembers(All).OrderBy(m => m.MemberType.ToString()).ThenBy(m => m.Name))
+    {
+        bool hidden = m.Name.Contains('<') || m.GetCustomAttribute<CompilerGeneratedAttribute>() is not null
+                      || m is MethodInfo { IsSpecialName: true };
+        if (hidden) Console.WriteLine($"    {m.MemberType,-11} {m.Name}");
+    }
+}
+
+record Note(string Pitch, int Beats);
+
+class Score
+{
+    public string Title { get; set; } = "Etude";                        // auto-property
+    private readonly List<Note> notes = [new("C", 1), new("E", 2)];
+    public IEnumerable<string> Pitches() { foreach (var n in notes) yield return n.Pitch; }
+    public int Longer(int min) => notes.Count(n => n.Beats > min);        // captures min
+    public event Action? Changed;                                         // event
+}
+```
+
+```text
+Note
+    Constructor .ctor
+    Field       <Beats>k__BackingField
+    Field       <Pitch>k__BackingField
+    Method      <Clone>$
+    Method      Deconstruct
+    Method      Equals
+    Method      Equals
+    Method      get_Beats
+    Method      get_EqualityContract
+    Method      get_Pitch
+    Method      GetHashCode
+    Method      op_Equality
+    Method      op_Inequality
+    Method      PrintMembers
+    Method      set_Beats
+    Method      set_Pitch
+    Method      ToString
+    Property    EqualityContract
+Score
+    Field       <Title>k__BackingField
+    Field       Changed
+    Method      add_Changed
+    Method      get_Title
+    Method      remove_Changed
+    Method      set_Title
+    NestedType  <>c__DisplayClass6_0
+    NestedType  <Pitches>d__5
+<>c__DisplayClass6_0
+    Method      <Longer>b__0
+<Pitches>d__5
+    Field       <>1__state
+    Field       <>2__current
+    Field       <>4__this
+    Field       <>l__initialThreadId
+    Field       <>s__1
+    Field       <n>5__2
+    Method      <>m__Finally1
+    Method      System.Collections.Generic.IEnumerable<System.String>.GetEnumerator
+    Method      System.Collections.Generic.IEnumerator<System.String>.get_Current
+    Method      System.Collections.IEnumerator.get_Current
+    Property    System.Collections.Generic.IEnumerator<System.String>.Current
+```
+
+</Run>
+
+What each piece is:
+
+- **`Note`**: `<Pitch>k__BackingField` and `<Beats>k__BackingField` store the properties; `get_Pitch` and friends are the property accessors; `EqualityContract` makes a `Note` never equal to a subclass instance; `PrintMembers` and `ToString` produce `Note { Pitch = C, Beats = 1 }`; `op_Equality` and `op_Inequality` are `==` and `!=`; `<Clone>$` is what `with` calls; `Deconstruct` enables `var (p, b) = note`.
+- **`Score`**: `<Title>k__BackingField`, `get_Title` and `set_Title` for the property; the `Changed` event's private delegate field and its `add_Changed` and `remove_Changed` accessors (Advanced 2).
+- **`<>c__DisplayClass`**: holds the captured `min` and the lambda body, allocated each time `Longer` is called.
+- **`<Pitches>d__`**: the iterator state machine, with fields for `this`, the current value, the state and the list enumerator it's paused inside.
+
+Every one of these is ordinary code you could have written yourself, which is the point: the compiler writes it so you don't have to, but it costs exactly what the hand-written version would.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does foreach over a List<T> compile to?", o:["A call to List.ForEach","A loop using the list's struct enumerator, with Dispose in a finally block","Reflection","An array copy"], a:1, w:"For arrays and spans it becomes a plain indexed for loop."},
+{q:"A lambda captures a local variable. Where does that variable live?", o:["On the stack, copied into the lambda","In a field of a compiler-generated display class on the heap","In a static field","In a register"], a:1, w:"The method and the lambda share that one field."},
+{q:"Why do generated names contain < and >?", o:["They're C++ templates","They're legal in IL but illegal in C#, so they can't clash with your names","For sorting","They mark private members"], a:1, w:"They're called unspeakable names."},
+{q:"What does the compiler generate for an iterator method?", o:["A thread","A class implementing IEnumerable and IEnumerator with a state field and locals as fields","A List of all values","Nothing; the runtime handles yield"], a:1, w:"MoveNext resumes from the saved state."},
+{q:"Why is $\"{score:N0}\" cheaper in modern C# than string.Format(\"{0:N0}\", score)?", o:["It isn't","The interpolated string handler formats straight into a buffer without boxing score","It's cached","It skips formatting"], a:1, w:"string.Format takes object arguments, which boxes value types."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Lower a lock
+
+Rewrite `lock (gate) { count++; }` (with `object gate`) by hand using `Monitor.Enter(gate, ref lockTaken)` and `Monitor.Exit`, and check it under parallel load.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="lock, lowered">
+
+```csharp
+object gate = new();
+int count = 0;
+
+Parallel.For(0, 100_000, _ =>
+{
+    bool lockTaken = false;
+    try
+    {
+        Monitor.Enter(gate, ref lockTaken);
+        count++;
+    }
+    finally
+    {
+        if (lockTaken) Monitor.Exit(gate);
+    }
+});
+Console.WriteLine(count);
+```
+
+```text
+100000
+```
+
+</Run>
+
+`lockTaken` exists so that if an exception (like a thread abort in old .NET) happens between entering and the `try`, the lock is still released correctly. With the `System.Threading.Lock` type, `lock` lowers to `using (gate.EnterScope()) { ... }` instead (Core 10).
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Count the display classes
+
+How many display classes, and how many allocations per call, does this method cause? Check with reflection and an allocation count.
+
+```csharp
+static int Run(int a, int b)
+{
+    Func<int> f = () => a + 1;
+    Func<int> g = () => a + b;
+    return f() + g();
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+<Run title="Display classes">
+
+```csharp
+using System.Reflection;
+
+var displays = typeof(M).GetNestedTypes(BindingFlags.NonPublic).Where(t => t.Name.Contains("DisplayClass")).ToList();
+Console.WriteLine($"display classes: {displays.Count}, fields: {string.Join(", ", displays.SelectMany(t => t.GetFields()).Select(f => f.Name))}");
+
+M.Run(1, 2);
+long before = GC.GetAllocatedBytesForCurrentThread();
+M.Run(1, 2);
+long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+Console.WriteLine($"bytes per call: {bytes}");
+
+static class M
+{
+    public static int Run(int a, int b)
+    {
+        Func<int> f = () => a + 1;
+        Func<int> g = () => a + b;
+        return f() + g();
+    }
+}
+```
+
+```text
+display classes: 1, fields: a, b
+bytes per call: 152
+```
+
+</Run>
+
+One display class holds both `a` and `b`, because both lambdas live in the same scope. Each call allocates that one object plus one delegate per lambda: three allocations. A capture you didn't intend (say `b` was only needed by `g`) still makes `f`'s closure keep `b` alive, which is how closures can quietly hold on to large objects.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>What's generated?
+
+List what the compiler generates for `record struct Vec(float X, float Y);` and say what each part is for.
+
+<details>
+<summary>Show the answer</summary>
+
+- Two auto-properties `X` and `Y` (mutable for a plain `record struct`; `readonly record struct` makes them `init`), with backing fields.
+- A constructor `Vec(float X, float Y)` and `Deconstruct(out float X, out float Y)`.
+- `Equals(Vec)` comparing each field, `Equals(object)`, `GetHashCode()` combining the fields, and `==` / `!=` operators, plus `IEquatable<Vec>`, so no boxing and no reflection when used as a dictionary key (Core 3).
+- `ToString()` and `PrintMembers(StringBuilder)` producing `Vec { X = 1, Y = 2 }`.
+
+Unlike a `record class`, there's no `EqualityContract` and no `<Clone>$`: structs can't be inherited, and `with` on a struct just copies it.
+
+</details>
+</div>
