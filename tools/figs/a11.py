@@ -1,0 +1,12 @@
+from svg import Fig
+f = Fig(880, 290)
+f.text(20, 28, 'Every type carries a description of itself that code can read at run time', size=14, weight=700, mono=False)
+f.rect(24, 56, 300, 190, fill='a', stroke='a', op=.1)
+f.text(40, 80, 'class InventoryTests', size=12.5, weight=700)
+f.lines(40, 106, ['[Test] void AddsItem()', '[Test] void RejectsNegative()', '       void Helper()', '[Test, Skip] void Slow()'], size=12)
+f.rect(400, 56, 456, 190, fill='o', stroke='o', op=.1)
+f.text(416, 80, 'typeof(InventoryTests)  (a Type object)', size=12.5, weight=700)
+f.lines(416, 106, ['.GetMethods()      -> MethodInfo[]', 'm.GetCustomAttribute<TestAttribute>()', 'm.Invoke(instance, null)', '', 'name, parameters, return type,', 'attributes: all metadata, all readable'], size=12)
+f.arrow(326, 150, 398, 150)
+f.text(24, 276, 'Attributes are data attached to code. Reflection reads them, and can call what it finds.', size=12)
+f.save('a11-reflection')

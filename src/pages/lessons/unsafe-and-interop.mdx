@@ -1,0 +1,511 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Unsafe code and interop"
+track: a
+module: a13
+meta: about 55 minutes · 5 programs (plus 2 for your computer) · 5-question quiz · 3 exercises
+lede: "C# usually keeps you safe: bounds checks, a garbage collector, no raw addresses. Sometimes you need to step outside, to call an operating-system function, a C library, a game engine's native code, or to squeeze the last bit of speed from a tight loop. You'll call C functions with P/Invoke and LibraryImport, pass buffers and callbacks across the boundary, lay out structs to match C, and use pointers, fixed and function pointers, then call your own C library from C#."
+next:
+  href: lessons/testing/
+  label: "Next: Testing"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Crossing the boundary
+
+<Fig name="a13-interop" wide caption="Managed code and native code live by different rules. At the boundary, arguments are converted (marshalled), and managed memory must be pinned so the garbage collector doesn't move it while native code holds its address." />
+
+Three ideas carry this lesson:
+
+1. **Interop is a contract with code you can't see.** The C function's signature, calling convention, string encoding and struct layout must match your declaration exactly. The compiler can't check it; a mismatch means garbage values or a crash.
+2. **Memory must stay put.** The GC moves objects to compact the heap. Before native code gets an address into a managed array, the array must be *pinned* (`fixed`, or automatically during a P/Invoke call), and native code must not keep that address afterwards.
+3. **`unsafe` turns off the safety net, not the speed limit.** Pointers skip bounds checks and let you reinterpret memory. Most of what they once bought you, spans now give safely (Advanced 10). Reach for `unsafe` when interop or a measured hot path needs it, and keep it small.
+
+## <span class="sec-tag">The theory</span>P/Invoke, marshalling and pointers
+
+### Declaring a native function
+
+```csharp
+using System.Runtime.InteropServices;
+
+static partial class Native
+{
+    [LibraryImport("libc", EntryPoint = "strlen", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial nuint StrLen(string s);           // .NET 7+: a source generator writes the glue
+
+    [DllImport("libc")]                                     // the older form: glue made at run time
+    public static extern int abs(int x);
+}
+```
+
+`LibraryImport` (Advanced 12's generators again) produces the marshalling code at build time; it's faster, works with Native AOT, and is the modern choice. It needs `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>` in the project because the generated code uses pointers. `DllImport` still works everywhere and needs nothing extra for simple types.
+
+### Marshalling
+
+- **Blittable types** (`int`, `double`, `byte`, pointers, structs made only of them) have the same layout in both worlds and pass straight through.
+- **Strings** must be converted: say whether the C side expects UTF-8 (`char*` on Linux/macOS) or UTF-16 (`wchar_t*` on Windows).
+- **Arrays** of blittable types are pinned and passed as a pointer to the first element.
+- **Structs** need `[StructLayout(LayoutKind.Sequential)]` (the default for structs) and fields in the same order and size as the C struct.
+- **Callbacks** pass a delegate or, better, an `[UnmanagedCallersOnly]` function pointer. A delegate must stay alive while native code may call it.
+
+### Pointers and unsafe
+
+Inside an `unsafe` block or method you can use `T*`, `&variable`, `*p`, `p->field`, pointer arithmetic, `fixed` to pin, `stackalloc` into a pointer, `sizeof(T)` for any unmanaged struct, and function pointers `delegate*<int, int>`. The project must opt in with `AllowUnsafeBlocks`.
+
+### Safer tools first
+
+`Span<T>`, `MemoryMarshal.Cast`, `BinaryPrimitives`, `Marshal` and `NativeMemory` cover most needs without a single `*`. `SafeHandle` wraps native handles so they're always closed (Advanced 7).
+
+<Callout kind="core">
+A P/Invoke call is more than a jump. The runtime (or the LibraryImport generator) emits a <em>stub</em> that converts each argument, pins managed buffers, switches the thread from cooperative to <em>preemptive</em> GC mode so a collection can run while native code works, makes the call with the right calling convention, switches back, and converts the result. For blittable signatures with <code>[SuppressGCTransition]</code> that can shrink to a few instructions. When native code calls back into C#, an <code>[UnmanagedCallersOnly]</code> method is the entry point: it can't be called from C# normally, can't throw back into native code, and has no hidden delegate object to keep alive.
+</Callout>
+
+## <span class="sec-tag">The code</span>Interop at work
+
+The browser runner runs on Linux, so these programs call the C standard library, `libc`. On Windows the same ideas apply with `msvcrt` or `kernel32`.
+
+<Run title="1. Calling C functions">
+
+```csharp
+using System.Runtime.InteropServices;
+
+Console.WriteLine($"abs(-42) from C: {Native.abs(-42)}");
+Console.WriteLine($"strlen(\"interop\"): {Native.strlen("interop")}");
+Console.WriteLine($"toupper('q'): {(char)Native.toupper('q')}");
+Console.WriteLine($"sqrt(2) via libm: {Native.sqrt(2):0.000000}");
+
+static class Native
+{
+    [DllImport("libc")] public static extern int abs(int x);
+    [DllImport("libc")] public static extern nuint strlen([MarshalAs(UnmanagedType.LPUTF8Str)] string s);
+    [DllImport("libc")] public static extern int toupper(int c);
+    [DllImport("libm.so.6")] public static extern double sqrt(double x);
+}
+```
+
+```text
+abs(-42) from C: 42
+strlen("interop"): 7
+toupper('q'): Q
+sqrt(2) via libm: 1.414214
+```
+
+</Run>
+
+The maths library is named with its exact file, `libm.so.6`, because the plain `libm.so` on many Linux systems is a linker script, not a library. `nuint` matches C's `size_t`, which is 64 bits on a 64-bit machine. Getting sizes like this wrong is the classic interop bug: it often "works" until a value is large enough to notice.
+
+<Run title="2. Passing a buffer for C to fill">
+
+```csharp
+using System.Runtime.InteropServices;
+using System.Text;
+
+byte[] buffer = new byte[32];
+Native.memset(buffer, (int)'*', 10);                       // C writes into our array
+Console.WriteLine(Encoding.ASCII.GetString(buffer, 0, 12).Replace('\0', '.'));
+
+byte[] source = Encoding.UTF8.GetBytes("copy me\0");
+byte[] target = new byte[16];
+Native.strncpy(target, source, (nuint)target.Length);
+Console.WriteLine($"strncpy gave: {Encoding.UTF8.GetString(target).TrimEnd('\0')}");
+
+long parsed = Native.strtol("ff and the rest", IntPtr.Zero, 16);
+Console.WriteLine($"strtol(\"ff\", base 16) = {parsed}");
+
+static class Native
+{
+    [DllImport("libc")] public static extern IntPtr memset(byte[] dest, int value, nuint count);
+    [DllImport("libc")] public static extern IntPtr strncpy(byte[] dest, byte[] src, nuint n);
+    [DllImport("libc")] public static extern long strtol([MarshalAs(UnmanagedType.LPUTF8Str)] string s, IntPtr end, int radix);
+}
+```
+
+```text
+**********..
+strncpy gave: copy me
+strtol("ff", base 16) = 255
+```
+
+</Run>
+
+The runtime pins each array for the length of the call and hands C a pointer to element 0. When the call returns, the array is free to move again, which is why C must never keep that pointer.
+
+<Run title="3. A callback from C into C#">
+
+```csharp
+using System.Runtime.InteropServices;
+
+int[] scores = [72, 95, 41, 88, 60];
+int comparisons = 0;
+
+Native.Compare byScore = (a, b) =>
+{
+    comparisons++;
+    return Marshal.ReadInt32(b).CompareTo(Marshal.ReadInt32(a));   // descending
+};
+
+Native.qsort(scores, (nuint)scores.Length, sizeof(int), byScore);
+GC.KeepAlive(byScore);                                     // keep the delegate alive until C is done
+Console.WriteLine($"sorted by C's qsort: {string.Join(" ", scores)} ({comparisons} callbacks)");
+
+static class Native
+{
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate int Compare(IntPtr a, IntPtr b);
+
+    [DllImport("libc")] public static extern void qsort(int[] data, nuint count, nuint size, Compare compare);
+}
+```
+
+```text
+sorted by C's qsort: 95 88 72 60 41 (7 callbacks)
+```
+
+</Run>
+
+C's `qsort` calls back into the C# lambda for every comparison, passing raw addresses that `Marshal.ReadInt32` reads. If the delegate were collected while C still held its function pointer, the next callback would crash the process; `GC.KeepAlive` (or a field) prevents that.
+
+<Run title="4. Struct layout to match C">
+
+```csharp
+using System.Runtime.InteropServices;
+
+Console.WriteLine($"Packet: {Marshal.SizeOf<Packet>()} bytes, Id at {Marshal.OffsetOf<Packet>(nameof(Packet.Id))}, Value at {Marshal.OffsetOf<Packet>(nameof(Packet.Value))}");
+Console.WriteLine($"Packed: {Marshal.SizeOf<Packed>()} bytes");
+
+IntPtr memory = Marshal.AllocHGlobal(Marshal.SizeOf<Packet>());     // native memory, outside the GC
+try
+{
+    Marshal.StructureToPtr(new Packet { Kind = 2, Id = 7, Value = 3.5 }, memory, false);
+    byte kind = Marshal.ReadByte(memory);
+    int id = Marshal.ReadInt32(memory, 4);
+    Packet back = Marshal.PtrToStructure<Packet>(memory);
+    Console.WriteLine($"raw read: kind {kind}, id {id}; round trip value {back.Value}");
+}
+finally { Marshal.FreeHGlobal(memory); }
+
+[StructLayout(LayoutKind.Sequential)]
+struct Packet { public byte Kind; public int Id; public double Value; }       // C: struct { uint8_t; int32_t; double; }
+
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+struct Packed { public byte Kind; public int Id; public double Value; }
+```
+
+```text
+Packet: 16 bytes, Id at 4, Value at 8
+Packed: 13 bytes
+raw read: kind 2, id 7; round trip value 3.5
+```
+
+</Run>
+
+The C compiler inserts *padding* so each field starts at a multiple of its size: 3 empty bytes after `Kind`, so `Id` sits at offset 4 and `Value` at 8, 16 bytes in all. `Pack = 1` removes the padding (13 bytes), which you'd only do to match a C struct declared the same way, such as a file or network header.
+
+<Run title="5. Reinterpreting memory safely with MemoryMarshal">
+
+```csharp
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+
+byte[] bytes = [1, 0, 0, 0, 0, 1, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+Span<int> asInts = MemoryMarshal.Cast<byte, int>(bytes.AsSpan());        // same memory, seen as ints
+Console.WriteLine($"as ints: {string.Join(", ", asInts.ToArray())} (this machine is little-endian: {BitConverter.IsLittleEndian})");
+
+asInts[0] = 1000;
+Console.WriteLine($"bytes after writing 1000: {string.Join(" ", bytes[..4])}");
+
+Span<byte> header = stackalloc byte[6];
+BinaryPrimitives.WriteUInt16BigEndian(header, 0xCAFE);        // network byte order
+BinaryPrimitives.WriteInt32LittleEndian(header[2..], 123456);
+Console.WriteLine($"header: {Convert.ToHexString(header)}, read back {BinaryPrimitives.ReadInt32LittleEndian(header[2..])}");
+
+var points = new[] { new Vec2(1, 2), new Vec2(3, 4) };
+ReadOnlySpan<float> flat = MemoryMarshal.Cast<Vec2, float>(points);   // e.g. to hand to a graphics API
+Console.WriteLine($"flattened: {string.Join(", ", flat.ToArray())}");
+
+record struct Vec2(float X, float Y);
+```
+
+```text
+as ints: 1, 256, -1 (this machine is little-endian: True)
+bytes after writing 1000: 232 3 0 0
+header: CAFE40E20100, read back 123456
+flattened: 1, 2, 3, 4
+```
+
+</Run>
+
+This is what pointers were mostly used for, done with spans: no `unsafe`, still bounds-checked, still zero-copy.
+
+## <span class="sec-tag">Unsafe code</span>Pointers, for your own computer
+
+The browser runner can't switch on unsafe code, so run these with a project file that has `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>`. Both were built and run with .NET 10 on Linux.
+
+```csharp
+using System.Runtime.InteropServices;
+
+unsafe
+{
+    int x = 42;
+    int* p = &x;                         // address of a local
+    *p += 1;                             // write through the pointer
+    Console.WriteLine($"x = {x}, size of int = {sizeof(int)} bytes");
+
+    int[] numbers = [1, 2, 3, 4];
+    fixed (int* start = numbers)         // pin the array so the GC can't move it
+    {
+        int* q = start;
+        for (int i = 0; i < numbers.Length; i++) *q++ *= 10;
+    }
+    Console.WriteLine(string.Join(" ", numbers));
+
+    int* stackBuf = stackalloc int[3] { 7, 8, 9 };
+    Console.WriteLine($"stack buffer sum: {stackBuf[0] + stackBuf[1] + stackBuf[2]}");
+
+    byte* heap = (byte*)NativeMemory.Alloc(16);          // not tracked by the GC
+    try
+    {
+        new Span<byte>(heap, 16).Fill(0xAB);
+        Console.WriteLine($"native byte: 0x{heap[15]:X2}");
+    }
+    finally { NativeMemory.Free(heap); }                  // forget this and it leaks
+
+    Point pt = new() { X = 3, Y = 4 };
+    Point* pp = &pt;
+    pp->X = 30;                                           // -> reads through a pointer to a struct
+    Console.WriteLine($"({pt.X}, {pt.Y}), struct size {sizeof(Point)}");
+
+    delegate*<int, int, int> op = &Add;                  // a function pointer: no delegate object
+    Console.WriteLine($"function pointer: {op(2, 3)}");
+}
+
+static int Add(int a, int b) => a + b;
+
+struct Point { public int X, Y; }
+```
+
+```text
+x = 43, size of int = 4 bytes
+10 20 30 40
+stack buffer sum: 24
+native byte: 0xAB
+(30, 4), struct size 8
+function pointer: 5
+```
+
+Nothing stops `*(p + 1000) = 0` from overwriting random memory. That freedom is the whole point and the whole danger.
+
+## <span class="sec-tag">The project</span>Call your own C library and pass it a buffer
+
+Write three C functions, compile them into a shared library, and call them from C# with `LibraryImport`: one takes an array of doubles, one writes a string into a buffer you provide, and one calls back into C# for each element through a function pointer.
+
+**1. The C side** (`stats.c`), compiled with `gcc -shared -fPIC -O2 -o libstats.so stats.c` (on Windows, `cl /LD stats.c` makes `stats.dll`; on macOS use `-o libstats.dylib`):
+
+```c
+#include <string.h>
+
+// Average of n doubles.
+double stats_mean(const double* data, int n)
+{
+    double sum = 0;
+    for (int i = 0; i < n; i++) sum += data[i];
+    return n > 0 ? sum / n : 0;
+}
+
+// Write a greeting into the caller's buffer; return the length written.
+int stats_greet(const char* name, char* buffer, int capacity)
+{
+    const char* prefix = "Hello from C, ";
+    int needed = (int)(strlen(prefix) + strlen(name));
+    if (needed + 1 > capacity) return -1;
+    strcpy(buffer, prefix);
+    strcat(buffer, name);
+    return needed;
+}
+
+// Call back into the caller for every element.
+void stats_each(const int* data, int n, void (*visit)(int index, int value))
+{
+    for (int i = 0; i < n; i++) visit(i, data[i]);
+}
+```
+
+**2. The project file** (`App/App.csproj`), which copies the library next to the program:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../libstats.so" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
+```
+
+**3. The C# side** (`App/Program.cs`):
+
+```csharp
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+
+double[] temps = [21.5, 19.0, 24.25, 27.0];
+Console.WriteLine($"mean from C: {Native.Mean(temps, temps.Length):0.00}");
+
+byte[] buffer = new byte[64];
+int len = Native.Greet("Ana", buffer, buffer.Length);
+Console.WriteLine(len >= 0 ? Encoding.UTF8.GetString(buffer, 0, len) : "buffer too small");
+Console.WriteLine($"tiny buffer: {Native.Greet("Ana", new byte[8], 8)}");
+
+int[] values = [10, 20, 30];
+unsafe
+{
+    fixed (int* p = values)
+        Native.Each(p, values.Length, &Visit);
+}
+
+[UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+static void Visit(int index, int value) => Console.WriteLine($"  C visited [{index}] = {value}");
+
+static unsafe partial class Native
+{
+    [LibraryImport("stats", EntryPoint = "stats_mean")]
+    public static partial double Mean(double[] data, int n);
+
+    [LibraryImport("stats", EntryPoint = "stats_greet", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int Greet(string name, byte[] buffer, int capacity);
+
+    [LibraryImport("stats", EntryPoint = "stats_each")]
+    public static partial void Each(int* data, int n, delegate* unmanaged[Cdecl]<int, int, void> visit);
+}
+```
+
+`dotnet run` prints:
+
+```text
+mean from C: 22.94
+Hello from C, Ana
+tiny buffer: -1
+  C visited [0] = 10
+  C visited [1] = 20
+  C visited [2] = 30
+```
+
+Writing `"stats"` lets .NET find `libstats.so`, `stats.dll` or `libstats.dylib`, whichever suits the platform. The buffer is the caller's responsibility: C reports `-1` instead of writing past the end, the same convention as `snprintf`. The callback is a static method marked `[UnmanagedCallersOnly]`, passed as a real function pointer, so there's no delegate to keep alive.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why must a managed array be pinned before native code gets its address?", o:["To make it read-only","The GC may move it, leaving native code with a stale address","Pinning makes it faster","It doesn't need to be"], a:1, w:"fixed, or the P/Invoke stub, pins it for the duration so the address stays valid."},
+{q:"Which C type matches C#'s nuint on a 64-bit system?", o:["int","size_t","char","float"], a:1, w:"size_t is pointer-sized, like nuint. Using int instead truncates large values."},
+{q:"What's the main advantage of LibraryImport over DllImport?", o:["It works with C++ classes","Marshalling code is generated at build time, so it's faster and works with Native AOT","It needs no library","It's older"], a:1, w:"It's a source generator, like those in Advanced 12."},
+{q:"You pass a C# delegate to C as a callback. What can go wrong?", o:["Nothing","The GC can collect the delegate while C still holds its pointer","C can't call delegates","It only works on Windows"], a:1, w:"Keep the delegate alive, or use an UnmanagedCallersOnly function pointer."},
+{q:"Why does a C struct of byte, int, double take 16 bytes, not 13?", o:["A compiler bug","Padding aligns each field to a multiple of its size","double is 8 bytes on every machine","Strings are added"], a:1, w:"Match the layout exactly with StructLayout, and Pack only when the C side is packed too."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Time from C
+
+Call C's `time(NULL)` to get seconds since 1970 and compare it with `DateTimeOffset.UtcNow.ToUnixTimeSeconds()`. Print whether they agree to within two seconds.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="time from C">
+
+```csharp
+using System.Runtime.InteropServices;
+
+long fromC = Native.time(IntPtr.Zero);
+long fromDotNet = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+Console.WriteLine($"C and .NET agree on the time: {Math.Abs(fromC - fromDotNet) <= 2}");
+
+static class Native
+{
+    [DllImport("libc")] public static extern long time(IntPtr t);   // time_t is 64-bit on 64-bit Linux
+}
+```
+
+```text
+C and .NET agree on the time: True
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Bytes to struct without Marshal
+
+A file header is 8 bytes: a 4-byte magic number, a 2-byte version and a 2-byte flags field, little-endian. Read it into a struct using `MemoryMarshal.Read<T>` with no copying and no `unsafe`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Read a header">
+
+```csharp
+using System.Runtime.InteropServices;
+
+byte[] file = [0x4B, 0x4F, 0x43, 0x21, 0x02, 0x00, 0x05, 0x00, 0xDE, 0xAD];
+Header h = MemoryMarshal.Read<Header>(file);
+Console.WriteLine($"magic {System.Text.Encoding.ASCII.GetString(file, 0, 4)}, version {h.Version}, flags {h.Flags}, header size {Marshal.SizeOf<Header>()}");
+
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+readonly struct Header
+{
+    public readonly uint Magic;
+    public readonly ushort Version;
+    public readonly ushort Flags;
+}
+```
+
+```text
+magic KOC!, version 2, flags 5, header size 8
+```
+
+</Run>
+
+This relies on the machine being little-endian, like the file. For portable code, read each field with `BinaryPrimitives.ReadUInt16LittleEndian`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Spot the bugs
+
+```c
+// C: void fill(int* out, size_t n);
+```
+```csharp
+[DllImport("mylib")] static extern void fill(int[] output, int n);
+
+static int[] Keep;
+unsafe int* Cache()
+{
+    fixed (int* p = Keep) return p;
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- `n` is `size_t` in C but `int` in C#. On 64-bit systems that passes 4 bytes where C reads 8; the upper half is garbage. Use `nuint`.
+- `Cache` returns a pointer from inside a `fixed` block. The array is unpinned as soon as the block ends, so the pointer can go stale whenever the GC compacts. If native code needs a long-lived address, allocate native memory (`NativeMemory.Alloc`) or pin with `GCHandle.Alloc(array, GCHandleType.Pinned)` and free the handle when done.
+
+</details>
+</div>

@@ -1,0 +1,13 @@
+from svg import Fig
+f = Fig(880, 280)
+f.text(20, 28, 'P/Invoke: calling native code across the managed boundary', size=14, weight=700, mono=False)
+f.rect(24, 60, 380, 160, fill='a', stroke='a', op=.1)
+f.text(40, 84, 'managed (C#)', size=12.5, weight=700)
+f.lines(40, 112, ['[LibraryImport("libc")]', 'static partial int abs(int x);', '', 'fixed (byte* p = buffer) ...'], size=12)
+f.rect(476, 60, 380, 160, fill='o', stroke='o', op=.1)
+f.text(492, 84, 'native (C, the OS)', size=12.5, weight=700)
+f.lines(492, 112, ['int abs(int x);', 'void* memset(void*, int, size_t);', '', 'no GC, no bounds checks'], size=12)
+f.arrow(406, 130, 474, 130); f.text(440, 122, 'marshal', size=10.5, anchor='middle', fill='mute')
+f.arrow(474, 160, 406, 160); f.text(440, 178, 'return', size=10.5, anchor='middle', fill='mute')
+f.text(24, 252, 'Arguments are converted (marshalled) at the boundary. Pin managed memory so the GC cannot move it mid-call.', size=12)
+f.save('a13-interop')

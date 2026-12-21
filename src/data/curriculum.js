@@ -46,10 +46,10 @@ export const T = [
 ['a8','Async and await','a','Task and Task<T>, async and await, async all the way down, CancellationToken, exceptions in async code, ValueTask, async streams with IAsyncEnumerable','A downloader that fetches pages at once, with progress and cancel','async-await'],
 ['a9','Threads and parallelism','a','Thread, the thread pool, Parallel.For and PLINQ, lock and Interlocked, race conditions and deadlocks, Channels','A producer and consumer pipeline','threads-and-parallelism'],
 ['a10','Spans and fast memory','a','Span<T>, ReadOnlySpan<T> and Memory<T>, stackalloc, ref structs, ArrayPool<T>, writing code that does not allocate','A CSV parser that allocates nothing per row','spans-and-memory'],
-['a11','Attributes and reflection','a','Built-in attributes, writing your own, Type and MemberInfo, reading and calling members at run time, what reflection costs, trimming caveats','A mini test runner that finds [Test] methods'],
-['a12','Source generators and analyzers','a','Roslyn syntax trees and semantic models, incremental source generators, writing an analyzer and a code fix','A generator that writes ToString for marked types'],
-['a13','Unsafe code and interop','a','unsafe, pointers and fixed, P/Invoke and LibraryImport, function pointers, marshalling, calling a C library','Call a C function from C# and pass it a buffer'],
-['a14','Testing','i','xUnit, Arrange-Act-Assert, theories and test data, fakes and mocks, testing async code, code coverage','A test suite for the bank account from Types 1']]},
+['a11','Attributes and reflection','a','Built-in attributes, writing your own, Type and MemberInfo, reading and calling members at run time, what reflection costs, trimming caveats','A mini test runner that finds [Test] methods','attributes-and-reflection'],
+['a12','Source generators and analyzers','a','Roslyn syntax trees and semantic models, incremental source generators, writing an analyzer and a code fix','A generator that writes ToString for marked types','source-generators'],
+['a13','Unsafe code and interop','a','unsafe, pointers and fixed, P/Invoke and LibraryImport, function pointers, marshalling, calling a C library','Call a C function from C# and pass it a buffer','unsafe-and-interop'],
+['a14','Testing','i','xUnit, Arrange-Act-Assert, theories and test data, fakes and mocks, testing async code, code coverage','A test suite for the bank account from Types 1','testing']]},
 
 {id:'k',num:'IV',name:'Core: .NET underneath',tag:'Core',blurb:'What happens below your code: the runtime, IL, the JIT compiler, the garbage collector and what the compiler quietly writes for you. Each module says when you are ready for it.',mods:[
 ['k1','What .NET actually is','x','SDK vs runtime vs base class library, the CLR, CoreCLR, Mono and NativeAOT, .NET versions vs C# versions, the dotnet host','Trace what happens between typing dotnet run and Main starting',null,'Foundations 1'],

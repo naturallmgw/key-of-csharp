@@ -1,0 +1,555 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Source generators and analyzers"
+track: a
+module: a12
+meta: about 60 minutes · 5 programs · 5-question quiz · 3 exercises
+lede: "The C# compiler, Roslyn, lets you run your own code inside it. Source generators read your program while it compiles and add new C# files to it, doing at build time what reflection would do at run time. Analyzers read the same code and report warnings of your own. You'll see how Roslyn sees code, use the generators built into .NET, and write a generator that writes ToString for marked types plus an analyzer that flags async void."
+next:
+  href: lessons/unsafe-and-interop/
+  label: "Next: Unsafe code and interop"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Your code inside the compiler
+
+<Fig name="a12-generators" wide caption="Roslyn parses your files into syntax trees, binds them into a semantic model, then hands both to generators. Whatever files the generators add are compiled together with yours, in the same build." />
+
+Three ideas carry this lesson:
+
+1. **Generators add code; they never change it.** A generator can only add new source files. That's why generated code relies on `partial` classes and methods: you declare half, the generator writes the other half.
+2. **Build time beats run time.** Anything reflection discovers on every start (which properties a type has, which methods are tests) a generator can discover once while compiling, producing fast, trimming-safe, plain C#.
+3. **Analyzers are the read-only cousin.** They walk the same trees and report diagnostics: your own warnings and errors, with squiggles in the editor and, optionally, a one-click code fix.
+
+## <span class="sec-tag">The theory</span>How Roslyn sees code
+
+### Syntax and semantics
+
+Roslyn gives you two views of every file:
+
+- **Syntax trees**: the exact text as a tree of nodes (`ClassDeclarationSyntax`, `MethodDeclarationSyntax`, `InvocationExpressionSyntax`...), including whitespace and comments. Fast, but knows nothing about meaning: `Foo` is just a name.
+- **The semantic model**: what names mean, as *symbols* (`INamedTypeSymbol`, `IMethodSymbol`, `IPropertySymbol`): which `Foo`, its type, its members, its attributes. Slower to compute.
+
+Good generators and analyzers filter cheaply on syntax first, then ask the semantic model only about the few nodes that survive.
+
+### Incremental generators
+
+Modern generators implement `IIncrementalGenerator`. In `Initialize` you build a *pipeline*: pick inputs (syntax, additional files, compiler options), transform them into small models, and register an output step. Roslyn caches each stage and re-runs only what changed, so a generator doesn't slow typing in the editor. The rule that makes caching work: **models must have value equality**. Records of strings and numbers are perfect; symbols, syntax nodes and `ImmutableArray` (which compares by reference) are not.
+
+`ForAttributeWithMetadataName` is the fast path for the most common job, "find everything marked with my attribute".
+
+### Packaging
+
+A generator or analyzer is a class library targeting `netstandard2.0` (the compiler loads it, and the compiler runs on many hosts), referencing `Microsoft.CodeAnalysis.CSharp`. A project uses it through a `ProjectReference` with `OutputItemType="Analyzer"`, or as a NuGet package. Set `EmitCompilerGeneratedFiles` to see the generated files on disk.
+
+### Generators in .NET you already use
+
+| Generator | What you write | What it removes |
+|---|---|---|
+| `[GeneratedRegex]` | a partial method with a pattern | regex parsing and compiling at run time |
+| `JsonSerializerContext` | `[JsonSerializable(typeof(T))]` | reflection-based JSON |
+| `[LibraryImport]` | a partial P/Invoke method | run-time marshalling stubs (Advanced 13) |
+| `[LoggerMessage]` | a partial logging method | boxing and formatting costs |
+
+<Callout kind="core">
+A generator runs inside the compiler process, often inside your editor, on every keystroke-triggered compilation. That's why the incremental design matters so much: a generator that does expensive work or produces models without value equality defeats the cache and makes the whole IDE sluggish. Generators also can't see each other's output (they all receive the same original compilation), and they can't read arbitrary files or the network: inputs come only through the pipeline, which keeps builds deterministic. Inspect what a generator produced in your IDE under Dependencies, Analyzers, or on disk with <code>EmitCompilerGeneratedFiles</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Partial code and built-in generators
+
+These programs run in the browser. They show the `partial` features generators depend on, and three generators that ship with .NET.
+
+<Run title="1. Partial classes, methods and properties">
+
+```csharp
+var p = new Profile { Name = "Ana" };
+p.Name = "  Ana B  ";
+Console.WriteLine($"[{p.Name}] changed {p.Changes} times");
+Console.WriteLine(p.Describe());
+
+// Imagine this half is yours...
+partial class Profile
+{
+    public partial string Name { get; set; }           // a partial property (C# 13): declared here
+    public int Changes { get; private set; }
+    public partial string Describe();                  // a partial method with a return value
+}
+
+// ...and this half came from a generator.
+partial class Profile
+{
+    private string name = "";
+    public partial string Name
+    {
+        get => name;
+        set { name = value.Trim(); Changes++; }
+    }
+    public partial string Describe() => $"Profile {{ Name = {Name} }}";
+}
+```
+
+```text
+[Ana B] changed 2 times
+Profile { Name = Ana B }
+```
+
+</Run>
+
+Both halves compile into one class. A generator writes the second half; you only ever see the first.
+
+<Run title="2. [GeneratedRegex]">
+
+```csharp
+using System.Text.RegularExpressions;
+
+string log = "2026-12-21 ERROR disk full; 2026-12-21 INFO ok; 2026-12-22 ERROR timeout";
+foreach (Match m in Patterns.Error().Matches(log))
+    Console.WriteLine($"{m.Groups["date"].Value}: {m.Groups["msg"].Value}");
+
+Console.WriteLine($"valid code: {Patterns.ProductCode().IsMatch("ABC-1234")}, {Patterns.ProductCode().IsMatch("abc-12")}");
+
+static partial class Patterns
+{
+    [GeneratedRegex(@"(?<date>\d{4}-\d{2}-\d{2}) ERROR (?<msg>[^;]+)")]
+    public static partial Regex Error();
+
+    [GeneratedRegex(@"^[A-Z]{3}-\d{4}$")]
+    public static partial Regex ProductCode();
+}
+```
+
+```text
+2026-12-21: disk full
+2026-12-22: timeout
+valid code: True, False
+```
+
+</Run>
+
+The regex generator turns each pattern into ordinary C# matching code at build time. Startup is faster, matching is as fast as a compiled regex, and a typo in the pattern becomes a build error instead of a crash.
+
+<Run title="3. JSON without reflection">
+
+```csharp
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+var save = new SaveGame("Ana", 12, [new Item("sword", 1), new Item("potion", 3)]);
+string json = JsonSerializer.Serialize(save, GameJson.Default.SaveGame);
+Console.WriteLine(json);
+
+SaveGame back = JsonSerializer.Deserialize(json, GameJson.Default.SaveGame)!;
+Console.WriteLine($"{back.Player} at level {back.Level} has {back.Items.Sum(i => i.Count)} items");
+
+record Item(string Name, int Count);
+record SaveGame(string Player, int Level, List<Item> Items);
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(SaveGame))]
+partial class GameJson : JsonSerializerContext;
+```
+
+```text
+{"player":"Ana","level":12,"items":[{"name":"sword","count":1},{"name":"potion","count":3}]}
+Ana at level 12 has 4 items
+```
+
+</Run>
+
+`GameJson` is almost empty in your source. The generator fills it with a hand-tuned serializer for `SaveGame` and everything it contains, which is what lets JSON work in Native AOT apps and in trimmed Unity or Blazor builds.
+
+<Run title="4. Reflection versus generated code" check="skip">
+
+```csharp
+using System.Diagnostics;
+using System.Reflection;
+
+var p = new Player { Name = "Ana", Level = 7, Health = 92.5 };
+Console.WriteLine(ReflectionToString(p));
+Console.WriteLine(p.ToString());
+
+const int N = 200_000;
+double Time(Func<string> f) { f(); var sw = Stopwatch.StartNew(); for (int i = 0; i < N; i++) f(); return sw.Elapsed.TotalMilliseconds; }
+double reflected = Time(() => ReflectionToString(p));
+double generated = Time(() => p.ToString());
+Console.WriteLine($"reflection is about {reflected / generated:0}x slower");
+
+static string ReflectionToString(object o) =>
+    $"{o.GetType().Name} {{ {string.Join(", ", o.GetType().GetProperties().Select(x => $"{x.Name} = {x.GetValue(o)}"))} }}";
+
+class Player
+{
+    public string Name { get; set; } = "";
+    public int Level { get; set; }
+    public double Health { get; set; }
+
+    // Exactly what the generator in the project below writes:
+    public override string ToString() => $"Player {{ Name = {Name}, Level = {Level}, Health = {Health} }}";
+}
+```
+
+```text
+Player { Name = Ana, Level = 7, Health = 92.5 }
+Player { Name = Ana, Level = 7, Health = 92.5 }
+reflection is about 5x slower
+```
+
+</Run>
+
+Same text, very different cost. The generated version is a single interpolated string; the reflective one looks up properties, boxes values and allocates arrays every time.
+
+<Run title="5. Looking at code the way Roslyn does">
+
+```csharp
+// Roslyn isn't available in the browser runner, so this program builds a tiny
+// syntax tree by hand to show the idea: code is a tree of typed nodes.
+var tree = new Node("CompilationUnit",
+    new Node("ClassDeclaration Player",
+        new Node("PropertyDeclaration string Name"),
+        new Node("MethodDeclaration void LevelUp",
+            new Node("Block",
+                new Node("ExpressionStatement",
+                    new Node("AssignmentExpression +=",
+                        new Node("IdentifierName Level"), new Node("NumericLiteral 1")))))));
+
+Print(tree, 0);
+Console.WriteLine($"methods found: {string.Join(", ", Descendants(tree).Where(n => n.Kind.StartsWith("MethodDeclaration")).Select(n => n.Kind.Split(' ')[^1]))}");
+
+static void Print(Node n, int depth)
+{
+    Console.WriteLine($"{new string(' ', depth * 2)}{n.Kind}");
+    foreach (var c in n.Children) Print(c, depth + 1);
+}
+
+static IEnumerable<Node> Descendants(Node n) => n.Children.SelectMany(c => Descendants(c).Prepend(c));
+
+record Node(string Kind, params Node[] Children);
+```
+
+```text
+CompilationUnit
+  ClassDeclaration Player
+    PropertyDeclaration string Name
+    MethodDeclaration void LevelUp
+      Block
+        ExpressionStatement
+          AssignmentExpression +=
+            IdentifierName Level
+            NumericLiteral 1
+methods found: LevelUp
+```
+
+</Run>
+
+A real analyzer does exactly this walk, with Roslyn's node types: `root.DescendantNodes().OfType<MethodDeclarationSyntax>()`. On your own computer, the Syntax Visualizer in Visual Studio (or sharplab.io in a browser) shows the real tree for any code you type.
+
+## <span class="sec-tag">The project</span>A generator that writes ToString
+
+This one needs two projects, so it runs on your own computer rather than in the browser. Every line below was built and run with the .NET 10 SDK. Mark a class `[AutoToString]` and make it `partial`; the generator writes a `ToString` listing its public properties.
+
+**1. The generator project** (`Gen/Gen.csproj`):
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+    <IsRoslynComponent>true</IsRoslynComponent>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.CodeAnalysis.Analyzers" Version="3.11.0" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
+```
+
+**2. The generator** (`Gen/AutoToStringGenerator.cs`):
+
+```csharp
+using System.Collections.Immutable;
+using System.Linq;
+using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace Gen;
+
+[Generator]
+public sealed class AutoToStringGenerator : IIncrementalGenerator
+{
+    private const string AttributeSource = """
+        namespace AutoToString
+        {
+            [System.AttributeUsage(System.AttributeTargets.Class)]
+            internal sealed class AutoToStringAttribute : System.Attribute { }
+        }
+        """;
+
+    public void Initialize(IncrementalGeneratorInitializationContext context)
+    {
+        // 1. Add the attribute itself to every project that uses the generator.
+        context.RegisterPostInitializationOutput(ctx => ctx.AddSource("AutoToStringAttribute.g.cs", AttributeSource));
+
+        // 2. Find classes marked [AutoToString], and pull out just the data we need.
+        var classes = context.SyntaxProvider.ForAttributeWithMetadataName(
+            "AutoToString.AutoToStringAttribute",
+            predicate: static (node, _) => node is ClassDeclarationSyntax,
+            transform: static (ctx, _) =>
+            {
+                var type = (INamedTypeSymbol)ctx.TargetSymbol;
+                var props = type.GetMembers().OfType<IPropertySymbol>()
+                    .Where(p => p.DeclaredAccessibility == Accessibility.Public && !p.IsStatic && p.GetMethod is not null)
+                    .Select(p => p.Name)
+                    .ToImmutableArray();
+                string? ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
+                return new Model(ns, type.Name, new EquatableArray(props));
+            });
+
+        // 3. For each one, write a partial class with a ToString override.
+        context.RegisterSourceOutput(classes, static (ctx, m) =>
+        {
+            var sb = new StringBuilder();
+            if (m.Namespace is not null) sb.Append("namespace ").Append(m.Namespace).AppendLine(";");
+            sb.Append("partial class ").AppendLine(m.Name).AppendLine("{");
+            sb.Append("    public override string ToString() => $\"").Append(m.Name).Append(" {{ ");
+            sb.Append(string.Join(", ", m.Properties.Items.Select(p => $"{p} = {{{p}}}")));
+            sb.AppendLine(" }}\";").AppendLine("}");
+            ctx.AddSource($"{m.Name}.ToString.g.cs", sb.ToString());
+        });
+    }
+
+    private sealed record Model(string? Namespace, string Name, EquatableArray Properties);
+
+    // ImmutableArray compares by reference; incremental caching needs value equality.
+    private readonly struct EquatableArray(ImmutableArray<string> items) : System.IEquatable<EquatableArray>
+    {
+        public ImmutableArray<string> Items { get; } = items;
+        public bool Equals(EquatableArray other) => Items.SequenceEqual(other.Items);
+        public override bool Equals(object? obj) => obj is EquatableArray o && Equals(o);
+        public override int GetHashCode() => Items.Aggregate(17, (h, s) => h * 31 + s.GetHashCode());
+    }
+}
+```
+
+Plus one tiny file, because `netstandard2.0` predates records (`Gen/IsExternalInit.cs`):
+
+```csharp
+namespace System.Runtime.CompilerServices { internal static class IsExternalInit { } }
+```
+
+**3. A project that uses it** (`App/App.csproj` and `App/Program.cs`):
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Gen\Gen.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+</Project>
+```
+
+```csharp
+using AutoToString;
+
+var p = new Player { Name = "Ana", Level = 7, Health = 92.5 };
+Console.WriteLine(p);
+Console.WriteLine(new Shop.Item { Sku = "TEA-1", Price = 3.5m });
+
+[AutoToString]
+partial class Player
+{
+    public string Name { get; set; } = "";
+    public int Level { get; set; }
+    public double Health { get; set; }
+    private readonly string password = "hunter2";   // private: left out
+    public bool HasPassword => password.Length > 0;
+}
+
+namespace Shop
+{
+    [AutoToString]
+    partial class Item
+    {
+        public string Sku { get; set; } = "";
+        public decimal Price { get; set; }
+    }
+}
+```
+
+`cd App && dotnet run` prints:
+
+```text
+Player { Name = Ana, Level = 7, Health = 92.5, HasPassword = True }
+Item { Sku = TEA-1, Price = 3.5 }
+```
+
+and `obj/Debug/net10.0/generated/Gen/Gen.AutoToStringGenerator/Player.ToString.g.cs` holds what the generator wrote:
+
+```csharp
+partial class Player
+{
+    public override string ToString() => $"Player {{ Name = {Name}, Level = {Level}, Health = {Health}, HasPassword = {HasPassword} }}";
+}
+```
+
+**4. An analyzer in the same project** (`Gen/AsyncVoidAnalyzer.cs`) that warns about `async void` methods that aren't event handlers (Advanced 8 explains why):
+
+```csharp
+using System.Collections.Immutable;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
+
+namespace Gen;
+
+[DiagnosticAnalyzer(LanguageNames.CSharp)]
+public sealed class AsyncVoidAnalyzer : DiagnosticAnalyzer
+{
+    public static readonly DiagnosticDescriptor Rule = new(
+        id: "KOC001",
+        title: "Avoid async void",
+        messageFormat: "'{0}' is async void; return Task unless it is an event handler",
+        category: "Reliability",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => [Rule];
+
+    public override void Initialize(AnalysisContext context)
+    {
+        context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.None);
+        context.EnableConcurrentExecution();
+        context.RegisterSymbolAction(ctx =>
+        {
+            var method = (IMethodSymbol)ctx.Symbol;
+            bool looksLikeHandler = method.Parameters.Length == 2
+                && method.Parameters[1].Type.Name.EndsWith("EventArgs");
+            if (method.IsAsync && method.ReturnsVoid && !looksLikeHandler)
+                ctx.ReportDiagnostic(Diagnostic.Create(Rule, method.Locations[0], method.Name));
+        }, SymbolKind.Method);
+    }
+}
+```
+
+Add `static class Jobs { public static async void SaveAll() => await Task.Delay(1); }` to the app and `dotnet build` reports:
+
+```text
+Program.cs(29,30): warning KOC001: 'SaveAll' is async void; return Task unless it is an event handler
+```
+
+The editor shows the same warning as a squiggle while you type. An event handler `(object? sender, EventArgs e)` is left alone.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Can a source generator change the code you wrote?", o:["Yes, any file","No, it can only add new source files","Only comments","Only in Release builds"], a:1, w:"That's why generated code relies on partial classes, methods and properties."},
+{q:"What's the difference between a syntax tree and the semantic model?", o:["None","Syntax is the text's structure; the semantic model knows what names mean: types, symbols, members","The semantic model is faster","Syntax trees include IL"], a:1, w:"Filter on cheap syntax first, then ask the semantic model about the few nodes that matter."},
+{q:"Why must an incremental generator's models have value equality?", o:["For thread safety","So Roslyn can tell nothing changed and reuse cached output","It's a style rule","To make them serializable"], a:1, w:"Without it every stage re-runs on every edit, which slows down the IDE."},
+{q:"Which framework target do generators and analyzers use?", o:["net10.0","netstandard2.0","net48","Any"], a:1, w:"The compiler loads them on many hosts, so they target netstandard2.0."},
+{q:"Why does [GeneratedRegex] beat new Regex(pattern) at startup?", o:["It caches results","The regex is turned into C# at build time, so nothing is parsed or compiled at run time","It runs on the GPU","It doesn't"], a:1, w:"Work moves from every run of the app to the one build."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Use the JSON generator for a list
+
+Add `List<SaveGame>` to the JSON context from program 3 so a whole save-slot list can be written and read without reflection. Pretty-print it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="JSON list">
+
+```csharp
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+List<SaveGame> slots = [new("Ana", 12), new("Ben", 3)];
+string json = JsonSerializer.Serialize(slots, GameJson.Default.ListSaveGame);
+Console.WriteLine(json);
+Console.WriteLine(JsonSerializer.Deserialize(json, GameJson.Default.ListSaveGame)!.Count);
+
+record SaveGame(string Player, int Level);
+
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(List<SaveGame>))]
+partial class GameJson : JsonSerializerContext;
+```
+
+```text
+[
+  {
+    "Player": "Ana",
+    "Level": 12
+  },
+  {
+    "Player": "Ben",
+    "Level": 3
+  }
+]
+2
+```
+
+</Run>
+
+The generator names the property after the type: `List<SaveGame>` becomes `ListSaveGame`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Extend the generator
+
+Change the generator so a property marked with a `[Hidden]` attribute (which the generator also adds) is left out of `ToString`. Which two places change?
+
+<details>
+<summary>Show a solution</summary>
+
+1. Add the attribute to `AttributeSource`:
+
+```csharp
+[System.AttributeUsage(System.AttributeTargets.Property)]
+internal sealed class HiddenAttribute : System.Attribute { }
+```
+
+2. Filter it out in the transform:
+
+```csharp
+.Where(p => p.DeclaredAccessibility == Accessibility.Public && !p.IsStatic && p.GetMethod is not null
+            && !p.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "AutoToString.HiddenAttribute"))
+```
+
+Mark `HasPassword` with `[Hidden]` and the generated `ToString` no longer mentions it. Nothing else changes, and the model stays a list of strings, so caching still works.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Generator, analyzer or neither?
+
+Which tool fits each job? (a) Warn when someone calls `DateTime.Now` in a library. (b) Map database rows to objects without reflection. (c) Format a date nicely in one report. (d) Forbid public fields in your team's code.
+
+<details>
+<summary>Show the answer</summary>
+
+- (a) Analyzer: it only reports; a code fix could offer `TimeProvider` instead.
+- (b) Generator: it writes the mapping code at build time. (Dapper.AOT does exactly this.)
+- (c) Neither: just write the code. Generators and analyzers pay off for patterns repeated across a codebase.
+- (d) Analyzer, or simply an existing rule: many style rules already exist in the .NET analyzers and can be raised to errors in `.editorconfig`.
+
+</details>
+</div>

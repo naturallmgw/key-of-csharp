@@ -1,0 +1,565 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Attributes and reflection"
+track: a
+module: a11
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Attributes let you attach information to code: this method is a test, this property is required, this field maps to that JSON name. Reflection lets a program read that information, and everything else about its own types, while it runs. Together they power test frameworks, serializers and dependency injection. You'll write attributes, inspect types, call members dynamically, see what reflection costs, and build a mini test runner."
+next:
+  href: lessons/source-generators/
+  label: "Next: Source generators and analyzers"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Code that reads code
+
+<Fig name="a11-reflection" wide caption="The compiler stores a full description of every type in the assembly: its methods, properties, fields and attributes. Reflection reads that description at run time, and can even call what it finds." />
+
+Three ideas carry this lesson:
+
+1. **Attributes are data, not behaviour.** `[Test]` does nothing by itself. It's a label stored in the compiled assembly, waiting for something to look for it.
+2. **Reflection is how code looks.** `typeof(T)`, `obj.GetType()`, `GetMethods()`, `GetCustomAttribute<T>()` let a program discover types and members it didn't know about when it was compiled.
+3. **Reflection is powerful and slow-ish.** Looking things up by name costs far more than a normal call, and it breaks when code is trimmed. Use it at startup or in tools, cache what you find, and prefer source generators (Advanced 12) for hot paths.
+
+## <span class="sec-tag">The theory</span>Attributes and the reflection API
+
+### Using built-in attributes
+
+```csharp
+[Obsolete("Use SaveAsync instead")]          // the compiler warns callers
+public void Save() { }
+
+[JsonPropertyName("full_name")]                // System.Text.Json reads this
+public string Name { get; set; } = "";
+
+[Flags] enum Access { Read = 1, Write = 2 }    // changes ToString of combined values
+```
+
+### Writing your own
+
+```csharp
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
+public sealed class TestAttribute : Attribute
+{
+    public string? Skip { get; init; }        // [Test(Skip = "slow")]
+}
+```
+
+An attribute is a class deriving from `Attribute`, conventionally named `SomethingAttribute`; you can leave off the suffix when applying it. Arguments must be compile-time constants: numbers, strings, `typeof(...)`, enums, and arrays of those.
+
+### The reflection API in one table
+
+| You have | You get | With |
+|---|---|---|
+| a type name in code | `Type` | `typeof(Player)` |
+| an object | its runtime `Type` | `obj.GetType()` |
+| a `Type` | members | `GetProperties()`, `GetMethods()`, `GetFields()`, `GetConstructors()` |
+| a member | its attributes | `member.GetCustomAttribute<T>()` |
+| a `PropertyInfo` | a value | `prop.GetValue(obj)`, `prop.SetValue(obj, v)` |
+| a `MethodInfo` | a call | `method.Invoke(obj, args)` |
+| a `Type` | a new object | `Activator.CreateInstance(type)` |
+
+`BindingFlags` choose which members: `Public | NonPublic | Instance | Static | DeclaredOnly`. Yes, reflection can read private members; that's a reason to be careful with it, not a feature to lean on.
+
+### Costs and trimming
+
+A reflective `Invoke` is around 10 to 100 times slower than a direct call (much better than it used to be). Lookups by name allocate. Apps published with trimming or Native AOT remove code that seems unused, and reflection can't be analysed, so it may find nothing at run time. Mark such code with `[DynamicallyAccessedMembers]`, or use a source generator.
+
+<Callout kind="core">
+Every .NET assembly contains <em>metadata tables</em>: TypeDef, MethodDef, Field, Property, CustomAttribute and more, each a compact table of rows pointing into string and blob heaps. Reflection reads these tables; an attribute is just a row in the CustomAttribute table holding the constructor to call and the encoded constant arguments, and the attribute object is only created when you ask for it with <code>GetCustomAttribute</code>. Each <code>Type</code> object you see is backed by the runtime's internal <em>MethodTable</em>, which Core 7 opens up.
+</Callout>
+
+## <span class="sec-tag">The code</span>Reflection at work
+
+<Run title="1. Looking at a type">
+
+```csharp
+using System.Reflection;
+
+Type t = typeof(Player);
+Console.WriteLine($"{t.Name} in namespace '{t.Namespace ?? "(none)"}', base {t.BaseType?.Name}");
+
+foreach (var p in t.GetProperties())
+    Console.WriteLine($"  property {p.PropertyType.Name} {p.Name} (can write: {p.CanWrite})");
+
+foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+    if (!m.IsSpecialName)
+        Console.WriteLine($"  method {m.ReturnType.Name} {m.Name}({string.Join(", ", m.GetParameters().Select(x => $"{x.ParameterType.Name} {x.Name}"))})");
+
+var hidden = t.GetField("secret", BindingFlags.NonPublic | BindingFlags.Instance);
+Console.WriteLine($"private field found: {hidden?.Name}, type {hidden?.FieldType.Name}");
+
+object obj = new Player("Ana", 3);
+Console.WriteLine($"GetType on an object: {obj.GetType() == t}");
+
+class Player(string name, int level)
+{
+    private readonly int secret = 42;
+    public string Name { get; } = name;
+    public int Level { get; set; } = level;
+    public void LevelUp(int by) => Level += by;
+    public override string ToString() => $"{Name} L{Level} ({secret})";
+}
+```
+
+```text
+Player in namespace '(none)', base Object
+  property String Name (can write: False)
+  property Int32 Level (can write: True)
+  method Void LevelUp(Int32 by)
+  method String ToString()
+private field found: secret, type Int32
+GetType on an object: True
+```
+
+</Run>
+
+<Run title="2. Reading and writing values dynamically">
+
+```csharp
+using System.Reflection;
+
+var settings = new Settings();
+var input = new Dictionary<string, string> { ["Volume"] = "80", ["PlayerName"] = "Ana", ["Fullscreen"] = "true", ["Unknown"] = "x" };
+
+foreach (var (key, text) in input)
+{
+    PropertyInfo? prop = typeof(Settings).GetProperty(key);
+    if (prop is null) { Console.WriteLine($"no setting called {key}"); continue; }
+    object value = Convert.ChangeType(text, prop.PropertyType, System.Globalization.CultureInfo.InvariantCulture);
+    prop.SetValue(settings, value);
+}
+
+foreach (var prop in typeof(Settings).GetProperties())
+    Console.WriteLine($"{prop.Name} = {prop.GetValue(settings)}");
+
+class Settings
+{
+    public int Volume { get; set; } = 50;
+    public string PlayerName { get; set; } = "Player";
+    public bool Fullscreen { get; set; }
+}
+```
+
+```text
+no setting called Unknown
+Volume = 80
+PlayerName = Ana
+Fullscreen = True
+```
+
+</Run>
+
+That loop is the core of every settings loader and data binder: match names to properties, convert the text, set the value, all without knowing the class in advance.
+
+<Run title="3. Writing and reading your own attributes">
+
+```csharp
+using System.Reflection;
+
+var form = new SignUp { Name = "", Email = "ana@example", Age = 12 };
+foreach (var error in Validator.Validate(form)) Console.WriteLine(error);
+
+var good = new SignUp { Name = "Ana", Email = "ana@example.org", Age = 30 };
+Console.WriteLine($"good form errors: {Validator.Validate(good).Count()}");
+
+class SignUp
+{
+    [Required] public string Name { get; set; } = "";
+    [Required, Pattern(@"^[^@\s]+@[^@\s]+\.[^@\s]+$")] public string Email { get; set; } = "";
+    [Range(13, 120)] public int Age { get; set; }
+}
+
+[AttributeUsage(AttributeTargets.Property)] sealed class RequiredAttribute : Attribute;
+[AttributeUsage(AttributeTargets.Property)] sealed class RangeAttribute(int min, int max) : Attribute
+{
+    public int Min { get; } = min;
+    public int Max { get; } = max;
+}
+[AttributeUsage(AttributeTargets.Property)] sealed class PatternAttribute(string regex) : Attribute
+{
+    public string Regex { get; } = regex;
+}
+
+static class Validator
+{
+    public static IEnumerable<string> Validate(object target)
+    {
+        foreach (var p in target.GetType().GetProperties())
+        {
+            object? value = p.GetValue(target);
+            if (p.GetCustomAttribute<RequiredAttribute>() is not null && string.IsNullOrWhiteSpace(value as string))
+                yield return $"{p.Name} is required";
+            if (p.GetCustomAttribute<RangeAttribute>() is { } r && value is int n && (n < r.Min || n > r.Max))
+                yield return $"{p.Name} must be between {r.Min} and {r.Max}";
+            if (p.GetCustomAttribute<PatternAttribute>() is { } pat && value is string s && s.Length > 0
+                && !System.Text.RegularExpressions.Regex.IsMatch(s, pat.Regex))
+                yield return $"{p.Name} doesn't look right";
+        }
+    }
+}
+```
+
+```text
+Name is required
+Email doesn't look right
+Age must be between 13 and 120
+good form errors: 0
+```
+
+</Run>
+
+ASP.NET Core's model validation works exactly like this, with `[Required]`, `[Range]` and `[RegularExpression]` from `System.ComponentModel.DataAnnotations`.
+
+<Run title="4. Built-in attributes the compiler understands">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+Log("starting");
+Access a = Access.Read | Access.Write;
+Console.WriteLine(a);                            // [Flags] makes this readable
+Console.WriteLine(Check(2 + 2 == 5));
+
+static void Log(string message, [CallerMemberName] string caller = "") =>
+    Console.WriteLine($"{message} (from {caller})");
+
+static string Check(bool condition, [CallerArgumentExpression(nameof(condition))] string expr = "") =>
+    condition ? "ok" : $"failed: {expr}";
+
+[Flags] enum Access { None = 0, Read = 1, Write = 2, Delete = 4 }
+```
+
+```text
+starting (from <Main>$)
+Read, Write
+failed: 2 + 2 == 5
+```
+
+</Run>
+
+The caller-info attributes (`CallerMemberName`, `CallerFilePath`, `CallerLineNumber`, `CallerArgumentExpression`) are filled in by the compiler at each call site, so they cost nothing at run time. `<Main>$` is the name the compiler gives the method that holds top-level statements. `[Obsolete]`, `[Conditional("DEBUG")]` and `[MethodImpl(MethodImplOptions.AggressiveInlining)]` are other attributes the compiler or JIT acts on.
+
+<Run title="5. Creating objects and calling methods by name">
+
+```csharp
+using System.Reflection;
+
+string[] commands = ["Greet Ana", "Add 3 4", "Shout hello", "Nope"];
+var target = Activator.CreateInstance(typeof(Commands))!;
+
+foreach (var line in commands)
+{
+    var parts = line.Split(' ');
+    MethodInfo? method = typeof(Commands).GetMethod(parts[0]);
+    if (method is null) { Console.WriteLine($"unknown command {parts[0]}"); continue; }
+
+    var parameters = method.GetParameters();
+    object?[] callArgs = parameters.Select((p, i) => Convert.ChangeType(parts[i + 1], p.ParameterType)).ToArray();
+    Console.WriteLine(method.Invoke(target, callArgs));
+}
+
+class Commands
+{
+    public string Greet(string name) => $"Hello, {name}";
+    public int Add(int a, int b) => a + b;
+    public string Shout(string text) => text.ToUpper() + "!";
+}
+```
+
+```text
+Hello, Ana
+7
+HELLO!
+unknown command Nope
+```
+
+</Run>
+
+<Run title="6. What reflection costs" check="skip">
+
+```csharp
+using System.Diagnostics;
+using System.Reflection;
+
+var calc = new Calc();
+MethodInfo method = typeof(Calc).GetMethod(nameof(Calc.Square))!;
+var fast = method.CreateDelegate<Func<int, int>>(calc);       // look up once, call like a delegate
+const int N = 2_000_000;
+long sum = 0;
+
+double Time(Action a) { a(); var sw = Stopwatch.StartNew(); a(); return sw.Elapsed.TotalMilliseconds; }
+
+double direct = Time(() => { for (int i = 0; i < N; i++) sum += calc.Square(i); });
+double invoke = Time(() => { for (int i = 0; i < N; i++) sum += (int)method.Invoke(calc, [i])!; });
+double lookupEveryTime = Time(() => { for (int i = 0; i < N / 100; i++) sum += (int)typeof(Calc).GetMethod("Square")!.Invoke(calc, [i])!; }) * 100;
+double viaDelegate = Time(() => { for (int i = 0; i < N; i++) sum += fast(i); });
+
+Console.WriteLine($"direct call          1.0x");
+Console.WriteLine($"cached delegate     {viaDelegate / direct,4:0.0}x");
+Console.WriteLine($"MethodInfo.Invoke   {invoke / direct,4:0}x");
+Console.WriteLine($"look up every call  {lookupEveryTime / direct,4:0}x");
+
+class Calc { public int Square(int x) => x * x; }
+```
+
+```text
+direct call          1.0x
+cached delegate      1.1x
+MethodInfo.Invoke     21x
+look up every call    36x
+```
+
+</Run>
+
+The lesson: if you must use reflection on a hot path, look the member up once and turn it into a delegate with `CreateDelegate`. Then each call costs about as much as any delegate call.
+
+## <span class="sec-tag">The project</span>A mini test runner
+
+The heart of xUnit and NUnit, in sixty lines: find every class with `[Test]` methods, create an instance for each test (so tests don't share state), run it, catch failures, honour `Skip`, and report.
+
+<Run title="7. Test runner">
+
+```csharp
+using System.Diagnostics;
+using System.Reflection;
+
+var results = TestRunner.RunAll(Assembly.GetExecutingAssembly());
+foreach (var r in results) Console.WriteLine($"{r.Outcome,-7} {r.Name}{(r.Message is null ? "" : $"  -- {r.Message}")}");
+Console.WriteLine($"{results.Count(r => r.Outcome == "PASS")} passed, {results.Count(r => r.Outcome == "FAIL")} failed, {results.Count(r => r.Outcome == "SKIP")} skipped");
+
+[AttributeUsage(AttributeTargets.Method)]
+sealed class TestAttribute : Attribute { public string? Skip { get; init; } }
+
+static class Assert
+{
+    public static void Equal<T>(T expected, T actual)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+            throw new AssertFailed($"expected {expected}, got {actual}");
+    }
+    public static void Throws<E>(Action action) where E : Exception
+    {
+        try { action(); }
+        catch (E) { return; }
+        throw new AssertFailed($"expected {typeof(E).Name}");
+    }
+}
+sealed class AssertFailed(string message) : Exception(message);
+
+record Result(string Name, string Outcome, string? Message);
+
+static class TestRunner
+{
+    public static List<Result> RunAll(Assembly assembly)
+    {
+        var results = new List<Result>();
+        var tests = from type in assembly.GetTypes()
+                    from method in type.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                    let attr = method.GetCustomAttribute<TestAttribute>()
+                    where attr is not null
+                    orderby type.Name, method.Name
+                    select (type, method, attr);
+
+        foreach (var (type, method, attr) in tests)
+        {
+            string name = $"{type.Name}.{method.Name}";
+            if (attr.Skip is not null) { results.Add(new(name, "SKIP", attr.Skip)); continue; }
+            try
+            {
+                object instance = Activator.CreateInstance(type)!;      // fresh object per test
+                method.Invoke(instance, null);
+                results.Add(new(name, "PASS", null));
+            }
+            catch (TargetInvocationException e)                          // Invoke wraps the real exception
+            {
+                var inner = e.InnerException!;
+                results.Add(new(name, "FAIL", inner is AssertFailed ? inner.Message : $"{inner.GetType().Name}: {inner.Message}"));
+            }
+        }
+        return results;
+    }
+}
+
+// ---- the code under test, and its tests ----
+class Inventory
+{
+    private readonly Dictionary<string, int> items = new();
+    public void Add(string item, int qty)
+    {
+        if (qty <= 0) throw new ArgumentOutOfRangeException(nameof(qty));
+        items[item] = items.GetValueOrDefault(item) + qty;
+    }
+    public int Count(string item) => items.GetValueOrDefault(item);
+    public int Total => items.Values.Sum();
+}
+
+class InventoryTests
+{
+    private readonly Inventory inv = new();
+
+    [Test] public void AddsNewItem() { inv.Add("apple", 3); Assert.Equal(3, inv.Count("apple")); }
+    [Test] public void AddsToExisting() { inv.Add("apple", 3); inv.Add("apple", 2); Assert.Equal(5, inv.Count("apple")); }
+    [Test] public void RejectsZero() => Assert.Throws<ArgumentOutOfRangeException>(() => inv.Add("pear", 0));
+    [Test] public void TotalCountsEverything() { inv.Add("a", 1); inv.Add("b", 2); Assert.Equal(4, inv.Total); }
+    [Test] public void MissingItemCrashes() { var nothing = (string?)null; Assert.Equal(0, nothing!.Length); }
+    [Test(Skip = "needs a real database")] public void SavesToDatabase() { }
+    public void NotATest() => throw new Exception("should never run");
+}
+```
+
+```text
+PASS    InventoryTests.AddsNewItem
+PASS    InventoryTests.AddsToExisting
+FAIL    InventoryTests.MissingItemCrashes  -- NullReferenceException: Object reference not set to an instance of an object.
+PASS    InventoryTests.RejectsZero
+SKIP    InventoryTests.SavesToDatabase  -- needs a real database
+FAIL    InventoryTests.TotalCountsEverything  -- expected 4, got 3
+3 passed, 2 failed, 1 skipped
+```
+
+</Run>
+
+`TotalCountsEverything` fails on purpose (1 + 2 is 3, not 4), and `MissingItemCrashes` shows an unexpected exception reported as a failure rather than crashing the runner. Notice that tests in the same class don't interfere: each got a fresh `Inventory`. Advanced 14 uses the real xUnit, which does the same thing, plus much more.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does putting [Test] on a method do by itself?", o:["Runs the method","Nothing: it stores data that some other code can look for","Makes the method public","Adds it to a test list automatically"], a:1, w:"Attributes are metadata. A test runner uses reflection to find and act on them."},
+{q:"What's the difference between typeof(Player) and obj.GetType()?", o:["None","typeof uses the compile-time type name; GetType returns the object's actual runtime type","GetType is faster","typeof only works for structs"], a:1, w:"For a variable of type Animal holding a Dog, GetType() returns Dog."},
+{q:"Why does MethodInfo.Invoke wrap exceptions in TargetInvocationException?", o:["To slow it down","So you can tell an exception from inside the method apart from one in the reflection call itself","It doesn't","For security"], a:1, w:"The real exception is in InnerException."},
+{q:"You need to call a method found by reflection millions of times. What helps most?", o:["Call GetMethod each time","Cache the MethodInfo and turn it into a delegate with CreateDelegate","Use dynamic","Nothing helps"], a:1, w:"After CreateDelegate, each call costs about the same as a normal delegate call."},
+{q:"Why can reflection break in trimmed or Native AOT apps?", o:["Reflection is disabled","The trimmer removes members it can't see being used, and reflection use can't be analysed","AOT doesn't support attributes","It can't"], a:1, w:"Annotate with DynamicallyAccessedMembers or use source generators."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Object dumper
+
+Write `Dump(object o)` that prints every public property and its value, indenting nested objects (but not strings), and printing lists item by item.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Object dumper">
+
+```csharp
+var order = new Order(7, new Customer("Ana", "Dhaka"), [new Line("tea", 2), new Line("cake", 1)]);
+Dump(order, 0);
+
+static void Dump(object? o, int depth)
+{
+    string pad = new(' ', depth * 2);
+    if (o is null || o is string || o.GetType().IsPrimitive) { Console.WriteLine($"{pad}{o ?? "null"}"); return; }
+    foreach (var p in o.GetType().GetProperties())
+    {
+        object? value = p.GetValue(o);
+        if (value is System.Collections.IEnumerable list and not string)
+        {
+            Console.WriteLine($"{pad}{p.Name}:");
+            foreach (var item in list) Dump(item, depth + 1);
+        }
+        else if (value is null || value is string || value.GetType().IsPrimitive)
+            Console.WriteLine($"{pad}{p.Name}: {value ?? "null"}");
+        else
+        {
+            Console.WriteLine($"{pad}{p.Name}:");
+            Dump(value, depth + 1);
+        }
+    }
+}
+
+record Customer(string Name, string City);
+record Line(string Item, int Qty);
+record Order(int Id, Customer Customer, List<Line> Lines);
+```
+
+```text
+Id: 7
+Customer:
+  Name: Ana
+  City: Dhaka
+Lines:
+  Item: tea
+  Qty: 2
+  Item: cake
+  Qty: 1
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Command registry
+
+Mark methods with `[Command("name")]`, build a dictionary from name to method at startup with reflection, and dispatch a few command lines through it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Command registry">
+
+```csharp
+using System.Reflection;
+
+var registry = typeof(Shell).GetMethods(BindingFlags.Public | BindingFlags.Static)
+    .Select(m => (m, attr: m.GetCustomAttribute<CommandAttribute>()))
+    .Where(x => x.attr is not null)
+    .ToDictionary(x => x.attr!.Name, x => x.m.CreateDelegate<Func<string, string>>());
+
+foreach (var line in new[] { "up hello", "rev stressed", "len banana", "zap x" })
+{
+    var (name, arg) = (line[..line.IndexOf(' ')], line[(line.IndexOf(' ') + 1)..]);
+    Console.WriteLine(registry.TryGetValue(name, out var run) ? run(arg) : $"unknown: {name}");
+}
+
+[AttributeUsage(AttributeTargets.Method)]
+sealed class CommandAttribute(string name) : Attribute { public string Name { get; } = name; }
+
+static class Shell
+{
+    [Command("up")] public static string Upper(string s) => s.ToUpperInvariant();
+    [Command("rev")] public static string Reverse(string s) => new(s.Reverse().ToArray());
+    [Command("len")] public static string Length(string s) => s.Length.ToString();
+}
+```
+
+```text
+HELLO
+desserts
+6
+unknown: zap
+```
+
+</Run>
+
+Reflection runs once, at startup; every command after that is an ordinary delegate call.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Private on purpose
+
+A teammate uses reflection to set a private field of a library class to work around a bug. Give two problems with that and a better option.
+
+<details>
+<summary>Show the answer</summary>
+
+- The library may rename or remove the private field in any update, and nothing warns you: the code compiles, then fails at run time (or silently does nothing).
+- Private fields guard invariants. Changing one behind the class's back can leave the object in a state its own methods don't expect.
+- It breaks under trimming and Native AOT.
+
+Better: report the bug upstream, wrap the class in your own type that works around the behaviour through its public API, or (if it's open source) contribute a fix and pin a patched version until it ships.
+
+</details>
+</div>

@@ -1,0 +1,641 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Testing"
+track: a
+module: a14
+meta: about 55 minutes · 4 programs plus a full xUnit project · 5-question quiz · 3 exercises
+lede: "Tests are small programs that check your program, so you can change code without fear. You'll learn the Arrange-Act-Assert shape, xUnit facts and theories, how to design code so it can be tested, fakes for time and for services, testing async code, and what code coverage does and doesn't tell you. The project is a complete, passing test suite for the bank account from Types 1."
+next:
+  href: lessons/value-reference/
+  label: "Next: Value types, reference types and boxing"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Arrange, act, assert
+
+<Fig name="a14-testing" wide caption="Every test sets something up, does one thing, and checks the result. A test runner finds the tests, runs each one on its own, and reports which passed." />
+
+Three ideas carry this lesson:
+
+1. **A test pins down one behaviour.** "Withdrawing more than the balance throws and leaves the balance alone." When it fails, its name tells you what broke.
+2. **Testable code takes its dependencies in.** Code that reads the clock, the network or a database directly can't be tested reliably. Code that receives a `TimeProvider` or an `IExchangeRates` can be handed a fake.
+3. **Tests are for confidence, not coverage numbers.** A suite earns its keep when you can refactor on a Friday afternoon and trust a green result.
+
+## <span class="sec-tag">The theory</span>xUnit and good tests
+
+### Facts and theories
+
+```csharp
+public class BankAccountTests
+{
+    [Fact]                                           // one test
+    public void Deposit_AddsToBalance()
+    {
+        var account = new BankAccount("Ana");        // Arrange
+        account.Deposit(100m);                       // Act
+        Assert.Equal(100m, account.Balance);         // Assert
+    }
+
+    [Theory]                                         // the same test, once per data row
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Deposit_NonPositive_IsRejected(decimal amount) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BankAccount("Ana").Deposit(amount));
+}
+```
+
+xUnit creates a **new instance of the test class for every test**, so fields set up in the constructor are fresh each time and tests can't leak state into each other. Put shared setup in the constructor, and cleanup in `Dispose` (or `IAsyncLifetime` for async).
+
+Useful asserts: `Equal`, `NotEqual`, `True`, `False`, `Null`, `NotNull`, `Empty`, `Contains`, `Throws<T>`, `ThrowsAsync<T>`, `InRange`, `Equivalent` (compares object graphs).
+
+### What makes a good test
+
+- **Fast**: milliseconds. Slow tests stop being run.
+- **Independent**: any order, any subset, in parallel.
+- **Repeatable**: same result every run. No real clock, no real network, no shared files, no unseeded randomness.
+- **One reason to fail**: one behaviour per test, named `Method_Situation_Expectation`.
+
+### Fakes, stubs and mocks
+
+A *fake* is a simple working stand-in (an in-memory repository, a clock the test controls). A *stub* returns canned answers. A *mock* also records how it was called so the test can check the interaction. You can hand-write all three in a few lines, as below; libraries like NSubstitute or Moq generate them for interfaces.
+
+.NET's `TimeProvider` exists precisely so that code depending on "now" can be tested: production passes `TimeProvider.System`, tests pass a fake (or `FakeTimeProvider` from `Microsoft.Extensions.TimeProvider.Testing`).
+
+### Async tests
+
+Test methods can be `async Task`. Await the code under test; use `Assert.ThrowsAsync<T>`. Never use `async void` tests: the runner can't wait for them.
+
+### Coverage
+
+`dotnet test --collect:"XPlat Code Coverage"` reports which lines and branches ran during tests. Low coverage tells you something is untested; high coverage doesn't tell you the tests check anything useful. A test with no asserts "covers" everything it calls.
+
+<Callout kind="core">
+A test runner is the reflection program you wrote in Advanced 11, industrialised. The <code>dotnet test</code> command builds the test project, starts a test host process, and the xUnit adapter discovers <code>[Fact]</code> and <code>[Theory]</code> methods through reflection over the compiled assembly's metadata. Test classes in different <em>collections</em> (by default, different classes) run in parallel on the thread pool, tests within one class run one after another. Coverage tools work by <em>instrumenting</em> the IL: inserting a counter increment at every line and branch before the code runs, then reading the counters afterwards.
+</Callout>
+
+## <span class="sec-tag">The code</span>Testable code, in the browser
+
+xUnit needs a test project, so the full suite is in the project section. These programs show the ideas that make code testable, and run anywhere.
+
+<Run title="1. Asserts that explain themselves">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+var results = new List<string>();
+Check(() => Is.Equal(4, 2 + 2));
+Check(() => Is.True("hello".StartsWith('h')));
+Check(() => Is.Equal("ANA", "ana".ToUpper()));
+Check(() => Is.True(new[] { 1, 2, 3 }.Contains(5)));
+Check(() => Is.Equal(0.3, 0.1 + 0.2));
+foreach (var r in results) Console.WriteLine(r);
+
+void Check(Action test, [CallerArgumentExpression(nameof(test))] string name = "")
+{
+    try { test(); results.Add($"PASS  {name[6..]}"); }
+    catch (Exception e) { results.Add($"FAIL  {name[6..]}\n      {e.Message}"); }
+}
+
+static class Is
+{
+    public static void Equal<T>(T expected, T actual)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+            throw new Exception($"expected {expected}, but got {actual}");
+    }
+    public static void True(bool condition, [CallerArgumentExpression(nameof(condition))] string expr = "")
+    {
+        if (!condition) throw new Exception($"expected true: {expr}");
+    }
+}
+```
+
+```text
+PASS  Is.Equal(4, 2 + 2)
+PASS  Is.True("hello".StartsWith('h'))
+PASS  Is.Equal("ANA", "ana".ToUpper())
+FAIL  Is.True(new[] { 1, 2, 3 }.Contains(5))
+      expected true: new[] { 1, 2, 3 }.Contains(5)
+FAIL  Is.Equal(0.3, 0.1 + 0.2)
+      expected 0.3, but got 0.30000000000000004
+```
+
+</Run>
+
+The last one fails because `0.1 + 0.2` is `0.30000000000000004` in binary floating point (Basics 2). For doubles, compare with a tolerance; xUnit's `Assert.Equal(expected, actual, precision)` does that.
+
+<Run title="2. Injecting the clock">
+
+```csharp
+var clock = new FakeClock(new DateTimeOffset(2026, 1, 1, 9, 0, 0, TimeSpan.Zero));
+var coupon = new Coupon("NEWYEAR", validFor: TimeSpan.FromDays(7), clock);
+
+Console.WriteLine($"day 0: {coupon.IsValid}");
+clock.Advance(TimeSpan.FromDays(6.9));
+Console.WriteLine($"day 6.9: {coupon.IsValid}");
+clock.Advance(TimeSpan.FromDays(0.2));
+Console.WriteLine($"day 7.1: {coupon.IsValid}");
+
+var real = new Coupon("REAL", TimeSpan.FromDays(7), TimeProvider.System);
+Console.WriteLine($"with the real clock: {real.IsValid}");
+
+sealed class FakeClock(DateTimeOffset start) : TimeProvider
+{
+    private DateTimeOffset now = start;
+    public override DateTimeOffset GetUtcNow() => now;
+    public void Advance(TimeSpan by) => now += by;
+}
+
+class Coupon(string code, TimeSpan validFor, TimeProvider clock)
+{
+    private readonly DateTimeOffset expires = clock.GetUtcNow() + validFor;
+    public string Code { get; } = code;
+    public bool IsValid => clock.GetUtcNow() < expires;
+}
+```
+
+```text
+day 0: True
+day 6.9: True
+day 7.1: False
+with the real clock: True
+```
+
+</Run>
+
+Had `Coupon` called `DateTime.UtcNow` itself, testing "expires after a week" would mean waiting a week. Taking a `TimeProvider` costs one constructor parameter and makes every time-based rule testable in microseconds.
+
+<Run title="3. A fake service, and checking the interaction">
+
+```csharp
+var mailer = new FakeMailer();
+var orders = new OrderService(mailer);
+
+orders.Place("ana@example.org", 25m);
+orders.Place("ben@example.org", 0m);
+orders.Place("cy@example.org", 120m);
+
+Console.WriteLine($"emails sent: {mailer.Sent.Count}");
+foreach (var (to, subject) in mailer.Sent) Console.WriteLine($"  to {to}: {subject}");
+Console.WriteLine($"VIP email went to cy: {mailer.Sent.Any(m => m.To.StartsWith("cy") && m.Subject.Contains("VIP"))}");
+
+interface IMailer { void Send(string to, string subject); }
+
+sealed class FakeMailer : IMailer
+{
+    public List<(string To, string Subject)> Sent { get; } = [];
+    public void Send(string to, string subject) => Sent.Add((to, subject));    // records instead of sending
+}
+
+class OrderService(IMailer mailer)
+{
+    public void Place(string email, decimal total)
+    {
+        if (total <= 0) return;                                               // nothing to confirm
+        mailer.Send(email, total >= 100 ? $"Thanks! VIP order of {total:F2}" : $"Order of {total:F2} confirmed");
+    }
+}
+```
+
+```text
+emails sent: 2
+  to ana@example.org: Order of 25.00 confirmed
+  to cy@example.org: Thanks! VIP order of 120.00
+VIP email went to cy: True
+```
+
+</Run>
+
+The test checks what `OrderService` asked the mailer to do, without a single real email. That's the whole idea of a mock; NSubstitute's `mailer.Received().Send(...)` is the same check with less typing.
+
+<Run title="4. Table-driven cases, the idea behind theories">
+
+```csharp
+var cases = new (string Input, bool Expected)[]
+{
+    ("ana@example.org", true),
+    ("ana@example", false),
+    ("@example.org", false),
+    ("ana example@x.org", false),
+    ("a@b.co", true),
+};
+
+int failed = 0;
+foreach (var (input, expected) in cases)
+{
+    bool actual = Email.LooksValid(input);
+    string mark = actual == expected ? "ok  " : "FAIL";
+    if (actual != expected) failed++;
+    Console.WriteLine($"{mark} {input,-20} expected {expected,-5} got {actual}");
+}
+Console.WriteLine(failed == 0 ? "all cases pass" : $"{failed} case(s) failed");
+
+static class Email
+{
+    public static bool LooksValid(string s)
+    {
+        int at = s.IndexOf('@');
+        return at > 0 && at == s.LastIndexOf('@') && !s.Contains(' ') && s.IndexOf('.', at) > at + 1 && !s.EndsWith('.');
+    }
+}
+```
+
+```text
+ok   ana@example.org      expected True  got True
+ok   ana@example          expected False got False
+ok   @example.org         expected False got False
+ok   ana example@x.org    expected False got False
+ok   a@b.co               expected True  got True
+all cases pass
+```
+
+</Run>
+
+An xUnit `[Theory]` with `[InlineData]` rows is exactly this loop, except each row is reported as its own test, so one bad case doesn't hide the others.
+
+## <span class="sec-tag">The project</span>A test suite for the bank account
+
+The bank account from Types 1, made testable (it takes a `TimeProvider`, and currency conversion goes through an `IExchangeRates` interface), and a 15-test xUnit suite covering facts, theories, a fake clock, a fake service and async code. Every file below was built and run with `dotnet test` on .NET 10.
+
+**Set up the two projects:**
+
+```text
+dotnet new classlib -n Bank -o Bank
+dotnet new xunit -n Bank.Tests -o Bank.Tests
+cd Bank.Tests
+dotnet add reference ../Bank/Bank.csproj
+```
+
+**`Bank/BankAccount.cs`**, the code under test:
+
+```csharp
+namespace Bank;
+
+public interface IExchangeRates
+{
+    Task<decimal> GetRateAsync(string from, string to, CancellationToken token = default);
+}
+
+public class BankAccount(string owner, TimeProvider? clock = null)
+{
+    private readonly TimeProvider clock = clock ?? TimeProvider.System;
+    private readonly List<string> history = [];
+
+    public string Owner { get; } = owner;
+    public decimal Balance { get; private set; }
+    public IReadOnlyList<string> History => history;
+    public DateTimeOffset? LastWithdrawal { get; private set; }
+
+    public void Deposit(decimal amount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(amount);
+        Balance += amount;
+        history.Add($"+{amount:F2}");
+    }
+
+    public bool TryWithdraw(decimal amount)
+    {
+        if (amount <= 0 || amount > Balance) return false;
+        Balance -= amount;
+        LastWithdrawal = clock.GetUtcNow();
+        history.Add($"-{amount:F2}");
+        return true;
+    }
+
+    public void Withdraw(decimal amount)
+    {
+        if (!TryWithdraw(amount)) throw new InvalidOperationException("Insufficient funds");
+    }
+
+    public void TransferTo(BankAccount other, decimal amount)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        Withdraw(amount);
+        other.Deposit(amount);
+    }
+
+    // Savings bonus: 1% if nothing was withdrawn in the last 30 days.
+    public decimal MonthlyBonus()
+    {
+        bool quiet = LastWithdrawal is null || clock.GetUtcNow() - LastWithdrawal.Value >= TimeSpan.FromDays(30);
+        return quiet ? Math.Round(Balance * 0.01m, 2) : 0m;
+    }
+
+    public async Task<decimal> BalanceInAsync(string currency, IExchangeRates rates, CancellationToken token = default)
+    {
+        if (currency == "EUR") return Balance;
+        decimal rate = await rates.GetRateAsync("EUR", currency, token);
+        if (rate <= 0) throw new InvalidOperationException($"Bad rate {rate} for {currency}");
+        return Math.Round(Balance * rate, 2);
+    }
+}
+```
+
+**`Bank.Tests/BankAccountTests.cs`**, facts and theories:
+
+```csharp
+using Bank;
+
+namespace Bank.Tests;
+
+public class BankAccountTests
+{
+    [Fact]
+    public void Deposit_AddsToBalance()
+    {
+        // Arrange
+        var account = new BankAccount("Ana");
+
+        // Act
+        account.Deposit(100m);
+
+        // Assert
+        Assert.Equal(100m, account.Balance);
+    }
+
+    [Fact]
+    public void Withdraw_MoreThanBalance_Throws_AndLeavesBalanceAlone()
+    {
+        var account = new BankAccount("Ana");
+        account.Deposit(50m);
+
+        var error = Assert.Throws<InvalidOperationException>(() => account.Withdraw(80m));
+
+        Assert.Equal("Insufficient funds", error.Message);
+        Assert.Equal(50m, account.Balance);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(-1000)]
+    public void Deposit_NonPositive_IsRejected(decimal amount)
+    {
+        var account = new BankAccount("Ana");
+        Assert.Throws<ArgumentOutOfRangeException>(() => account.Deposit(amount));
+    }
+
+    [Theory]
+    [InlineData(100, 30, true, 70)]
+    [InlineData(100, 100, true, 0)]
+    [InlineData(100, 101, false, 100)]
+    [InlineData(100, 0, false, 100)]
+    public void TryWithdraw_Cases(decimal start, decimal amount, bool expectedOk, decimal expectedBalance)
+    {
+        var account = new BankAccount("Ana");
+        account.Deposit(start);
+
+        bool ok = account.TryWithdraw(amount);
+
+        Assert.Equal(expectedOk, ok);
+        Assert.Equal(expectedBalance, account.Balance);
+    }
+
+    [Fact]
+    public void Transfer_MovesMoney_BetweenAccounts()
+    {
+        var ana = new BankAccount("Ana");
+        var bo = new BankAccount("Bo");
+        ana.Deposit(200m);
+
+        ana.TransferTo(bo, 75m);
+
+        Assert.Equal(125m, ana.Balance);
+        Assert.Equal(75m, bo.Balance);
+        Assert.Equal(["+200.00", "-75.00"], ana.History);
+    }
+}
+```
+
+**`Bank.Tests/FakeTimeTests.cs`**, controlling time:
+
+```csharp
+using Bank;
+
+namespace Bank.Tests;
+
+// A fake clock: the test decides what time it is.
+public sealed class FakeClock(DateTimeOffset start) : TimeProvider
+{
+    private DateTimeOffset now = start;
+    public override DateTimeOffset GetUtcNow() => now;
+    public void Advance(TimeSpan by) => now += by;
+}
+
+public class FakeTimeTests
+{
+    [Fact]
+    public void Bonus_IsZero_RightAfterAWithdrawal()
+    {
+        var clock = new FakeClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var account = new BankAccount("Ana", clock);
+        account.Deposit(1000m);
+        account.Withdraw(100m);
+
+        clock.Advance(TimeSpan.FromDays(10));
+
+        Assert.Equal(0m, account.MonthlyBonus());
+    }
+
+    [Fact]
+    public void Bonus_IsOnePercent_After30QuietDays()
+    {
+        var clock = new FakeClock(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var account = new BankAccount("Ana", clock);
+        account.Deposit(1000m);
+        account.Withdraw(100m);
+
+        clock.Advance(TimeSpan.FromDays(30));
+
+        Assert.Equal(9.00m, account.MonthlyBonus());
+    }
+}
+```
+
+**`Bank.Tests/AsyncTests.cs`**, a fake service and async tests:
+
+```csharp
+using Bank;
+
+namespace Bank.Tests;
+
+// A hand-written fake: returns fixed rates and records what it was asked.
+public sealed class FakeRates(decimal rate) : IExchangeRates
+{
+    public List<string> Requests { get; } = [];
+    public Task<decimal> GetRateAsync(string from, string to, CancellationToken token = default)
+    {
+        Requests.Add($"{from}->{to}");
+        return Task.FromResult(rate);
+    }
+}
+
+public class AsyncTests
+{
+    [Fact]
+    public async Task BalanceIn_UsesTheRate()
+    {
+        var account = new BankAccount("Ana");
+        account.Deposit(100m);
+        var rates = new FakeRates(1.08m);
+
+        decimal usd = await account.BalanceInAsync("USD", rates);
+
+        Assert.Equal(108.00m, usd);
+        Assert.Equal(["EUR->USD"], rates.Requests);
+    }
+
+    [Fact]
+    public async Task BalanceIn_Euros_DoesNotCallTheService()
+    {
+        var account = new BankAccount("Ana");
+        account.Deposit(100m);
+        var rates = new FakeRates(99m);
+
+        Assert.Equal(100m, await account.BalanceInAsync("EUR", rates));
+        Assert.Empty(rates.Requests);
+    }
+
+    [Fact]
+    public async Task BalanceIn_BadRate_Throws()
+    {
+        var account = new BankAccount("Ana");
+        account.Deposit(100m);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => account.BalanceInAsync("JPY", new FakeRates(0m)));
+    }
+}
+```
+
+**Run it** from `Bank.Tests` with `dotnet test`:
+
+```text
+Passed!  - Failed:     0, Passed:    15, Skipped:     0, Total:    15, Duration: 66 ms - Bank.Tests.dll (net10.0)
+```
+
+Fifteen tests, because each `[InlineData]` row counts as one. Break something on purpose (change the first test to expect `110m`) and the report says exactly what and where:
+
+```text
+Failed Bank.Tests.BankAccountTests.Deposit_AddsToBalance [3 ms]
+  Error Message:
+   Assert.Equal() Failure: Values differ
+Expected: 110
+Actual:   100
+```
+
+And `dotnet test --collect:"XPlat Code Coverage"` writes a report showing every line of `BankAccount` ran and 15 of 16 branches did: the untested branch is `TransferTo` with a `null` account. That's coverage working as intended: pointing at the one case nobody thought about.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What are the three parts of a typical test?", o:["Build, run, deploy","Arrange, act, assert","Setup, teardown, retry","Given, when, else"], a:1, w:"Set up, do one thing, check the result. (Given/when/then is the same idea in other words.)"},
+{q:"How does xUnit keep tests in one class from affecting each other?", o:["It runs them in separate processes","It creates a new instance of the test class for every test","It resets static fields","It doesn't"], a:1, w:"Instance fields are fresh for each test. Static fields are shared, so avoid them in tests."},
+{q:"Why should code take a TimeProvider instead of calling DateTime.Now?", o:["It's faster","So tests can control time and check time-based rules instantly","DateTime.Now is obsolete","For time zones"], a:1, w:"A fake clock makes 'expires after 30 days' testable without waiting."},
+{q:"What's the difference between a fake and a mock?", o:["None at all","A fake is a working stand-in; a mock also records calls so the test can check how it was used","Mocks are faster","Fakes need a library"], a:1, w:"Both replace a real dependency. Mocks verify interactions."},
+{q:"Your suite has 100% line coverage. What do you know?", o:["The code has no bugs","Every line ran during the tests, not that the tests check the right things","All branches are covered","Nothing at all"], a:1, w:"Coverage shows what ran. Only good assertions show that it's right."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Cover the missing branch
+
+Write the test coverage pointed at: transferring to a `null` account throws `ArgumentNullException` and leaves the balance unchanged.
+
+<details>
+<summary>Show a solution</summary>
+
+```csharp
+[Fact]
+public void Transfer_ToNull_Throws_AndKeepsMoney()
+{
+    var ana = new BankAccount("Ana");
+    ana.Deposit(50m);
+
+    Assert.Throws<ArgumentNullException>(() => ana.TransferTo(null!, 10m));
+
+    Assert.Equal(50m, ana.Balance);
+}
+```
+
+The `!` tells the compiler you're passing `null` on purpose. The null check runs before `Withdraw`, so the money never leaves.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Make it testable
+
+This method can't be tested reliably. Rewrite it so it can, and show the check running.
+
+```csharp
+public static string Greeting() =>
+    DateTime.Now.Hour < 12 ? "Good morning" : "Good afternoon";
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Testable greeting">
+
+```csharp
+var morning = new FixedClock(new DateTimeOffset(2026, 3, 1, 9, 0, 0, TimeSpan.Zero));
+var afternoon = new FixedClock(new DateTimeOffset(2026, 3, 1, 15, 0, 0, TimeSpan.Zero));
+Console.WriteLine(Greeter.Greeting(morning));
+Console.WriteLine(Greeter.Greeting(afternoon));
+Console.WriteLine(Greeter.Greeting(new FixedClock(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero))));
+
+sealed class FixedClock(DateTimeOffset now) : TimeProvider
+{
+    public override DateTimeOffset GetUtcNow() => now;
+    public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+}
+
+static class Greeter
+{
+    public static string Greeting(TimeProvider clock) =>
+        clock.GetLocalNow().Hour < 12 ? "Good morning" : "Good afternoon";
+}
+```
+
+```text
+Good morning
+Good afternoon
+Good afternoon
+```
+
+</Run>
+
+The third line tests the boundary: noon counts as afternoon. Boundaries are where bugs live, so always test either side of them.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>What's wrong with these tests?
+
+```csharp
+static List<string> log = new();
+
+[Fact] public void Test1() { log.Add("a"); Assert.Single(log); }
+[Fact] public void Test2() { var r = new Random(); Assert.True(r.Next(10) < 9); }
+[Fact] public async void Test3() { await SaveAsync(); Assert.True(File.Exists("out.txt")); }
+[Fact] public void Test4() { var a = new BankAccount("A"); a.Deposit(10); a.Withdraw(5); a.TransferTo(new("B"), 2); }
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- `Test1` shares a static list. It passes alone and fails if any other test adds to `log` first: not independent.
+- `Test2` uses unseeded randomness, so it fails one run in ten: not repeatable. Seed it, or better, inject the random source.
+- `Test3` is `async void`, so the runner can't await it; failures may be lost or crash the run. Use `async Task`. It also writes a real file to a shared location; use a temporary path and clean up.
+- `Test4` has no assertion. It "covers" three methods and checks nothing. Pick one behaviour and assert on it.
+
+</details>
+</div>
