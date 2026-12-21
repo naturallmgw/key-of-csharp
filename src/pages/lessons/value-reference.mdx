@@ -3,146 +3,454 @@ layout: ../../layouts/Lesson.astro
 title: "Value types, reference types and boxing"
 track: k
 module: k3
-meta: about 30 minutes · take after Types 6
-lede: Every C# type is either a value type or a reference type. That one fact decides what a copy means, where the data lives, what the garbage collector has to track and where hidden allocations come from.
+meta: about 50 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Every C# type is either a value type or a reference type. That one fact decides what a copy means, where the data lives, what the garbage collector has to track and where hidden allocations come from. You'll see the stack and the heap, measure the hidden header on every object, catch boxing in the act, and finish by counting the allocations in a real program and removing them."
 next:
   href: ""
   label: "Back to the score"
 ---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
 
-## Two kinds of type
+## <span class="sec-tag">The picture</span>Data, or an arrow to data
+
+<Fig name="k3-memory" wide caption="A value-type variable holds its data directly. A reference-type variable holds an arrow to an object on the managed heap. Boxing copies a value into a new heap object so it can be treated as one." />
+
+Three ideas carry this lesson:
+
+1. **Copying means different things.** Assigning a struct copies all its data; changing the copy leaves the original alone. Assigning a class reference copies the arrow; both variables now point at the same object.
+2. **Heap objects have overhead.** Every object carries a hidden header and a pointer to its type, 16 bytes on 64-bit .NET, before any of your fields, and the garbage collector must track it. Values inside a struct, array or stack frame carry nothing extra.
+3. **Boxing is a hidden allocation.** Whenever a value type is treated as `object` or as an interface, it's copied into a new heap object. One box is cheap; a box per item in a hot loop is not.
+
+## <span class="sec-tag">The theory</span>Where things live
+
+### Two kinds of type
 
 | | Value types | Reference types |
 |---|---|---|
-| Examples | int, double, bool, char, enums, struct, record struct | class, record, string, arrays, interfaces, delegates, object |
-| The variable holds | The data itself | A reference (an address) to an object on the heap |
-| Assigning copies | All the data | Only the reference |
-| Can be null | Only as `int?` and friends | Yes |
-| Cleaned up by | Nothing needed: it goes with whatever holds it | The garbage collector |
+| Examples | `int`, `double`, `bool`, `char`, enums, `struct`, `record struct` | `class`, `record`, `string`, arrays, interfaces, delegates, `object` |
+| The variable holds | the data itself | a reference (an address) to an object on the heap |
+| Assigning copies | all the data | only the reference |
+| Can be null | only as `int?` and friends | yes |
+| Cleaned up by | nothing: it goes with whatever holds it | the garbage collector |
 
-## Step through it
+### "Value types live on the stack" is only half true
+
+A value type lives *wherever its container lives*. A local `int` sits in the stack frame (or a register). An `int` field of a class sits inside that object, on the heap. The elements of an `int[]` sit inside the array object, on the heap. A local captured by a lambda moves into a closure object, on the heap. The useful rule is: value types are stored inline, inside whatever holds them; reference types are always separate heap objects.
+
+## <span class="sec-tag">Step through it</span>Copies and a box
 
 Watch both kinds of copy, then a box being made. The stack column is Main's stack frame; the heap column is the managed heap the garbage collector looks after.
 
 <div class="stepper" data-s="mem"></div>
 
-## What a heap object looks like
+### What a heap object looks like
 
-Every object on the heap starts with two hidden fields before your own. On 64-bit .NET:
-
-| Part | Size | What it's for |
+| Part | Size (64-bit) | What it's for |
 |---|---|---|
-| Object header | 8 bytes | Used for `lock`, cached hash codes and a few runtime flags |
-| Method table pointer | 8 bytes | Points at the type's description: its size, base type and method addresses. This is how `GetType()` and virtual calls work |
-| Your fields | varies | Laid out by the runtime, with padding to keep things aligned |
+| Object header | 8 bytes | used for `lock`, cached hash codes and a few runtime flags |
+| Method table pointer | 8 bytes | points at the type's description: size, base type, method addresses. This is how `GetType()` and virtual calls work |
+| Your fields | varies | laid out by the runtime, with padding to keep things aligned |
 
-Your variable's reference points at the method table pointer, and the header sits just before it. Even an empty object takes 24 bytes, so a boxed `int` takes 24 bytes to hold 4 bytes of data. Core 7 opens up the method table.
+Your reference points at the method table pointer; the header sits just before it. The smallest object is 24 bytes, so a boxed `int` takes 24 bytes to hold 4 bytes of data.
 
-## "Value types live on the stack" is only half true
+### When boxing happens
 
-The rule is: **a value type lives wherever it is declared.**
+- Assigning a value to `object`, `ValueType` or an interface type: `object o = 42;`, `IComparable c = 3.5;`
+- Passing a value to a parameter of those types, such as `ArrayList.Add(5)`
+- Calling a method a struct doesn't override, like the default `GetHashCode` or `Equals` from `ValueType`
+- Old non-generic collections: `ArrayList`, `Hashtable`
 
-- As a local variable, it lives in the method's stack frame, or in a CPU register.
-- As a field of a class, it lives **inside that object, on the heap**.
-- As an element of an array, it lives inside the array, which is on the heap.
-- If a lambda captures it, or it's a local in an `async` method or an iterator, the compiler moves it into a heap object so it can outlive the stack frame. Core 8 shows the class the compiler writes for this.
+Generics (`List<int>`, `Dictionary<int, T>`, `IEquatable<T>`) were invented largely to stop this. Unboxing (`(int)o`) checks the type and copies the value back out; it doesn't allocate.
 
-Here's why a struct in a list can surprise you:
+<Callout kind="core">
+A struct field inside a class is laid out inline, so <code>class Line &#123; Point A, B; &#125;</code> is one object holding four doubles, not three objects. Arrays of structs are one contiguous block, which is why an array of struct vectors beats an array of class vectors on modern CPUs: the cache prefetches the next element for free. Large structs have a cost too: every assignment and every by-value parameter copies all their bytes. Keep structs small (about 16 bytes or less), or pass them with <code>in</code> or <code>ref</code>. The JIT can sometimes avoid a box entirely, and .NET 10 can allocate some short-lived objects on the stack when it proves they never escape the method.
+</Callout>
+
+## <span class="sec-tag">The code</span>Memory at work
+
+<Run title="1. Copying a struct versus copying a reference">
 
 ```csharp
-var pts = new List<Point> { new() { X = 1 } };
-pts[0].X = 5;     // error CS1612
+var p1 = new PointS { X = 1, Y = 2 };
+var p2 = p1;                // copies both numbers
+p2.X = 100;
+Console.WriteLine($"struct: p1.X = {p1.X}, p2.X = {p2.X}");
 
-Point[] arr = [new() { X = 1 }];
-arr[0].X = 5;     // fine
+var c1 = new PointC { X = 1, Y = 2 };
+var c2 = c1;                // copies the reference: one object, two arrows
+c2.X = 100;
+Console.WriteLine($"class:  c1.X = {c1.X}, c2.X = {c2.X}, same object: {ReferenceEquals(c1, c2)}");
 
-struct Point { public int X, Y; }
+Move.Shift(p1);
+Move.Shift(c1);
+Console.WriteLine($"after Shift: struct p1.X = {p1.X}, class c1.X = {c1.X}");
+
+static class Move
+{
+    public static void Shift(PointS p) => p.X += 1;   // changes the method's own copy
+    public static void Shift(PointC p) => p.X += 1;   // changes the shared object
+}
+
+struct PointS { public int X, Y; }
+class PointC { public int X, Y; }
 ```
 
-The list's indexer returns a **copy** of the Point, and changing a copy that's about to vanish would do nothing, so the compiler refuses. An array element is a real storage location, so you change the Point in place.
+```text
+struct: p1.X = 1, p2.X = 100
+class:  c1.X = 100, c2.X = 100, same object: True
+after Shift: struct p1.X = 1, class c1.X = 101
+```
 
-## Boxing, and where it hides
+</Run>
 
-Boxing happens whenever a value type has to be treated as a reference: the runtime allocates a heap object, copies the value in and hands back a reference. Unboxing checks the type and copies it back out. In IL you can see both (Debug build):
+The struct passed to `Shift` was a copy, so `p1` is untouched. The class reference was copied, but it still pointed at the same object, so `c1` changed.
+
+<Run title="2. The hidden cost of an object" check="nowarn">
 
 ```csharp
+long Measure(Func<object> make) { make(); long b = GC.GetAllocatedBytesForCurrentThread(); make(); return GC.GetAllocatedBytesForCurrentThread() - b; }
+
+Console.WriteLine($"empty object:          {Measure(() => new Empty())} bytes");
+Console.WriteLine($"object with one int:   {Measure(() => new OneInt())} bytes");
+Console.WriteLine($"object with 3 doubles: {Measure(() => new ThreeDoubles())} bytes");
+Console.WriteLine($"boxed int:             {Measure(() => 42)} bytes");
+Console.WriteLine($"int[0]:                {Measure(() => new int[0])} bytes");
+Console.WriteLine($"int[100]:              {Measure(() => new int[100])} bytes");
+Console.WriteLine($"1000 PointC objects:   {Measure(() => { var a = new PointC[1000]; for (int i = 0; i < a.Length; i++) a[i] = new PointC(); return a; })} bytes");
+Console.WriteLine($"1000 PointS in array:  {Measure(() => new PointS[1000])} bytes");
+
+class Empty { }
+class OneInt { public int Value; }
+class ThreeDoubles { public double A, B, C; }
+class PointC { public double X, Y; }
+struct PointS { public double X, Y; }
+```
+
+```text
+empty object:          24 bytes
+object with one int:   24 bytes
+object with 3 doubles: 40 bytes
+boxed int:             24 bytes
+int[0]:                24 bytes
+int[100]:              424 bytes
+1000 PointC objects:   40024 bytes
+1000 PointS in array:  16024 bytes
+```
+
+</Run>
+
+An empty object costs 24 bytes: 8 for the header, 8 for the method table pointer, and 8 because the minimum size keeps room for one field. An array adds its length too. A thousand points as classes cost about 40 KB (an array of references plus a thousand 32-byte objects); as structs, one 16 KB block.
+
+<Run title="3. Catching boxing">
+
+```csharp
+void Measure(string label, Action a)
+{
+    a(); a(); a();                                               // warm up
+    long b = GC.GetAllocatedBytesForCurrentThread();
+    a();
+    long bytes = GC.GetAllocatedBytesForCurrentThread() - b;     // read before building the message
+    Console.WriteLine($"{label,-38} {bytes,6} bytes");
+}
+
 int n = 42;
-object o = n;      // box
-int m = (int)o;    // unbox
+Measure("object o = n", () => { object o = n; });
+Measure("IComparable c = n", () => { IComparable c = n; });
+Measure("n.CompareTo(7) (no box)", () => n.CompareTo(7));
+Measure("ArrayList of 100 ints", () => { var l = new System.Collections.ArrayList(128); for (int i = 0; i < 100; i++) l.Add(i); });
+Measure("List<int> of 100 ints", () => { var l = new List<int>(128); for (int i = 0; i < 100; i++) l.Add(i); });
+Measure("struct without Equals, in a HashSet", () => { var s = new HashSet<Plain>(128); for (int i = 0; i < 100; i++) s.Add(new Plain(i)); });
+Measure("struct with IEquatable, in a HashSet", () => { var s = new HashSet<Good>(128); for (int i = 0; i < 100; i++) s.Add(new Good(i)); });
+
+struct Plain(int v) { public int V = v; }
+readonly struct Good(int v) : IEquatable<Good>
+{
+    public int V { get; } = v;
+    public bool Equals(Good other) => V == other.V;
+    public override bool Equals(object? obj) => obj is Good g && Equals(g);
+    public override int GetHashCode() => V;
+}
 ```
 
-```asm
-ldc.i4.s   42
-stloc.0
-ldloc.0
-box        [System.Runtime]System.Int32
-stloc.1
-ldloc.1
-unbox.any  [System.Runtime]System.Int32
-stloc.2
+```text
+object o = n                               24 bytes
+IComparable c = n                          24 bytes
+n.CompareTo(7) (no box)                     0 bytes
+ArrayList of 100 ints                    3480 bytes
+List<int> of 100 ints                     568 bytes
+struct without Equals, in a HashSet      4616 bytes
+struct with IEquatable, in a HashSet     2216 bytes
 ```
 
-One box is cheap. A box in a loop that runs every frame of a game is a steady stream of garbage, and that's what causes collection pauses. Common hiding places:
+</Run>
 
-- Passing a value type where `object` is expected, like `Console.WriteLine("{0}", n)`.
-- Old non-generic collections such as `ArrayList` and `Hashtable`.
-- Storing a struct in an interface variable, like `IComparable c = 5;`.
-- Calling `Equals(object)` on a struct that doesn't define its own, since the argument is passed as `object`.
+The `Plain` struct has no `GetHashCode` or `Equals` of its own, so every lookup falls back to `ValueType`'s versions, which box the value and may use reflection. Implementing `IEquatable<T>` (or using a `record struct`, which does it for you) removes all of that.
 
-Generics are the main cure: `List<int>` stores ints directly with no boxes, because the runtime makes a specialised copy of the code for each value type. Core 7 shows how.
+<Run title="4. Where value types actually live">
 
-## Check yourself
+```csharp
+var team = new Team();
+team.Captain.Level = 5;                       // a struct field inside a heap object
+team.Scores[0] = 99;                          // ints inside a heap array
 
-<div class="quiz" data-q="mem"></div>
+Player[] squad = new Player[3];               // one array object holding 3 structs inline
+squad[1].Level = 7;
+ref Player second = ref squad[1];              // a reference into the middle of the array
+second.Level++;
+Console.WriteLine($"captain {team.Captain.Level}, score {team.Scores[0]}, squad[1] {squad[1].Level}");
+
+var list = new List<Player> { new() { Level = 1 } };
+// list[0].Level = 2;                         // error CS1612: list[0] returns a copy
+var copy = list[0]; copy.Level = 2; list[0] = copy;
+Console.WriteLine($"list[0] after write-back: {list[0].Level}");
+
+int counter = 0;
+Action inc = () => counter++;                  // captured: counter now lives in a closure object on the heap
+inc(); inc();
+Console.WriteLine($"captured local: {counter}");
+
+struct Player { public int Level; }
+class Team { public Player Captain; public int[] Scores = new int[4]; }
+```
+
+```text
+captain 5, score 99, squad[1] 8
+list[0] after write-back: 2
+captured local: 2
+```
+
+</Run>
+
+The compiler error on `list[0].Level = 2` is a feature: the indexer returns a copy, so the assignment would change a temporary and be lost. Arrays are different: `squad[1]` *is* the element, in place.
+
+<Run title="5. Big structs and in parameters">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+var m = new Matrix4();
+for (int i = 0; i < 16; i++) m[i] = i;
+
+Console.WriteLine($"Matrix4 is {Unsafe.SizeOf<Matrix4>()} bytes");
+Console.WriteLine($"by value: {SumByValue(m)}, with in: {SumByIn(in m)}");
+
+ChangeCopy(m);
+Console.WriteLine($"after ChangeCopy, m[0] = {m[0]} (the method changed its own 128-byte copy)");
+ChangeOriginal(ref m);
+Console.WriteLine($"after ChangeOriginal, m[0] = {m[0]}");
+
+static double SumByValue(Matrix4 m) => m.Sum();       // copies 128 bytes in
+static double SumByIn(in Matrix4 m) => m.Sum();       // passes an 8-byte reference, read-only
+static void ChangeCopy(Matrix4 m) => m[0] = 99;
+static void ChangeOriginal(ref Matrix4 m) => m[0] = 99;
+
+[InlineArray(16)]
+struct Matrix4
+{
+    private double element;
+    public readonly double Sum() { double s = 0; foreach (var v in this) s += v; return s; }
+}
+```
+
+```text
+Matrix4 is 128 bytes
+by value: 120, with in: 120
+after ChangeCopy, m[0] = 0 (the method changed its own 128-byte copy)
+after ChangeOriginal, m[0] = 99
+```
+
+</Run>
+
+Every by-value call copies all 128 bytes; called millions of times a frame, that's real memory traffic. `in` passes a read-only reference instead, and `ref` a writable one. Mark such structs' methods `readonly` (as `Sum` is here) so the compiler doesn't make defensive copies when calling them through `in`. `[InlineArray(16)]` (C# 12) makes a fixed-size array that lives inline inside the struct. For a 16-byte struct, plain by-value is usually fastest; measure before reaching for `in`.
+
+## <span class="sec-tag">The project</span>Count the allocations, then remove them
+
+A small "game tick" that updates particles and reports statistics. It's written the easy way, and allocates on every tick. The second version fixes each cause; both produce the same results, and the program measures bytes per tick for each.
+
+<Run title="6. Allocation hunt">
+
+```csharp
+var slow = new SlowWorld(500);
+var fast = new FastWorld(500);
+for (int i = 0; i < 10; i++) { slow.Tick(); fast.Tick(); }           // warm up
+
+long before = GC.GetAllocatedBytesForCurrentThread();
+for (int i = 0; i < 100; i++) slow.Tick();
+long slowBytes = (GC.GetAllocatedBytesForCurrentThread() - before) / 100;
+
+before = GC.GetAllocatedBytesForCurrentThread();
+for (int i = 0; i < 100; i++) fast.Tick();
+long fastBytes = (GC.GetAllocatedBytesForCurrentThread() - before) / 100;
+
+Console.WriteLine($"same result: {slow.Report() == fast.Report()} -> {fast.Report()}");
+Console.WriteLine($"slow: {slowBytes:N0} bytes per tick");
+Console.WriteLine($"fast: {fastBytes:N0} bytes per tick");
+
+class ParticleC { public double X, V; }
+struct ParticleS { public double X, V; }
+
+class SlowWorld
+{
+    private readonly List<ParticleC> particles = new();             // 1. one heap object per particle
+    private readonly System.Collections.ArrayList history = new();  // 2. boxes every number
+    public SlowWorld(int n) { for (int i = 0; i < n; i++) particles.Add(new ParticleC { X = i, V = i % 7 - 3 }); }
+
+    public void Tick()
+    {
+        foreach (var p in particles.Where(p => p.V != 0))           // 3. a LINQ iterator every tick
+            p.X += p.V * 0.1;
+        object fastest = particles.Max(p => Math.Abs(p.V));          // 4. boxed result
+        history.Add(fastest);
+        if (history.Count > 10) history.RemoveAt(0);
+    }
+
+    public string Report() => $"x0={particles[0].X:F1} x1={particles[1].X:F1} max={history[^1]}";
+}
+
+class FastWorld
+{
+    private readonly ParticleS[] particles;                          // one array, structs inline
+    private readonly double[] history = new double[10];             // no boxing, fixed-size ring
+    private int head;
+    public FastWorld(int n)
+    {
+        particles = new ParticleS[n];
+        for (int i = 0; i < n; i++) particles[i] = new ParticleS { X = i, V = i % 7 - 3 };
+    }
+
+    public void Tick()
+    {
+        double fastest = 0;
+        for (int i = 0; i < particles.Length; i++)
+        {
+            ref var p = ref particles[i];                            // update in place, no copy
+            if (p.V != 0) p.X += p.V * 0.1;
+            fastest = Math.Max(fastest, Math.Abs(p.V));
+        }
+        history[head++ % history.Length] = fastest;
+    }
+
+    public string Report() => $"x0={particles[0].X:F1} x1={particles[1].X:F1} max={history[(head - 1) % history.Length]}";
+}
+```
+
+```text
+same result: True -> x0=-33.0 x1=-21.0 max=3
+slow: 136 bytes per tick
+fast: 0 bytes per tick
+```
+
+</Run>
+
+Four causes, four fixes: a struct array instead of a list of objects, a `double[]` ring buffer instead of a boxing `ArrayList`, a `for` loop with `ref` instead of LINQ, and a `double` instead of an `object`. In a game running 60 ticks a second, the slow version's garbage is exactly what causes the stutters Core 5 explains.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"p is a struct variable. var q = p; q.X = 5; What happens to p.X?", o:["It becomes 5","It's unchanged: q is a separate copy","It becomes null","Compile error"], a:1, w:"Assigning a value type copies all its data."},
+{q:"Where does an int field of a class live?", o:["Always on the stack","Inline, inside the class's object on the heap","In a separate box","In a register"], a:1, w:"Value types live inside whatever contains them."},
+{q:"How big is a boxed int on 64-bit .NET?", o:["4 bytes","8 bytes","24 bytes","16 bytes"], a:2, w:"Header, method table pointer, and the value padded to the minimum object size."},
+{q:"Which of these boxes?", o:["List<int>.Add(5)","int x = 5; x.ToString()","object o = 5;","int[] a = [5];"], a:2, w:"Converting a value type to object (or an interface) copies it to the heap."},
+{q:"Why implement IEquatable<T> on a struct used as a dictionary key?", o:["It's required to compile","Without it, equality falls back to ValueType's versions, which box","To make it immutable","For JSON"], a:1, w:"record struct implements it for you."}
+]} />
 
 ## Exercises
 
-### 1. Measure a box
+<div class="ex">
 
-Run this in a Release build and explain the number.
+#### <span>Ex 1</span>Predict, then run
+
+What does this print? Decide before running.
+
+<details>
+<summary>Show the answer</summary>
+
+<Run title="Predict the copies">
 
 ```csharp
-long before = GC.GetAllocatedBytesForCurrentThread();
-object o = 42;
-long after = GC.GetAllocatedBytesForCurrentThread();
+var a = new Counter();
+var arr = new[] { new Counter() };
+var list = new List<Counter> { new Counter() };
 
-Console.WriteLine(after - before);
-GC.KeepAlive(o);
+Helpers.Bump(a);        // by value: bumps a copy
+Helpers.Bump(ref a);    // by reference: bumps a
+arr[0].Count++;     // array element: in place
+var item = list[0]; item.Count++;   // a copy of the list's item
+
+Console.WriteLine($"{a.Count} {arr[0].Count} {list[0].Count}");
+
+struct Counter { public int Count; }
+
+static class Helpers
+{
+    public static void Bump(Counter c) => c.Count++;
+    public static void Bump(ref Counter c) => c.Count++;
+}
 ```
 
-<details>
-<summary>Show the answer</summary>
+```text
+1 1 0
+```
 
-On 64-bit .NET you should see 24: 8 bytes of header, 8 for the method table pointer and 8 for the int plus padding. `GC.KeepAlive(o)` makes the box escape the method, because recent JITs can spot a box that never leaves a method and keep it on the stack instead, which would show 0 here.
+</Run>
+
+Only the `ref` call and the array element changed the original. If `Counter` were a class, every line would change a real object.
 
 </details>
+</div>
 
-### 2. Spot the boxes
+<div class="ex">
 
-Which of these lines allocate a box?
+#### <span>Ex 2</span>Remove the boxing
+
+A logger takes `object value`, so every number passed to it is boxed. Write a generic version and prove the difference with an allocation count.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Generic logger">
 
 ```csharp
-int n = 7;
-var list = new ArrayList();  list.Add(n);    // A
-var gen = new List<int>();   gen.Add(n);     // B
-IComparable c = n;                           // C
-string s = $"n is {n}";                      // D
+var sink = new string[1];
+long Bytes(Action a) { a(); long b = GC.GetAllocatedBytesForCurrentThread(); a(); return GC.GetAllocatedBytesForCurrentThread() - b; }
+
+long withObject = Bytes(() => { for (int i = 0; i < 100; i++) LogObject(i); });
+long withGeneric = Bytes(() => { for (int i = 0; i < 100; i++) LogT(i); });
+Console.WriteLine($"object version: {withObject / 100} bytes per call");
+Console.WriteLine($"generic version: {withGeneric / 100} bytes per call");
+
+void LogObject(object value) { if (value is int n && n == 99) sink[0] = "done"; }
+void LogT<T>(T value) where T : IEquatable<int> { if (value.Equals(99)) sink[0] = "done"; }
 ```
 
+```text
+object version: 24 bytes per call
+generic version: 0 bytes per call
+```
+
+</Run>
+
+The generic version is compiled separately for `int` (Core 7 explains why), so `value` stays an `int` all the way through. Each boxed call cost 24 bytes.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Class or struct?
+
+Choose for each and say why: (a) a 2D point used in millions of physics calculations, (b) a customer with a name, address and order history, (c) a money amount with currency, (d) a 4 KB block of image pixels passed between methods.
+
 <details>
 <summary>Show the answer</summary>
 
-**A and C** box. `ArrayList.Add` takes an `object`, and an interface variable can only hold a reference. **B** doesn't, because `List<int>` stores ints directly. **D** doesn't either in C# 10 and later: interpolated strings are built with a handler whose `AppendFormatted<T>` method is generic, so the int is formatted without a box. (D still allocates the string itself, of course.)
+- (a) Struct (a `readonly record struct`): small, immutable, used in bulk. Arrays of them are compact and fast.
+- (b) Class: it has identity (two customers with the same name are different people), it's large, and it's shared.
+- (c) Struct: a small value with no identity, compared by value (Types 11's `Money`).
+- (d) Not a plain struct (4 KB copied on every assignment). Use an array or `Memory<byte>` and pass that reference around, with spans for working on it (Advanced 10).
 
 </details>
-
-### 3. Make it a class
-
-Change `struct Point` to `class Point` in the list example above. Does `pts[0].X = 5` compile now? What changed in memory?
-
-<details>
-<summary>Show the answer</summary>
-
-It compiles. The indexer now returns a copy of the **reference**, and both the copy and the list slot point at the same Point object on the heap, so the change sticks. The list now holds references to separate heap objects instead of the Points themselves, which costs an allocation each and makes the GC track them.
-
-</details>
+</div>

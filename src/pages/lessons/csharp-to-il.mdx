@@ -1,0 +1,558 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "From C# to IL"
+track: k
+module: k2
+meta: about 50 minutes · 5 programs · 5-question quiz · 3 exercises
+lede: "Between your C# and the machine sits IL, the intermediate language every .NET language compiles to. Learning to read it answers questions no amount of C# reading can: what does this line really cost, why is this faster than that, what did the compiler add? You'll learn the evaluation stack, the two dozen instructions that make up most code, how metadata describes your types, and build a small IL disassembler that runs in the browser."
+next:
+  href: lessons/value-reference/
+  label: "Next: Value types, reference types and boxing"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A machine made of a stack
+
+<Fig name="k2-il" wide caption="IL instructions push values onto an evaluation stack and pop them off. return a * b + 1 becomes: load a, load b, multiply, load 1, add, return." />
+
+Three ideas carry this lesson:
+
+1. **IL is a simple, typed stack machine.** There are no registers. `ldarg.0` pushes the first argument, `add` pops two values and pushes their sum, `ret` returns whatever is on top. Every .NET language, C#, F#, VB, compiles to it.
+2. **Metadata describes; IL does.** An assembly holds tables describing every type, method, field and attribute, plus IL bodies for the methods. Reflection (Advanced 11) reads the tables; the JIT (Core 4) reads the IL.
+3. **IL is close to C#, not to the CPU.** It still knows about objects, virtual calls, exceptions and generics. The JIT does the hard work of turning it into machine code. So IL shows *what* the compiler asked for; assembly shows *how* it's done.
+
+## <span class="sec-tag">The theory</span>Reading IL
+
+### The instructions you'll see most
+
+| Instruction | Does |
+|---|---|
+| `ldarg.0` … `ldarg.3`, `ldarg.s n` | push an argument (in instance methods, `ldarg.0` is `this`) |
+| `ldloc.0` …, `stloc.0` … | push / pop into a local variable |
+| `ldc.i4.0` … `ldc.i4.8`, `ldc.i4.s n`, `ldc.i4 n` | push an int constant |
+| `ldstr "text"` | push a string literal |
+| `add`, `sub`, `mul`, `div`, `rem` | arithmetic on the top two values |
+| `ceq`, `cgt`, `clt` | compare, push 1 or 0 |
+| `br`, `brtrue`, `brfalse`, `beq`, `blt` … | jump, with or without a condition |
+| `call` | call a method, no virtual dispatch |
+| `callvirt` | call through the object's method table, with a null check |
+| `newobj` | allocate an object and call its constructor |
+| `ldfld`, `stfld` | read / write an instance field |
+| `box`, `unbox.any` | move a value type to the heap and back |
+| `ret` | return |
+
+`.s` suffixes are short forms with a one-byte operand. `callvirt` is used even for non-virtual instance methods in C#, because it checks for `null` for free.
+
+### Metadata
+
+Each assembly has tables: TypeDef, MethodDef, Field, Param, MemberRef (things referenced from other assemblies), CustomAttribute and more, plus heaps of strings and blobs. Instructions refer to them by *token*, a 4-byte number like `0x06000001` (table 06 = MethodDef, row 1). That's how `call` knows which method.
+
+### Tools
+
+- **sharplab.io** in a browser: paste C#, choose IL or JIT Asm, see it instantly.
+- **ILSpy** or **dotPeek** on your computer: open any `.dll`, switch the language to IL.
+- **Compiler Explorer**, which runs the code on this site, can show the JIT's assembly too: open any program with the "Open in Compiler Explorer" link.
+
+<Callout kind="core">
+IL is verifiable: the runtime can check, before running a method, that every path leaves the stack with the same types, that nothing reads an uninitialised local, and that objects are only used as their real types. Since .NET Core the runtime no longer enforces full verification for performance, but the compiler still emits verifiable IL unless you write <code>unsafe</code> code. The stack is a description, not memory: the JIT assigns each stack slot to a register or a stack location, so a long chain of <code>ldloc</code> and <code>stloc</code> costs nothing extra at run time.
+</Callout>
+
+## <span class="sec-tag">The code</span>Reading IL from inside a program
+
+Every program here reads the IL of its own methods through reflection and decodes it with a short disassembler. The full disassembler is in program 1; later programs reuse it, compressed. They're built in Release mode, as you'd ship them; Debug builds add `nop` instructions for breakpoints.
+
+<Run title="1. A tiny IL disassembler" check="release">
+
+```csharp
+using System.Reflection;
+using System.Reflection.Emit;
+
+Il.Dump(typeof(Demo), nameof(Demo.Formula));
+Il.Dump(typeof(Demo), nameof(Demo.Max));
+
+static class Demo
+{
+    public static int Formula(int a, int b) => a * b + 1;
+    public static int Max(int a, int b) => a > b ? a : b;
+}
+
+static class Il
+{
+    static readonly Dictionary<short, OpCode> Codes = typeof(OpCodes)
+        .GetFields(BindingFlags.Public | BindingFlags.Static)
+        .Select(f => (OpCode)f.GetValue(null)!)
+        .ToDictionary(o => o.Value);
+
+    public static void Dump(Type type, string method)
+    {
+        var m = type.GetMethod(method, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance)!;
+        byte[] il = m.GetMethodBody()!.GetILAsByteArray()!;
+        Console.WriteLine($"{m.Name}: {il.Length} bytes of IL");
+        for (int i = 0; i < il.Length;)
+        {
+            int at = i;
+            short value = il[i] == 0xFE ? (short)(0xFE00 | il[i + 1]) : il[i];
+            i += il[i] == 0xFE ? 2 : 1;
+            var op = Codes[value];
+            string arg = op.OperandType switch
+            {
+                OperandType.InlineNone => "",
+                OperandType.ShortInlineI or OperandType.ShortInlineVar => ((sbyte)il[i]).ToString(),
+                OperandType.ShortInlineBrTarget => $"IL_{i + 1 + (sbyte)il[i]:x4}",
+                OperandType.InlineBrTarget => $"IL_{i + 4 + BitConverter.ToInt32(il, i):x4}",
+                OperandType.InlineI => BitConverter.ToInt32(il, i).ToString(),
+                OperandType.InlineString => $"\"{m.Module.ResolveString(BitConverter.ToInt32(il, i))}\"",
+                OperandType.InlineMethod or OperandType.InlineField or OperandType.InlineType or OperandType.InlineTok
+                    => Describe(m.Module.ResolveMember(BitConverter.ToInt32(il, i), type.GetGenericArguments(), null)),
+                _ => $"0x{BitConverter.ToInt32(il, i):x8}",
+            };
+            i += op.OperandType switch
+            {
+                OperandType.InlineNone => 0,
+                OperandType.ShortInlineI or OperandType.ShortInlineVar or OperandType.ShortInlineBrTarget => 1,
+                OperandType.InlineVar => 2,
+                OperandType.InlineI8 or OperandType.InlineR => 8,
+                _ => 4,
+            };
+            Console.WriteLine($"  IL_{at:x4}: {op.Name,-12} {arg}");
+        }
+    }
+
+    static string Describe(MemberInfo? member) => member switch
+    {
+        MethodBase mb => $"{mb.DeclaringType?.Name}::{mb.Name}",
+        FieldInfo f => $"{f.DeclaringType?.Name}::{f.Name}",
+        Type t => t.Name,
+        _ => "?",
+    };
+}
+```
+
+```text
+Formula: 6 bytes of IL
+  IL_0000: ldarg.0      
+  IL_0001: ldarg.1      
+  IL_0002: mul          
+  IL_0003: ldc.i4.1     
+  IL_0004: add          
+  IL_0005: ret          
+Max: 8 bytes of IL
+  IL_0000: ldarg.0      
+  IL_0001: ldarg.1      
+  IL_0002: bgt.s        IL_0006
+  IL_0004: ldarg.1      
+  IL_0005: ret          
+  IL_0006: ldarg.0      
+  IL_0007: ret
+```
+
+</Run>
+
+`Formula` is exactly the figure. `Max` shows a branch: `bgt.s` ("branch if greater than") pops both arguments, compares them, and jumps to the code that returns `a`; otherwise execution falls through to return `b`. Each instruction is one or two bytes; the whole method is a handful of bytes.
+
+<Run title="2. Calls: call, callvirt and newobj" check="release">
+
+```csharp
+using System.Reflection;
+using System.Reflection.Emit;
+
+Il.Dump(typeof(Calls), nameof(Calls.Make));
+
+class Animal { public virtual string Speak() => "..."; public string Name => "pet"; }
+class Calls
+{
+    public static string Make()
+    {
+        var a = new Animal();                // newobj
+        string n = a.Name;                   // callvirt, though Name isn't virtual
+        return n + a.Speak() + Math.Abs(-1); // callvirt, then a static call
+    }
+}
+
+static class Il
+{
+    static readonly Dictionary<short, OpCode> C = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static).Select(f => (OpCode)f.GetValue(null)!).ToDictionary(o => o.Value);
+    public static void Dump(Type t, string name)
+    {
+        var m = t.GetMethod(name)!; byte[] il = m.GetMethodBody()!.GetILAsByteArray()!;
+        for (int i = 0; i < il.Length;)
+        {
+            int at = i; short v = il[i] == 0xFE ? (short)(0xFE00 | il[i + 1]) : il[i]; i += il[i] == 0xFE ? 2 : 1; var op = C[v];
+            string arg = op.OperandType switch
+            {
+                OperandType.InlineNone => "",
+                OperandType.ShortInlineI or OperandType.ShortInlineVar => ((sbyte)il[i]).ToString(),
+                OperandType.InlineString => $"\"{m.Module.ResolveString(BitConverter.ToInt32(il, i))}\"",
+                OperandType.InlineMethod => m.Module.ResolveMethod(BitConverter.ToInt32(il, i)) is var mb ? $"{mb!.DeclaringType!.Name}::{mb.Name}" : "",
+                _ => $"0x{BitConverter.ToInt32(il, i):x8}",
+            };
+            i += op.OperandType switch { OperandType.InlineNone => 0, OperandType.ShortInlineI or OperandType.ShortInlineVar or OperandType.ShortInlineBrTarget => 1, _ => 4 };
+            Console.WriteLine($"  IL_{at:x4}: {op.Name,-10} {arg}");
+        }
+    }
+}
+```
+
+```text
+  IL_0000: newobj     Animal::.ctor
+  IL_0005: stloc.0    
+  IL_0006: ldloc.0    
+  IL_0007: callvirt   Animal::get_Name
+  IL_000c: ldloc.0    
+  IL_000d: callvirt   Animal::Speak
+  IL_0012: ldc.i4.m1  
+  IL_0013: call       Math::Abs
+  IL_0018: stloc.1    
+  IL_0019: ldloca.s   1
+  IL_001b: call       Int32::ToString
+  IL_0020: call       String::Concat
+  IL_0025: ret
+```
+
+</Run>
+
+C# uses `callvirt` for every instance call, virtual or not, because it null-checks the object for free; the JIT turns a `callvirt` on a non-virtual method into a direct call. `Math.Abs` is static, so plain `call`. String concatenation became one call to `String.Concat`. The `int` from `Math.Abs` went into a local, and `ToString` was called on its address (`ldloca.s`) so it didn't need boxing.
+
+<Run title="3. Boxing shows up in IL" check="release">
+
+```csharp
+using System.Reflection;
+using System.Reflection.Emit;
+
+Il.Dump(typeof(Boxing), nameof(Boxing.Boxes));
+Il.Dump(typeof(Boxing), nameof(Boxing.NoBoxes));
+
+class Boxing
+{
+    public static object Boxes(int n) => n;                       // int stored as object
+    public static string NoBoxes(int n) => n.ToString();          // a call on the value itself
+}
+
+static class Il
+{
+    static readonly Dictionary<short, OpCode> C = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static).Select(f => (OpCode)f.GetValue(null)!).ToDictionary(o => o.Value);
+    public static void Dump(Type t, string name)
+    {
+        var m = t.GetMethod(name)!; byte[] il = m.GetMethodBody()!.GetILAsByteArray()!;
+        Console.WriteLine(name);
+        for (int i = 0; i < il.Length;)
+        {
+            int at = i; short v = il[i] == 0xFE ? (short)(0xFE00 | il[i + 1]) : il[i]; i += il[i] == 0xFE ? 2 : 1; var op = C[v];
+            string arg = op.OperandType switch
+            {
+                OperandType.InlineNone => "",
+                OperandType.ShortInlineI or OperandType.ShortInlineVar => ((sbyte)il[i]).ToString(),
+                OperandType.InlineMethod => m.Module.ResolveMethod(BitConverter.ToInt32(il, i)) is var mb ? $"{mb!.DeclaringType!.Name}::{mb.Name}" : "",
+                OperandType.InlineType => m.Module.ResolveType(BitConverter.ToInt32(il, i)).Name,
+                _ => $"0x{BitConverter.ToInt32(il, i):x8}",
+            };
+            i += op.OperandType switch { OperandType.InlineNone => 0, OperandType.ShortInlineI or OperandType.ShortInlineVar or OperandType.ShortInlineBrTarget => 1, _ => 4 };
+            Console.WriteLine($"  IL_{at:x4}: {op.Name,-10} {arg}");
+        }
+    }
+}
+```
+
+```text
+Boxes
+  IL_0000: ldarg.0    
+  IL_0001: box        Int32
+  IL_0006: ret        
+NoBoxes
+  IL_0000: ldarga.s   0
+  IL_0002: call       Int32::ToString
+  IL_0007: ret
+```
+
+</Run>
+
+The `box Int32` instruction is an allocation: 24 bytes on the heap. In `NoBoxes`, `ldarga.s` pushes the *address* of the argument and the call uses it in place, so nothing is copied to the heap. Core 3 measures what boxing costs.
+
+<Run title="4. Metadata tokens and tables">
+
+```csharp
+using System.Reflection;
+
+foreach (var m in typeof(Shapes).GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly))
+    Console.WriteLine($"method {m.Name,-8} token 0x{m.MetadataToken:x8}  (table 0x{m.MetadataToken >> 24:x2}, row {m.MetadataToken & 0xFFFFFF})");
+
+foreach (var f in typeof(Shapes).GetFields(BindingFlags.NonPublic | BindingFlags.Static))
+    Console.WriteLine($"field  {f.Name,-8} token 0x{f.MetadataToken:x8}  (table 0x{f.MetadataToken >> 24:x2})");
+
+Console.WriteLine($"type   Shapes   token 0x{typeof(Shapes).MetadataToken:x8}  (table 0x{typeof(Shapes).MetadataToken >> 24:x2})");
+
+static class Shapes
+{
+    private static int created;
+    public static double Circle(double r) { created++; return Math.PI * r * r; }
+    public static double Square(double s) { created++; return s * s; }
+}
+```
+
+```text
+method Circle   token 0x06000003  (table 0x06, row 3)
+method Square   token 0x06000004  (table 0x06, row 4)
+field  created  token 0x04000001  (table 0x04)
+type   Shapes   token 0x02000003  (table 0x02)
+```
+
+</Run>
+
+Table `0x02` is TypeDef, `0x04` is Field, `0x06` is MethodDef. Row numbers depend on everything else in the program, so yours may differ; the table numbers never do. When IL says `call 0x06000003`, the JIT looks up row 3 of the MethodDef table.
+
+<Run title="5. Writing IL by hand at run time">
+
+```csharp
+using System.Reflection.Emit;
+
+// Build int Hypot2(int a, int b) => a * a + b * b; out of raw IL instructions.
+var method = new DynamicMethod("Hypot2", typeof(int), [typeof(int), typeof(int)]);
+ILGenerator il = method.GetILGenerator();
+il.Emit(OpCodes.Ldarg_0);
+il.Emit(OpCodes.Ldarg_0);
+il.Emit(OpCodes.Mul);
+il.Emit(OpCodes.Ldarg_1);
+il.Emit(OpCodes.Ldarg_1);
+il.Emit(OpCodes.Mul);
+il.Emit(OpCodes.Add);
+il.Emit(OpCodes.Ret);
+
+var hypot2 = method.CreateDelegate<Func<int, int, int>>();
+Console.WriteLine($"3, 4 -> {hypot2(3, 4)}");
+Console.WriteLine($"5, 12 -> {hypot2(5, 12)}");
+```
+
+```text
+3, 4 -> 25
+5, 12 -> 169
+```
+
+</Run>
+
+Eight instructions, compiled by the JIT into real machine code the moment `CreateDelegate` is called. This is how older serializers, mocking libraries and expression trees (`Expression.Compile()`) generate fast code at run time, and why Native AOT, which has no JIT, can't support them.
+
+## <span class="sec-tag">The project</span>Predict the IL, then check
+
+For each snippet, write down the IL you expect before pressing Run it. The answers, and what each teaches, are under the program.
+
+<Run title="6. Five snippets" check="release">
+
+```csharp
+using System.Reflection;
+using System.Reflection.Emit;
+
+foreach (var name in new[] { "A_Constant", "B_Increment", "C_Loop", "D_Field", "E_Null" })
+    Il.Dump(typeof(Snippets), name);
+
+class Snippets
+{
+    private int count;
+    public static int A_Constant() => 2 + 3;
+    public static int B_Increment(int x) { x++; return x; }
+    public static int C_Loop(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }
+    public void D_Field() => count += 10;
+    public static int E_Null(string? s) => s?.Length ?? 0;
+}
+
+static class Il
+{
+    static readonly Dictionary<short, OpCode> C = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static).Select(f => (OpCode)f.GetValue(null)!).ToDictionary(o => o.Value);
+    public static void Dump(Type t, string name)
+    {
+        var m = t.GetMethod(name)!; byte[] il = m.GetMethodBody()!.GetILAsByteArray()!;
+        Console.WriteLine(name);
+        for (int i = 0; i < il.Length;)
+        {
+            int at = i; short v = il[i] == 0xFE ? (short)(0xFE00 | il[i + 1]) : il[i]; i += il[i] == 0xFE ? 2 : 1; var op = C[v];
+            string arg = op.OperandType switch
+            {
+                OperandType.InlineNone => "",
+                OperandType.ShortInlineI or OperandType.ShortInlineVar => ((sbyte)il[i]).ToString(),
+                OperandType.ShortInlineBrTarget => $"IL_{i + 1 + (sbyte)il[i]:x4}",
+                OperandType.InlineMethod => m.Module.ResolveMethod(BitConverter.ToInt32(il, i)) is var mb ? $"{mb!.DeclaringType!.Name}::{mb.Name}" : "",
+                OperandType.InlineField => m.Module.ResolveField(BitConverter.ToInt32(il, i))!.Name,
+                _ => $"0x{BitConverter.ToInt32(il, i):x8}",
+            };
+            i += op.OperandType switch { OperandType.InlineNone => 0, OperandType.ShortInlineI or OperandType.ShortInlineVar or OperandType.ShortInlineBrTarget => 1, _ => 4 };
+            Console.WriteLine($"  IL_{at:x4}: {op.Name,-10} {arg}");
+        }
+    }
+}
+```
+
+```text
+A_Constant
+  IL_0000: ldc.i4.5   
+  IL_0001: ret        
+B_Increment
+  IL_0000: ldarg.0    
+  IL_0001: ldc.i4.1   
+  IL_0002: add        
+  IL_0003: starg.s    0
+  IL_0005: ldarg.0    
+  IL_0006: ret        
+C_Loop
+  IL_0000: ldc.i4.0   
+  IL_0001: stloc.0    
+  IL_0002: ldc.i4.0   
+  IL_0003: stloc.1    
+  IL_0004: br.s       IL_000e
+  IL_0006: ldloc.0    
+  IL_0007: ldloc.1    
+  IL_0008: add        
+  IL_0009: stloc.0    
+  IL_000a: ldloc.1    
+  IL_000b: ldc.i4.1   
+  IL_000c: add        
+  IL_000d: stloc.1    
+  IL_000e: ldloc.1    
+  IL_000f: ldarg.0    
+  IL_0010: blt.s      IL_0006
+  IL_0012: ldloc.0    
+  IL_0013: ret        
+D_Field
+  IL_0000: ldarg.0    
+  IL_0001: ldarg.0    
+  IL_0002: ldfld      count
+  IL_0007: ldc.i4.s   10
+  IL_0009: add        
+  IL_000a: stfld      count
+  IL_000f: ret        
+E_Null
+  IL_0000: ldarg.0    
+  IL_0001: brtrue.s   IL_0005
+  IL_0003: ldc.i4.0   
+  IL_0004: ret        
+  IL_0005: ldarg.0    
+  IL_0006: call       String::get_Length
+  IL_000b: ret
+```
+
+</Run>
+
+- **A**: just `ldc.i4.5; ret`. The compiler folded `2 + 3` at compile time; constant expressions never reach the runtime.
+- **B**: `x++` is load, add 1, store: there is no "increment" instruction.
+- **C**: the loop condition is placed at the *bottom* (`IL_` jump to the test first, then `blt.s` back up), so each iteration takes one branch instead of two. Compilers have done this for decades.
+- **D**: `count += 10` loads `this` twice: once to read the field, once as the target to store into.
+- **E**: `?.` and `??` become one null test (`brtrue.s`) and two exits; no exception handling. Notice `call`, not `callvirt`, for `Length`: the compiler has just proved `s` isn't null, so it skips the free null check.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does the add instruction do?", o:["Adds a register to memory","Pops two values off the evaluation stack and pushes their sum","Adds an item to a list","Calls operator +"], a:1, w:"IL is a stack machine: operands come from the stack and results go back on it."},
+{q:"Why does C# emit callvirt for non-virtual instance methods?", o:["It's faster","It gives a free null check on the target","It's required for strings","It doesn't"], a:1, w:"The JIT still makes it a direct call when the method isn't virtual."},
+{q:"Which instruction means \"allocate this value type on the heap\"?", o:["newobj","box","ldfld","call"], a:1, w:"box copies a value into a new heap object."},
+{q:"What is a metadata token like 0x06000002?", o:["A memory address","A table number (06 = MethodDef) and a row number","An error code","A hash of the method"], a:1, w:"IL refers to methods, fields and types through these tokens."},
+{q:"Why can't Native AOT run code built with DynamicMethod or Expression.Compile()?", o:["It doesn't support IL","There's no JIT at run time to turn new IL into machine code","It's too slow","Licensing"], a:1, w:"Libraries detect this with RuntimeFeature.IsDynamicCodeSupported and fall back to interpreting."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Switch to IL
+
+Add a method with a `switch` on an `int` with cases 0, 1, 2 and a default, and dump it with program 1's disassembler. What single instruction handles all the cases?
+
+<details>
+<summary>Show the answer</summary>
+
+<Run title="switch in IL" check="release">
+
+```csharp
+using System.Reflection;
+using System.Reflection.Emit;
+
+byte[] il = typeof(S).GetMethod(nameof(S.Name))!.GetMethodBody()!.GetILAsByteArray()!;
+var codes = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static).Select(f => (OpCode)f.GetValue(null)!).ToDictionary(o => o.Value);
+Console.WriteLine($"first instruction after loading the argument: {codes[il[1]].Name}");
+Console.WriteLine($"jump table entries: {BitConverter.ToInt32(il, 2)}");
+Console.WriteLine($"{S.Name(0)} {S.Name(1)} {S.Name(2)} {S.Name(9)}");
+
+static class S
+{
+    public static string Name(int n) => n switch { 0 => "zero", 1 => "one", 2 => "two", _ => "many" };
+}
+```
+
+```text
+first instruction after loading the argument: switch
+jump table entries: 3
+zero one two many
+```
+
+</Run>
+
+A dense switch compiles to the `switch` instruction: a jump table indexed by the value, one jump whatever the number of cases. Sparse cases (1, 1000, 50000) become a tree of comparisons instead.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Emit a method with a branch
+
+Use `DynamicMethod` to build `int Abs(int x)`: if `x < 0` return `-x`, else return `x`. You'll need `ILGenerator.DefineLabel`, `MarkLabel`, `Bge_S` and `Neg`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Emit Abs">
+
+```csharp
+using System.Reflection.Emit;
+
+var method = new DynamicMethod("Abs", typeof(int), [typeof(int)]);
+var il = method.GetILGenerator();
+Label positive = il.DefineLabel();
+
+il.Emit(OpCodes.Ldarg_0);
+il.Emit(OpCodes.Ldc_I4_0);
+il.Emit(OpCodes.Bge_S, positive);   // if x >= 0 jump
+il.Emit(OpCodes.Ldarg_0);
+il.Emit(OpCodes.Neg);
+il.Emit(OpCodes.Ret);
+il.MarkLabel(positive);
+il.Emit(OpCodes.Ldarg_0);
+il.Emit(OpCodes.Ret);
+
+var abs = method.CreateDelegate<Func<int, int>>();
+Console.WriteLine($"{abs(-7)} {abs(7)} {abs(0)}");
+```
+
+```text
+7 7 0
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Read it cold
+
+Without running anything, what C# method produced this IL?
+
+```text
+ldarg.0
+ldc.i4.2
+rem
+ldc.i4.0
+ceq
+ret
+```
+
+<details>
+<summary>Show the answer</summary>
+
+`static bool IsEven(int n) => n % 2 == 0;`
+
+Load the argument, load 2, remainder, load 0, compare for equality (push 1 or 0), return. A `bool` in IL is just an int that is 0 or 1.
+
+</details>
+</div>

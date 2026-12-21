@@ -1,0 +1,343 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "What .NET actually is"
+track: k
+module: k1
+meta: about 40 minutes · 5 programs · 5-question quiz · 3 exercises
+lede: "C# is a language; .NET is the machine that runs it. This lesson takes the machine apart: the SDK versus the runtime, the base class library, the CLR and its alternatives (Mono, Native AOT), how C# versions relate to .NET versions, and what happens, step by step, between typing dotnet run and the first line of your program."
+next:
+  href: lessons/csharp-to-il/
+  label: "Next: From C# to IL"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>From a command to Main
+
+<Fig name="k1-dotnet" wide caption="dotnet run builds your code with the SDK, then the dotnet host finds a matching runtime, starts the CLR, and the JIT compiles Main. Every later method is compiled the first time it's called." />
+
+Three ideas carry this lesson:
+
+1. **The SDK builds; the runtime runs.** The SDK (compilers, MSBuild, templates, the `dotnet` CLI commands) is only needed on a developer machine. A user needs only the runtime, or nothing at all if you ship a self-contained or Native AOT app.
+2. **Your program is IL plus metadata.** The C# compiler doesn't produce machine code. It produces an assembly (`.dll`) holding intermediate language and a full description of your types. The runtime turns that into machine code on the machine that runs it.
+3. **Most of what you call "C#" is the base class library.** `List<T>`, `File`, `HttpClient`, `Task`: none of these are language features. They're .NET's library, written mostly in C#, shipped with the runtime.
+
+## <span class="sec-tag">The theory</span>The pieces and their names
+
+### The layers
+
+| Piece | What it is | Example |
+|---|---|---|
+| C# | the language and its compiler, Roslyn | `record`, `await`, pattern matching |
+| SDK | tools to build, test, publish | `dotnet build`, `dotnet test`, MSBuild |
+| Runtime (CLR) | runs IL: type loader, JIT, GC, threads, exceptions | CoreCLR |
+| Base class library | the standard library | `System.Collections`, `System.IO`, `System.Net` |
+| Host | the `dotnet` executable that finds and starts a runtime | `dotnet app.dll` |
+
+### Runtimes
+
+- **CoreCLR** is the main runtime on Windows, Linux and macOS: JIT plus a generational GC.
+- **Mono** is the older, smaller runtime still used for some mobile and WebAssembly scenarios; Unity uses its own fork of it, plus IL2CPP, which converts IL to C++.
+- **Native AOT** compiles your whole app to machine code at publish time. No JIT, fast start, small memory, but no loading code at run time and limited reflection.
+
+### Versions
+
+.NET has one major release a year, in November. Even numbers (8, 10) are long-term support, three years; odd numbers get eighteen months. Each .NET release ships a new C# version: .NET 8 with C# 12, .NET 9 with C# 13, .NET 10 with C# 14. Your project's `TargetFramework` (`net10.0`) picks the runtime and library; the language version follows it by default.
+
+### Framework-dependent or self-contained
+
+A *framework-dependent* app is small and uses a runtime installed on the machine. A *self-contained* app carries its own copy of the runtime, so it runs anywhere with nothing installed, at the cost of size. Both can be published as a *single file*.
+
+<Callout kind="core">
+The <code>dotnet</code> host (<code>dotnet.exe</code> on Windows) is a small native program. For <code>dotnet app.dll</code> it reads <code>app.runtimeconfig.json</code> to learn which shared framework and version you need, applies the roll-forward rules to pick an installed runtime, loads <code>hostfxr</code> and <code>hostpolicy</code> to build the list of assemblies and native libraries (from <code>app.deps.json</code>), then loads <code>libcoreclr</code> and calls into it. CoreCLR initialises the GC heap, loads <code>System.Private.CoreLib</code> (the core of the base class library, holding <code>Object</code>, <code>String</code> and friends), finds your entry point in the metadata, and asks the JIT to compile it. All of that usually takes a few tens of milliseconds.
+</Callout>
+
+## <span class="sec-tag">The code</span>Looking at the machine from inside
+
+Most of these programs describe the computer they run on, so your output will differ. The output shown came from a Linux machine running .NET 10; press Run it to see the browser runner's answer.
+
+<Run title="1. Which runtime is this?" check="skip">
+
+```csharp
+using System.Runtime.InteropServices;
+
+Console.WriteLine($".NET version:  {Environment.Version}");
+Console.WriteLine($"Framework:     {RuntimeInformation.FrameworkDescription}");
+Console.WriteLine($"OS:            {RuntimeInformation.OSDescription}");
+Console.WriteLine($"Architecture:  {RuntimeInformation.ProcessArchitecture}");
+Console.WriteLine($"64-bit:        {Environment.Is64BitProcess}");
+Console.WriteLine($"Cores:         {Environment.ProcessorCount}");
+Console.WriteLine($"Native AOT:    {!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported}");
+Console.WriteLine($"Server GC:     {System.Runtime.GCSettings.IsServerGC}");
+```
+
+```text
+.NET version:  10.0.16
+Framework:     .NET 10.0.16
+OS:            Ubuntu 24.04.5 LTS
+Architecture:  X64
+64-bit:        True
+Cores:         4
+Native AOT:    False
+Server GC:     False
+```
+
+</Run>
+
+`IsDynamicCodeSupported` is false in a Native AOT app, because there's no JIT to compile code made at run time. Libraries check it to pick a fallback path.
+
+<Run title="2. Where the base class library lives" check="skip">
+
+```csharp
+foreach (var t in new[] { typeof(object), typeof(List<int>), typeof(File), typeof(HttpClient), typeof(Enumerable) })
+    Console.WriteLine($"{t.Name,-12} lives in {t.Assembly.GetName().Name}");
+
+Console.WriteLine();
+Console.WriteLine($"core library file: {Path.GetFileName(typeof(object).Assembly.Location)}");
+Console.WriteLine($"runtime folder:    {Path.GetDirectoryName(typeof(object).Assembly.Location)}");
+```
+
+```text
+Object       lives in System.Private.CoreLib
+List`1       lives in System.Private.CoreLib
+File         lives in System.Private.CoreLib
+HttpClient   lives in System.Net.Http
+Enumerable   lives in System.Linq
+
+core library file: System.Private.CoreLib.dll
+runtime folder:    /usr/lib/dotnet/shared/Microsoft.NETCore.App/10.0.16
+```
+
+</Run>
+
+`List<T>` shows as ``List`1``: the backtick and number are how metadata names a generic type with one type parameter.
+
+<Run title="3. What's loaded right now" check="skip">
+
+```csharp
+static void Show(string when)
+{
+    var names = AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetName().Name!).Order().ToList();
+    Console.WriteLine($"{when}: {names.Count} assemblies");
+    Console.WriteLine("  " + string.Join(", ", names.Take(8)) + (names.Count > 8 ? ", ..." : ""));
+}
+
+Show("at start");
+Console.WriteLine(UseJson());                // first use of System.Text.Json
+Show("after using JSON");
+
+static string UseJson() => System.Text.Json.JsonSerializer.Serialize(new { Hello = "world" });
+```
+
+```text
+at start: 6 assemblies
+  Program, System.Collections, System.Console, System.Linq, System.Private.CoreLib, System.Runtime
+{"Hello":"world"}
+after using JSON: 20 assemblies
+  Microsoft.Win32.Primitives, Program, System.Collections, System.Collections.Concurrent, System.Console, System.IO.Pipelines, System.Linq, System.Memory, ...
+```
+
+</Run>
+
+Assemblies load lazily, when the JIT first compiles code that needs a type from them. The JSON code is in its own method, so `System.Text.Json` and everything it depends on loaded only when `UseJson` was first called. That's part of why the first call to anything is slower than the second.
+
+<Run title="4. Methods are compiled when first called">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+long before = System.Runtime.JitInfo.GetCompiledMethodCount();
+int x = Square(7);
+long afterFirst = System.Runtime.JitInfo.GetCompiledMethodCount();
+int y = Square(8);
+long afterSecond = System.Runtime.JitInfo.GetCompiledMethodCount();
+
+Console.WriteLine($"{x} {y}");
+Console.WriteLine($"first call compiled new methods: {afterFirst > before}");
+Console.WriteLine($"second call compiled nothing new: {afterSecond == afterFirst}");
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static int Square(int n) => n * n;
+```
+
+```text
+49 64
+first call compiled new methods: True
+second call compiled nothing new: True
+```
+
+</Run>
+
+The first call to `Square` triggered the JIT; the second ran the machine code it had already made. Core 4 goes inside the JIT.
+
+<Run title="5. Startup: what dotnet run did before Main" check="skip">
+
+```csharp
+using System.Diagnostics;
+
+var process = Process.GetCurrentProcess();
+TimeSpan sinceStart = DateTime.Now - process.StartTime;
+Console.WriteLine($"time from process start to this line: about {sinceStart.TotalMilliseconds:0} ms");
+Console.WriteLine($"methods JIT-compiled so far: {System.Runtime.JitInfo.GetCompiledMethodCount()}");
+Console.WriteLine($"time spent in the JIT: {System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds:0} ms");
+Console.WriteLine($"assemblies loaded: {AppDomain.CurrentDomain.GetAssemblies().Length}");
+Console.WriteLine($"memory in use: {GC.GetTotalMemory(false) / 1024} KB on the managed heap, {process.WorkingSet64 / 1024 / 1024} MB for the whole process");
+```
+
+```text
+time from process start to this line: about 19 ms
+methods JIT-compiled so far: 10
+time spent in the JIT: 3 ms
+assemblies loaded: 9
+memory in use: 64 KB on the managed heap, 30 MB for the whole process
+```
+
+</Run>
+
+Only a handful of methods needed the JIT. The base class library ships *ReadyToRun*: precompiled machine code stored inside its DLLs, so the runtime's startup code and `Console` were ready to run without compiling. The JIT still recompiles the hot parts later, with better optimisations (Core 4).
+
+## <span class="sec-tag">The project</span>Trace dotnet run, step by step
+
+Here's what to try on your own computer to see every stage from the outside. Each command is safe to run in an empty folder.
+
+```text
+dotnet --info                          # SDKs and runtimes installed, and which SDK this folder uses
+dotnet new console -n Trace && cd Trace
+dotnet build -v n                      # watch MSBuild call the C# compiler (csc) on your files
+ls bin/Debug/net10.0/                  # Trace.dll (your IL), Trace (the apphost), *.runtimeconfig.json, *.deps.json
+cat bin/Debug/net10.0/Trace.runtimeconfig.json
+```
+
+The runtime config is the host's instructions:
+
+```json
+{
+  "runtimeOptions": {
+    "tfm": "net10.0",
+    "framework": { "name": "Microsoft.NETCore.App", "version": "10.0.0" },
+    "configProperties": { "System.Runtime.Serialization.EnableUnsafeBinaryFormatterSerialization": false }
+  }
+}
+```
+
+Now run it three ways and compare:
+
+```text
+dotnet bin/Debug/net10.0/Trace.dll     # the host reads runtimeconfig, finds a runtime, starts CoreCLR
+./bin/Debug/net10.0/Trace              # the apphost: a tiny native launcher that does the same
+DOTNET_ROLL_FORWARD=Major dotnet bin/Debug/net10.0/Trace.dll   # allow a newer major runtime if 10 is missing
+```
+
+Turn on the host's own tracing to watch it choose:
+
+```text
+COREHOST_TRACE=1 COREHOST_TRACE_VERBOSITY=3 dotnet bin/Debug/net10.0/Trace.dll 2>&1 | grep -i -E "framework|resolved|coreclr" | head
+```
+
+You'll see it read the runtime config, list the installed frameworks, resolve `Microsoft.NETCore.App` to a folder, and load `libcoreclr`. Finally, publish the same program two other ways and compare sizes:
+
+```text
+dotnet publish -c Release --self-contained -r linux-x64 -o out-sc      # ~70 MB: carries its own runtime
+dotnet publish -c Release -p:PublishAot=true -r linux-x64 -o out-aot   # ~1-2 MB: native code, no JIT
+```
+
+Run `time ./out-aot/Trace` and `time ./out-sc/Trace`: the Native AOT version starts noticeably faster because there's nothing to JIT.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does the C# compiler produce?", o:["Machine code for your CPU","An assembly of IL plus metadata","JavaScript","A Docker image"], a:1, w:"The runtime's JIT (or Native AOT at publish time) turns IL into machine code."},
+{q:"A user wants to run your framework-dependent app. What do they need?", o:["The SDK","The .NET runtime","Visual Studio","Nothing"], a:1, w:"The SDK is for building. A self-contained or Native AOT app needs nothing installed."},
+{q:"Where do List<T> and File come from?", o:["The C# language","The base class library","The operating system","NuGet"], a:1, w:"They live in System.Private.CoreLib, part of the base class library that ships with the runtime."},
+{q:"Which C# version ships with .NET 10?", o:["C# 10","C# 12","C# 14","C# 13"], a:2, w:"C# and .NET version numbers differ: .NET 8 had C# 12, .NET 9 had C# 13, .NET 10 has C# 14."},
+{q:"What's the main trade-off of Native AOT?", o:["Slower startup","No JIT, so no generating or loading code at run time, and limited reflection","Larger files than self-contained","Only works on Windows"], a:1, w:"In exchange you get fast startup and a small footprint."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Which framework am I on?
+
+Write a program that prints a friendly message like "Running on .NET 10 (LTS) on Linux x64" using `Environment.Version` and `RuntimeInformation`, deciding LTS from whether the major version is even.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Friendly runtime name">
+
+```csharp
+using System.Runtime.InteropServices;
+
+int major = Environment.Version.Major;
+string support = major % 2 == 0 ? "LTS, three years of support" : "STS, eighteen months of support";
+string os = OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "macOS" : OperatingSystem.IsLinux() ? "Linux" : "another OS";
+Console.WriteLine($"Running on .NET {major} ({support}) on {os} {RuntimeInformation.ProcessArchitecture}");
+```
+
+```text
+Running on .NET 10 (LTS, three years of support) on Linux X64
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Lazy loading
+
+Write a program that shows `System.Xml` isn't loaded until you first use an `XmlDocument`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Lazy assembly loading">
+
+```csharp
+bool Loaded(string name) => AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name == name);
+
+Console.WriteLine($"System.Private.Xml loaded at start: {Loaded("System.Private.Xml")}");
+UseXml();
+Console.WriteLine($"after using XmlDocument: {Loaded("System.Private.Xml")}");
+
+static void UseXml()
+{
+    var doc = new System.Xml.XmlDocument();
+    doc.LoadXml("<score><note>C</note></score>");
+    Console.WriteLine($"root element: {doc.DocumentElement!.Name}");
+}
+```
+
+```text
+System.Private.Xml loaded at start: False
+root element: score
+after using XmlDocument: True
+```
+
+</Run>
+
+The XML code is in its own method so the JIT only needs `System.Private.Xml` when `UseXml` is compiled, at its first call. Had it been inline in the top-level code, the assembly would load as soon as that code was compiled, before the first `Console.WriteLine` ran.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Pick the deployment
+
+For each, choose framework-dependent, self-contained, or Native AOT: (a) a command-line tool your team installs with `dotnet tool install`, (b) a game server in a container that must start in milliseconds, (c) a desktop app for customers who may not have .NET installed, (d) a plugin-based app that loads assemblies at run time.
+
+<details>
+<summary>Show the answer</summary>
+
+- (a) Framework-dependent: everyone using `dotnet tool` already has the runtime, and the package stays small.
+- (b) Native AOT: fast start and small images. Check that your libraries are AOT-compatible.
+- (c) Self-contained (often single-file): no runtime install needed, and it can still use reflection freely.
+- (d) Framework-dependent or self-contained, not Native AOT: loading new code at run time needs the JIT.
+
+</details>
+</div>

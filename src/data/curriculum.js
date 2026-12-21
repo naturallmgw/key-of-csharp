@@ -52,8 +52,8 @@ export const T = [
 ['a14','Testing','i','xUnit, Arrange-Act-Assert, theories and test data, fakes and mocks, testing async code, code coverage','A test suite for the bank account from Types 1','testing']]},
 
 {id:'k',num:'IV',name:'Core: .NET underneath',tag:'Core',blurb:'What happens below your code: the runtime, IL, the JIT compiler, the garbage collector and what the compiler quietly writes for you. Each module says when you are ready for it.',mods:[
-['k1','What .NET actually is','x','SDK vs runtime vs base class library, the CLR, CoreCLR, Mono and NativeAOT, .NET versions vs C# versions, the dotnet host','Trace what happens between typing dotnet run and Main starting',null,'Foundations 1'],
-['k2','From C# to IL','x','Roslyn, assemblies and metadata, the evaluation stack, the common IL instructions, reading IL in ILSpy and SharpLab','Predict the IL for five snippets, then check',null,'Foundations 5'],
+['k1','What .NET actually is','x','SDK vs runtime vs base class library, the CLR, CoreCLR, Mono and NativeAOT, .NET versions vs C# versions, the dotnet host','Trace what happens between typing dotnet run and Main starting','what-dotnet-is','Foundations 1'],
+['k2','From C# to IL','x','Roslyn, assemblies and metadata, the evaluation stack, the common IL instructions, reading IL in ILSpy and SharpLab','Predict the IL for five snippets, then check','csharp-to-il','Foundations 5'],
 ['k3','Value types, reference types and boxing','x','Stack and managed heap, the object header and method table pointer, copying vs sharing, boxing and unboxing, what each costs','Count the allocations in a program, then remove them','value-reference','Types 6'],
 ['k4','The JIT compiler','x','When methods get compiled, tiered compilation, on-stack replacement, dynamic PGO, inlining, ReadyToRun and NativeAOT, reading the assembly it produces','Watch a hot loop get recompiled faster',null,'Core 2'],
 ['k5','The garbage collector','x','How allocation works, mark and compact, generations 0, 1 and 2, the large and pinned object heaps, workstation vs server GC, measuring pauses','Make a program pause, then make it stop pausing',null,'Core 3'],

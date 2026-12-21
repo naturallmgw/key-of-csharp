@@ -1,0 +1,13 @@
+from svg import Fig
+f = Fig(880, 300)
+f.text(20, 28, 'A virtual call is two loads and a jump through the method table', size=14, weight=700, mono=False)
+f.rect(24, 64, 220, 120, fill='a', stroke='a', op=.12)
+f.text(40, 88, 'Dog object', size=12.5, weight=700); f.lines(40, 114, ['header', 'MT ptr  ----->', 'Name, Age'], size=12)
+f.rect(330, 54, 260, 200, fill='o', stroke='o', op=.12)
+f.text(346, 78, 'MethodTable for Dog', size=12.5, weight=700)
+f.lines(346, 104, ['base type: Animal', 'interface map', 'slot 0: ToString', 'slot 1: Equals', 'slot 4: Speak -> Dog.Speak', 'slot 5: Eat   -> Animal.Eat'], size=11.5)
+f.arrow(200, 136, 328, 110)
+f.rect(650, 140, 210, 60, fill='f', stroke='f', op=.12); f.text(666, 166, 'Dog.Speak code', size=12, weight=700); f.text(666, 186, '(machine code)', size=11, fill='mute')
+f.arrow(560, 180, 648, 170)
+f.text(24, 284, 'Generic code over reference types shares one copy; over each value type, the JIT makes its own specialised copy.', size=12)
+f.save('k7-types')
