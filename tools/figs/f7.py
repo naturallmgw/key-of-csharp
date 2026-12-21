@@ -1,0 +1,23 @@
+from svg import Fig
+f = Fig(880, 380)
+f.text(20, 28, 'The collections you will use every day, and the shape of each', size=14, weight=700, mono=False)
+f.text(20, 62, 'int[] a', size=13, weight=700); f.text(120, 62, 'fixed length, items side by side, a[i] is instant', size=12, fill='mute')
+f.cells(20, 72, ['4', '8', '15', '16', '23'], w=44, col='f', labels=['0', '1', '2', '3', '4'])
+f.text(300, 94, 'a[^1] is 23, a[1..3] is { 8, 15 }', size=12)
+f.text(20, 148, 'List<int>', size=13, weight=700); f.text(120, 148, 'an array inside that grows: Count 5, Capacity 8', size=12, fill='mute')
+f.cells(20, 158, ['4', '8', '15', '16', '23', '', '', ''], w=44, col='o', hi=range(5))
+f.text(390, 180, 'full? copy into an array twice the size', size=12)
+f.text(20, 232, 'Dictionary<string,int>', size=13, weight=700)
+pairs = [('"ana"', '120'), ('"bo"', '95'), ('"cy"', '88')]
+for i, (k, v) in enumerate(pairs):
+    f.rect(20, 244 + i * 34, 80, 28, fill='a', stroke='a', op=.14, r=5); f.text(30, 263 + i * 34, k, size=12)
+    f.arrow(102, 258 + i * 34, 140, 258 + i * 34, stroke='mute')
+    f.rect(142, 244 + i * 34, 60, 28, fill='a', stroke='a', op=.06, r=5); f.text(152, 263 + i * 34, v, size=12)
+f.text(220, 263, 'look up by key, about as fast as a[i]', size=12)
+f.text(220, 285, 'keys are unique; order is not guaranteed', size=12, fill='mute')
+f.text(520, 232, 'HashSet<T>  unique items, fast Contains', size=12.5)
+f.text(520, 262, 'Queue<T>    first in, first out', size=12.5)
+f.cells(520, 272, ['a', 'b', 'c'], w=34, col='k'); f.text(630, 293, '← Dequeue    Enqueue →', size=11, fill='mute')
+f.text(520, 330, 'Stack<T>    last in, first out', size=12.5)
+f.cells(520, 340, ['x', 'y', 'z'], w=34, col='u'); f.text(630, 361, 'Push / Pop at the end →', size=11, fill='mute')
+f.save('f7-collections')

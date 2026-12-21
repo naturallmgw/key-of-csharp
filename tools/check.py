@@ -24,6 +24,8 @@ def run_one(code, props):
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, 'Program.cs')
         open(f, 'w').write(code + '\n')
+        # Behave like a normal `dotnet new console` project, not a file-based app (which turns on Native AOT checks).
+        open(os.path.join(d, 'Directory.Build.props'), 'w').write('<Project><PropertyGroup><PublishAot>false</PublishAot></PropertyGroup></Project>')
         cfg = ['-c', 'Release'] if 'release' in props.get('check', '') else []
         r = subprocess.run(['dotnet', 'build', f] + cfg, capture_output=True, text=True, cwd=d)
         msgs = sorted(set(l.strip().split(' [')[0].replace(d + '/', '') for l in (r.stdout + r.stderr).splitlines() if re.search(r'(warning|error) [A-Z]+\d+', l)))

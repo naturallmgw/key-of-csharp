@@ -1,0 +1,458 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Projects, packages and debugging"
+track: f
+module: f10
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Real programs are more than one file. This lesson explains .csproj and .sln files, the dotnet commands you'll use daily, NuGet packages, and the debugger: breakpoints, stepping, watches and the call stack. It also covers turning warnings into errors and letting analyzers find bugs for you. The project is a broken program with five planted bugs for you to find and fix."
+next:
+  href: lessons/linq/
+  label: "Next: LINQ"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A solution holds projects
+
+<Fig name="f10-projects" wide caption="A <b>solution</b> (<code>.sln</code> or the newer <code>.slnx</code>) groups projects. Each <b>project</b> (<code>.csproj</code>) builds one program or library, lists the NuGet packages it uses, and can reference other projects. The <code>dotnet</code> command drives all of it." />
+
+Three ideas carry this lesson:
+
+1. **The `.csproj` file is the recipe.** It names the target framework, the kind of output, and the packages and projects it depends on. Since .NET 5 it's short, because the SDK supplies sensible defaults: every `.cs` file in the folder is included automatically.
+2. **The debugger beats `Console.WriteLine`.** Pausing a program and looking at every variable, the call stack and the exact line it's on answers in seconds what print statements answer in an afternoon. Learn the five keys: set a breakpoint, continue, step over, step into, step out.
+3. **Let the compiler find bugs for you.** Warnings are often real bugs. Nullable warnings catch null crashes before they happen, and `<TreatWarningsAsErrors>` makes sure nobody ignores them.
+
+## <span class="sec-tag">The theory</span>Projects, packages and the debugger
+
+### The project file
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Spectre.Console" Version="0.50.0" />
+    <ProjectReference Include="..\Engine\Engine.csproj" />
+  </ItemGroup>
+</Project>
+```
+
+- `OutputType` is `Exe` for a program; leave it out for a class library (a `.dll` other projects use).
+- `TargetFramework` picks the .NET version. `net10.0` is the current long-term support release.
+- `ImplicitUsings` adds `using System;`, `System.Linq` and other common namespaces for you.
+- `Nullable` turns on null-safety warnings (Types 9).
+
+### The commands
+
+`dotnet new console -o Name` (or `classlib`, `xunit`, `web`), `dotnet new sln` and `dotnet sln add`, `dotnet add package`, `dotnet add reference`, `dotnet build`, `dotnet run`, `dotnet test`, `dotnet publish`. `dotnet watch run` rebuilds and reruns whenever you save. In .NET 10 you can also run a single file directly with `dotnet run app.cs`, which is handy for scripts and experiments.
+
+### NuGet packages
+
+NuGet (nuget.org) is .NET's package library, with hundreds of thousands of packages. `dotnet add package Humanizer` adds a `PackageReference`; `dotnet build` downloads it. Prefer well-known, actively maintained packages, check their licence, and don't add a package for something the base library already does. Microsoft's own libraries, such as `System.Text.Json`, ship with .NET and need no package.
+
+### Debug and Release
+
+`dotnet build` makes a **Debug** build: the compiler doesn't optimise, so the debugger can show every variable and step line by line. `dotnet build -c Release` makes an optimised build for shipping and for measuring speed. Code inside `#if DEBUG ... #endif` is only compiled into Debug builds, and `Debug.Assert(condition)` checks happen only there too.
+
+### The debugger
+
+In Visual Studio, VS Code or Rider, click in the margin to set a **breakpoint**, then start with debugging (F5). When the program reaches that line it pauses, before running it. Then:
+
+| Key (VS / VS Code) | Does |
+|---|---|
+| F5 | continue to the next breakpoint |
+| F10 | step over: run this line, including any calls it makes |
+| F11 | step into: go inside the method this line calls |
+| Shift+F11 | step out: finish this method and pause in the caller |
+
+While paused, hover over variables, add expressions to the **Watch** window, and read the **Call Stack** window, which shows how you got here, one method per line. A **conditional breakpoint** (right-click the breakpoint) only pauses when an expression is true, such as `i == 9000`, which saves pressing F5 nine thousand times. Exceptions pause the debugger at the line that threw them.
+
+### Reading a stack trace
+
+When an exception escapes, .NET prints its type, message and a stack trace. Read it from the top: the first line is where it was thrown; lines below are the callers. Look for the first line that's in *your* code; that's usually where the bug is.
+
+<Callout kind="core">
+The debugger works because the compiler writes a <code>.pdb</code> file (program database) next to your <code>.dll</code>. It maps each IL instruction back to a file and line, and stores your variable names. In a Release build the JIT may keep a variable only in a register, delete it, or inline a whole method, which is why stepping through Release code jumps around and some variables show as "optimised away". Core 4 shows what the JIT does to your code.
+</Callout>
+
+## <span class="sec-tag">The code</span>Tools in code
+
+<Run title="1. Where am I running?">
+
+```csharp
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+Console.WriteLine($".NET version: {Environment.Version.Major}");
+Console.WriteLine($"C# runtime description starts with: {RuntimeInformation.FrameworkDescription.Split(' ')[0]}");
+Console.WriteLine($"64-bit process: {Environment.Is64BitProcess}");
+Console.WriteLine($"assembly name: {Assembly.GetEntryAssembly()?.GetName().Name}");
+Console.WriteLine($"processors: more than zero: {Environment.ProcessorCount > 0}");
+
+#if DEBUG
+Console.WriteLine("This is a Debug build");
+#else
+Console.WriteLine("This is a Release build");
+#endif
+```
+
+```text
+.NET version: 10
+C# runtime description starts with: .NET
+64-bit process: True
+assembly name: Program
+processors: more than zero: True
+This is a Debug build
+```
+
+</Run>
+
+<Run title="2. Debug.Assert and conditional code">
+
+```csharp
+using System.Diagnostics;
+
+int Average(int[] values)
+{
+    Debug.Assert(values.Length > 0, "Average needs at least one value");
+    int sum = 0;
+    foreach (int v in values) sum += v;
+    return sum / values.Length;
+}
+
+Console.WriteLine(Average([4, 8, 6]));
+
+[Conditional("DEBUG")]
+static void Log(string message) => Console.WriteLine($"[debug] {message}");
+
+Log("this line only appears in Debug builds; in Release the call itself is removed");
+Console.WriteLine("done");
+```
+
+```text
+6
+[debug] this line only appears in Debug builds; in Release the call itself is removed
+done
+```
+
+</Run>
+
+`Debug.Assert` documents an assumption and stops a Debug build loudly when it's broken; in Release the check disappears. A method marked `[Conditional("DEBUG")]` vanishes the same way, calls and all.
+
+<Run title="3. Reading a stack trace">
+
+```csharp
+try
+{
+    Game.Start();
+}
+catch (Exception e)
+{
+    Console.WriteLine($"{e.GetType().Name}: {e.Message}");
+    foreach (string line in (e.StackTrace ?? "").Split('\n'))
+    {
+        string where = line.Trim();
+        int inAt = where.IndexOf(" in ");           // drop file paths, which differ per machine
+        Console.WriteLine("  " + (inAt > 0 ? where[..inAt] : where));
+    }
+}
+
+static class Game
+{
+    public static void Start() => LoadLevel(3);
+    static void LoadLevel(int n) => SpawnEnemies(new int[n]);
+    static void SpawnEnemies(int[] slots)
+    {
+        for (int i = 0; i <= slots.Length; i++)    // bug: <= should be <
+            slots[i] = i * 10;
+    }
+}
+```
+
+```text
+IndexOutOfRangeException: Index was outside the bounds of the array.
+  at Game.SpawnEnemies(Int32[] slots)
+  at Game.LoadLevel(Int32 n)
+  at Game.Start()
+  at Program.<Main>$(String[] args)
+```
+
+</Run>
+
+The top line, `SpawnEnemies`, is where it broke; the lines below show the route there. The `<=` in the loop is the bug, the classic "off by one". In the debugger you'd see `i` equal to `slots.Length` at the moment it threw.
+
+<Run title="4. Stopwatch: measure before you guess" check="release">
+
+```csharp
+using System.Diagnostics;
+
+var ids = new List<int>();
+for (int i = 0; i < 20_000; i++) ids.Add(i * 3);
+var idSet = new HashSet<int>(ids);
+
+var sw = Stopwatch.StartNew();
+int hits1 = 0;
+for (int q = 0; q < 20_000; q++) if (ids.Contains(q)) hits1++;
+long listTicks = sw.ElapsedTicks;
+
+sw.Restart();
+int hits2 = 0;
+for (int q = 0; q < 20_000; q++) if (idSet.Contains(q)) hits2++;
+long setTicks = sw.ElapsedTicks;
+
+Console.WriteLine($"both found {hits1} = {hits2}");
+Console.WriteLine($"HashSet more than 20 times faster here: {listTicks > 20 * setTicks}");
+Console.WriteLine($"timer resolution: {Stopwatch.Frequency >= 1_000_000} (at least a million ticks a second)");
+```
+
+```text
+both found 6667 = 6667
+HashSet more than 20 times faster here: True
+timer resolution: True (at least a million ticks a second)
+```
+
+</Run>
+
+`Stopwatch` is the simple way to time code: start it, run the code, read `Elapsed` or `ElapsedTicks`. Time a Release build, run the code once first to warm it up when you can, and compare two versions on the same machine rather than trusting one number. Core 12 shows BenchmarkDotNet, which does all of that properly.
+
+<Run title="5. Warnings that are really bugs">
+
+```csharp
+string? FindPlayer(string name) => name == "Ana" ? "Ana the Mage" : null;
+
+string? found = FindPlayer("Bo");
+// Console.WriteLine(found.Length);   // warning CS8602: possible null reference, and a crash at run time
+Console.WriteLine(found?.Length ?? 0);
+
+int lives = 3;
+if (lives == 3) Console.WriteLine("full lives");   // writing lives = 3 here would be error CS0029
+
+var names = new List<string> { "Ana", "Bo" };
+foreach (var n in names) Console.WriteLine(n);
+```
+
+```text
+0
+full lives
+Ana
+Bo
+```
+
+</Run>
+
+The commented-out line would compile with a warning and crash. Turning on `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` makes warnings like that stop the build, so they get fixed instead of piling up.
+
+## <span class="sec-tag">The project</span>Five planted bugs
+
+This program is meant to read a list of scores, ignore invalid ones, and report the count, average, best score and grade of each player. It has five bugs. Read it, run it, compare the output with what it *should* print, and find them before opening the fixed version. Treat it as debugger practice: in your editor, set a breakpoint inside the loop and watch the variables.
+
+<Run title="6. The buggy report">
+
+```csharp
+string[] lines = ["Ana 91", "Bo 78", "Cy abc", "Dee 64", "Eli 100", "Fay -5"];
+
+int count = 0, total = 0, best = 0;
+string bestName = "";
+foreach (string line in lines)
+{
+    string[] parts = line.Split(' ');
+    if (!int.TryParse(parts[1], out int score) && score >= 0 && score <= 100) continue;
+    count++;
+    total += score;
+    if (score > best) best = score; bestName = parts[0];
+    Console.WriteLine($"{parts[0],-4} {score,3} {Grade(score)}");
+}
+Console.WriteLine($"{count} valid, average {total / count}, best {bestName} with {best}");
+
+static char Grade(int s) => s switch { > 90 => 'A', > 80 => 'B', > 70 => 'C', > 60 => 'D', _ => 'F' };
+```
+
+```text
+Ana   91 A
+Bo    78 C
+Dee   64 D
+Eli  100 A
+Fay   -5 F
+5 valid, average 65, best Fay with 100
+```
+
+</Run>
+
+<details>
+<summary>Show the five bugs and the fixed program</summary>
+
+1. **`!int.TryParse(...) && score >= 0 ...`**: the `!` only applies to `TryParse`, so the range check is joined wrongly, and invalid scores like −5 get through. The skip condition should be "didn't parse, *or* out of range": `!int.TryParse(...) || score < 0 || score > 100`.
+2. **`if (score > best) best = score; bestName = parts[0];`**: without braces, only the first statement belongs to the `if`. `bestName` is overwritten on every line. Always use braces.
+3. **`total / count`** is integer division, so the average loses its fraction.
+4. **`Grade`** uses `> 90`, so exactly 90 is a B, not an A. The boundaries should be `>= 90`, `>= 80`, and so on.
+5. **`total / count`** also crashes with `DivideByZeroException` if no line is valid. Guard it.
+
+<Run title="The fixed report">
+
+```csharp
+string[] lines = ["Ana 91", "Bo 78", "Cy abc", "Dee 64", "Eli 100", "Fay -5", "Gus 90"];
+
+int count = 0, total = 0, best = -1;
+string bestName = "";
+foreach (string line in lines)
+{
+    string[] parts = line.Split(' ');
+    if (!int.TryParse(parts[1], out int score) || score < 0 || score > 100)
+    {
+        Console.WriteLine($"{parts[0],-4} skipped ({parts[1]})");
+        continue;
+    }
+    count++;
+    total += score;
+    if (score > best)
+    {
+        best = score;
+        bestName = parts[0];
+    }
+    Console.WriteLine($"{parts[0],-4} {score,3} {Grade(score)}");
+}
+if (count == 0) Console.WriteLine("no valid scores");
+else Console.WriteLine($"{count} valid, average {(double)total / count:F1}, best {bestName} with {best}");
+
+static char Grade(int s) => s switch { >= 90 => 'A', >= 80 => 'B', >= 70 => 'C', >= 60 => 'D', _ => 'F' };
+```
+
+```text
+Ana   91 A
+Bo    78 C
+Cy   skipped (abc)
+Dee   64 D
+Eli  100 A
+Fay  skipped (-5)
+Gus   90 A
+5 valid, average 84.6, best Eli with 100
+```
+
+</Run>
+
+</details>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which file lists a project's target framework and NuGet packages?", o:["Program.cs","The .csproj file","The .sln file","bin/Debug"], a:1, w:"The .csproj is the project's recipe. The .sln only groups projects together."},
+{q:"You're paused on a line that calls LoadLevel(). Which command goes inside LoadLevel?", o:["Step over (F10)","Step into (F11)","Continue (F5)","Step out (Shift+F11)"], a:1, w:"Step into enters the called method. Step over runs the whole call and stops on the next line."},
+{q:"A stack trace's top line names SpawnEnemies, then LoadLevel, then Start, then Main. Where was the exception thrown?", o:["Main","Start","LoadLevel","SpawnEnemies"], a:3, w:"The top line is where it was thrown. The lines below are the callers, back to Main."},
+{q:"Why measure speed with a Release build?", o:["Debug builds can't be timed","Release turns on optimisations, so Debug timings don't reflect what users will see","Release builds include the debugger","There's no difference"], a:1, w:"Debug builds skip optimisations to make debugging easy, so they can be much slower."},
+{q:"What does <TreatWarningsAsErrors>true</TreatWarningsAsErrors> do?", o:["Hides warnings","Turns every compiler warning into a build-stopping error","Fixes warnings automatically","Only affects Release builds"], a:1, w:"It forces warnings to be dealt with instead of ignored."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Your first solution
+
+On your own computer, make a solution with a console app and a class library, and call the library from the app:
+
+```shell
+dotnet new sln -n Arcade
+dotnet new console -o Arcade.App
+dotnet new classlib -o Arcade.Core
+dotnet sln add Arcade.App Arcade.Core
+dotnet add Arcade.App reference Arcade.Core
+```
+
+Put a `public static class Dice` with a `Roll()` method in the library and print a roll from the app with `dotnet run --project Arcade.App`.
+
+<details>
+<summary>Show what to check</summary>
+
+`Arcade.App.csproj` now contains a `<ProjectReference>` to the library. Building the app builds the library first, and `bin/Debug/net10.0/` of the app contains both `Arcade.App.dll` and `Arcade.Core.dll`. The class must be `public`: by default a top-level class is `internal`, visible only inside its own project, and the compiler will say that `Dice` is inaccessible due to its protection level.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fix the slow loop
+
+Program 4 calls `data.ToList()` inside the loop. Rewrite it to do the same useful work (add the first 10 numbers) without copying anything, and time both versions on 20,000 numbers instead of two million.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Slow and fast" check="release">
+
+```csharp
+using System.Diagnostics;
+
+int[] data = new int[20_000];
+for (int i = 0; i < data.Length; i++) data[i] = i % 1000;
+
+var sw = Stopwatch.StartNew();
+long slow = 0;
+for (int i = 0; i < data.Length; i++)
+    if (data.ToList().Count > 0 && i < 10) slow += data[i];
+long slowTicks = sw.ElapsedTicks;
+
+sw.Restart();
+long fast = 0;
+for (int i = 0; i < Math.Min(10, data.Length); i++) fast += data[i];
+long fastTicks = sw.ElapsedTicks;
+
+Console.WriteLine($"same answer: {slow == fast} ({fast})");
+Console.WriteLine($"fast version over 100 times quicker: {slowTicks > 100 * fastTicks}");
+```
+
+```text
+same answer: True (45)
+fast version over 100 times quicker: True
+```
+
+</Run>
+
+The slow version copies 20,000 numbers 20,000 times: 400 million copies for ten additions.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A conditional breakpoint, in code
+
+This loop goes wrong somewhere after many passes. In a debugger you'd set a conditional breakpoint `balance < 0`. Do the same thing in code: stop and print `i` and the balance the first time it goes negative, using `Debugger.Break()` only if a debugger is attached.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Stop where it goes wrong">
+
+```csharp
+using System.Diagnostics;
+
+decimal balance = 1000m;
+for (int i = 1; i <= 100; i++)
+{
+    balance -= i % 7 == 0 ? 120m : 5m;
+    if (balance < 0)
+    {
+        Console.WriteLine($"went negative on pass {i}: {balance}");
+        if (Debugger.IsAttached) Debugger.Break();   // pauses only under a debugger
+        break;
+    }
+}
+```
+
+```text
+went negative on pass 49: -50
+```
+
+</Run>
+
+`Debugger.Break()` acts like a breakpoint written in code. Guarding it with `Debugger.IsAttached` keeps it from doing anything when the program runs normally.
+
+</details>
+</div>

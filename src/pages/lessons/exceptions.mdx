@@ -1,0 +1,599 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Exceptions and errors"
+track: f
+module: f8
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Things go wrong: files go missing, users type letters where numbers belong, networks drop. C# reports these problems with exceptions. You'll learn try, catch and finally, how to throw your own, the exception hierarchy, exception filters, custom exception types, and the TryParse pattern for problems that aren't really exceptional. The project is an input reader that never crashes on bad input."
+next:
+  href: lessons/files-and-io/
+  label: "Next: Files, input and output"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>An exception climbs the stack
+
+<Fig name="f8-exceptions" wide caption="When <code>int.Parse</code> can't read its text, it <b>throws</b> a <code>FormatException</code>. The runtime abandons each method on the way up, running any <code>finally</code> blocks, until it finds a <code>catch</code> that matches the exception's type." />
+
+Three ideas carry this lesson:
+
+1. **An exception means "this method couldn't do its job".** Throwing stops the method immediately and hands the problem to whoever called it. Code that can't sensibly fix the problem should let it pass upward, not catch it and carry on in a broken state.
+2. **Catch specific exceptions, where you can do something useful.** `catch (FormatException)` near the input code can ask again. A bare `catch (Exception)` deep inside the program hides bugs. A good place for a catch-all is the very top of the program, to log the error before exiting.
+3. **Expected failures shouldn't be exceptions.** A user typing "abc" isn't exceptional; it happens all the time. Use `TryParse`, `TryGetValue` and similar methods that return `false`, and keep exceptions for things that really shouldn't happen.
+
+## <span class="sec-tag">The theory</span>Throwing, catching and cleaning up
+
+### try, catch, finally
+
+```csharp
+try
+{
+    int n = int.Parse(text);          // may throw
+    Console.WriteLine(100 / n);       // may throw too
+}
+catch (FormatException)
+{
+    Console.WriteLine("Not a number");
+}
+catch (DivideByZeroException e)
+{
+    Console.WriteLine($"Can't divide: {e.Message}");
+}
+finally
+{
+    Console.WriteLine("This runs whatever happened");
+}
+```
+
+The first `catch` whose type matches wins, so list the most specific types first. `finally` runs when the `try` block ends in any way: normally, by an exception, or by `return`. It's for cleanup that must always happen; Advanced 7 shows `using`, which writes the common case for you.
+
+### The exception hierarchy
+
+Every exception derives from `System.Exception`. Ones you'll meet often:
+
+| Exception | Usually means |
+|---|---|
+| `ArgumentException`, `ArgumentNullException`, `ArgumentOutOfRangeException` | a caller passed a bad value |
+| `InvalidOperationException` | the object isn't in a state where this is allowed |
+| `NullReferenceException` | you used a variable that holds `null` (a bug to fix, not to catch) |
+| `IndexOutOfRangeException`, `KeyNotFoundException` | a bad index or key |
+| `FormatException`, `OverflowException` | text that isn't a number, or a number that doesn't fit |
+| `IOException`, `FileNotFoundException` | the file system said no |
+| `NotImplementedException` | a placeholder you haven't written yet |
+
+An exception carries a `Message`, a `StackTrace` showing where it came from, and an `InnerException` when one error caused another.
+
+### Throwing
+
+`throw new ArgumentOutOfRangeException(nameof(amount), "Amount must be positive");`. Throw early, at the point where you first know something is wrong, so the stack trace points at the real cause. The guard helpers do the common checks in one line: `ArgumentNullException.ThrowIfNull(name);`, `ArgumentOutOfRangeException.ThrowIfNegative(amount);`.
+
+Inside a `catch`, a bare `throw;` re-throws the same exception and keeps its original stack trace. `throw e;` restarts the trace at that line, hiding where the error really began, so avoid it.
+
+### Filters and custom exceptions
+
+`catch (HttpRequestException e) when (e.StatusCode == HttpStatusCode.NotFound)` catches only when the condition is true; otherwise the exception keeps climbing as if this `catch` weren't there.
+
+Make your own exception type when callers need to tell your error apart from others: derive from `Exception`, add the usual constructors and any useful properties. Name it with the `Exception` suffix.
+
+<Callout kind="core">
+Throwing is slow compared with a normal return: the runtime has to capture a stack trace and search for a handler, walking up the stack frame by frame and running <code>finally</code> blocks. On .NET 10 a throw and catch costs a few microseconds, thousands of times more than returning <code>false</code>. That's fine for rare errors and a real cost when used for everyday control flow, which is one more reason for the <code>TryParse</code> pattern. Core 6 looks at what else runs during that stack walk.
+</Callout>
+
+## <span class="sec-tag">The code</span>Exceptions at work
+
+<Run title="1. try, catch, finally">
+
+```csharp
+foreach (string text in new[] { "25", "abc", "0", "99999999999" })
+{
+    try
+    {
+        int n = int.Parse(text);
+        Console.WriteLine($"{text}: 100 / {n} = {100 / n}");
+    }
+    catch (FormatException)
+    {
+        Console.WriteLine($"{text}: not a number");
+    }
+    catch (OverflowException)
+    {
+        Console.WriteLine($"{text}: too big for an int");
+    }
+    catch (DivideByZeroException e)
+    {
+        Console.WriteLine($"{text}: {e.Message}");
+    }
+    finally
+    {
+        Console.WriteLine("  (finally ran)");
+    }
+}
+```
+
+```text
+25: 100 / 25 = 4
+  (finally ran)
+abc: not a number
+  (finally ran)
+0: Attempted to divide by zero.
+  (finally ran)
+99999999999: too big for an int
+  (finally ran)
+```
+
+</Run>
+
+<Run title="2. How an exception climbs, and finally on the way">
+
+```csharp
+try
+{
+    LoadGame("level=seven");
+}
+catch (FormatException e)
+{
+    Console.WriteLine($"Main caught: {e.GetType().Name}");
+    Console.WriteLine($"Message: {e.Message}");
+}
+
+static void LoadGame(string save)
+{
+    Console.WriteLine("LoadGame: opening log");
+    try
+    {
+        int level = ReadLevel(save);
+        Console.WriteLine($"LoadGame: level {level}");     // never reached
+    }
+    finally
+    {
+        Console.WriteLine("LoadGame: closing log (finally)");
+    }
+}
+
+static int ReadLevel(string save)
+{
+    Console.WriteLine("ReadLevel: parsing");
+    string value = save.Split('=')[1];
+    return int.Parse(value);          // throws, and ReadLevel ends here
+}
+```
+
+```text
+LoadGame: opening log
+ReadLevel: parsing
+LoadGame: closing log (finally)
+Main caught: FormatException
+Message: The input string 'seven' was not in a correct format.
+```
+
+</Run>
+
+`ReadLevel` has no `try`, so it simply stops. `LoadGame`'s `finally` runs, then the exception continues to `Main`, which catches it. "level 7" is never printed.
+
+<Run title="3. Throwing, guard clauses and re-throwing">
+
+```csharp
+var account = new Account(100);
+try { account.Withdraw(-5); }
+catch (ArgumentOutOfRangeException e) { Console.WriteLine($"1: {e.Message}"); }
+
+try { account.Withdraw(500); }
+catch (InvalidOperationException e) { Console.WriteLine($"2: {e.Message}"); }
+
+account.Withdraw(30);
+Console.WriteLine($"3: balance {account.Balance}");
+
+try { Greet(null!); }
+catch (ArgumentNullException e) { Console.WriteLine($"4: {e.ParamName} was null"); }
+
+try
+{
+    try { int.Parse("x"); }
+    catch (FormatException)
+    {
+        Console.WriteLine("5: logging the problem, then passing it on");
+        throw;                       // same exception, same stack trace
+    }
+}
+catch (FormatException) { Console.WriteLine("5: caught again further up"); }
+
+static void Greet(string name)
+{
+    ArgumentNullException.ThrowIfNull(name);
+    Console.WriteLine($"Hi {name}");
+}
+
+class Account(decimal balance)
+{
+    public decimal Balance { get; private set; } = balance;
+
+    public void Withdraw(decimal amount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(amount);
+        if (amount > Balance)
+            throw new InvalidOperationException($"Can't withdraw {amount}, balance is {Balance}");
+        Balance -= amount;
+    }
+}
+```
+
+```text
+1: amount ('-5') must be a non-negative and non-zero value. (Parameter 'amount')
+Actual value was -5.
+2: Can't withdraw 500, balance is 100
+3: balance 70
+4: name was null
+5: logging the problem, then passing it on
+5: caught again further up
+```
+
+</Run>
+
+<Run title="4. Exception filters and a custom exception">
+
+```csharp
+foreach (string id in new[] { "item-7", "item-404", "boss-1" })
+{
+    try
+    {
+        Console.WriteLine($"{id}: {Load(id)}");
+    }
+    catch (ItemNotFoundException e) when (e.ItemId.StartsWith("item"))
+    {
+        Console.WriteLine($"{id}: no such item, using a placeholder");
+    }
+    catch (ItemNotFoundException e)
+    {
+        Console.WriteLine($"{id}: missing {e.ItemId} ({e.Message})");
+    }
+}
+
+static string Load(string id) =>
+    id == "item-7" ? "Iron sword" : throw new ItemNotFoundException(id);
+
+class ItemNotFoundException : Exception
+{
+    public string ItemId { get; }
+    public ItemNotFoundException(string itemId)
+        : base($"Item '{itemId}' isn't in the catalogue") => ItemId = itemId;
+}
+```
+
+```text
+item-7: Iron sword
+item-404: no such item, using a placeholder
+boss-1: missing boss-1 (Item 'boss-1' isn't in the catalogue)
+```
+
+</Run>
+
+`throw` can be used as an expression, which is why `Load` fits on two lines. The filter `when (...)` lets the first `catch` take only item IDs; the boss ID skips it and lands in the second `catch`.
+
+<Run title="5. Inner exceptions: wrapping a low-level error">
+
+```csharp
+try
+{
+    var settings = ReadSettings("volume=loud");
+    Console.WriteLine(settings);
+}
+catch (SettingsException e)
+{
+    Console.WriteLine($"Outer: {e.Message}");
+    Console.WriteLine($"Inner: {e.InnerException?.GetType().Name}: {e.InnerException?.Message}");
+}
+
+static int ReadSettings(string line)
+{
+    try
+    {
+        return int.Parse(line.Split('=')[1]);
+    }
+    catch (FormatException e)
+    {
+        throw new SettingsException($"Bad setting line: \"{line}\"", e);
+    }
+}
+
+class SettingsException(string message, Exception inner) : Exception(message, inner);
+```
+
+```text
+Outer: Bad setting line: "volume=loud"
+Inner: FormatException: The input string 'loud' was not in a correct format.
+```
+
+</Run>
+
+Wrapping keeps both views: the caller sees a meaningful `SettingsException`, and the `InnerException` still shows the original cause for whoever debugs it.
+
+<Run title="6. TryParse versus try/catch">
+
+```csharp
+using System.Diagnostics;
+
+string[] inputs = new string[100_000];
+for (int i = 0; i < inputs.Length; i++) inputs[i] = i % 2 == 0 ? i.ToString() : "oops";
+
+var sw = Stopwatch.StartNew();
+int good1 = 0;
+foreach (string s in inputs)
+{
+    try { int.Parse(s); good1++; }
+    catch (FormatException) { }
+}
+long withExceptions = sw.ElapsedTicks;
+
+sw.Restart();
+int good2 = 0;
+foreach (string s in inputs)
+    if (int.TryParse(s, out _)) good2++;
+long withTry = sw.ElapsedTicks;
+
+Console.WriteLine($"both found {good1} = {good2} numbers");
+Console.WriteLine($"TryParse was more than 10 times faster: {withExceptions > 10 * withTry}");
+```
+
+```text
+both found 50000 = 50000 numbers
+TryParse was more than 10 times faster: True
+```
+
+</Run>
+
+Fifty thousand throws take a noticeable fraction of a second; fifty thousand `false` returns take almost nothing. Input that can be wrong should be handled with `Try...` methods.
+
+## <span class="sec-tag">The project</span>An input reader that never crashes
+
+These helpers ask a question, check the answer, and ask again until it's valid. They never throw on bad input, they handle the end of input (`ReadLine` returning `null`) without crashing, and they give a clear reason each time an answer is rejected.
+
+<Run title="7. Safe input helpers" stdin="\nAna\nfourteen\n-3\n14\nmaybe\nY\n12,40\n12.40">
+
+```csharp
+using System.Globalization;
+
+string name = AskText("Name");
+int age = AskInt("Age", 0, 130);
+bool member = AskYesNo("Member?");
+decimal price = AskDecimal("Ticket price");
+Console.WriteLine($"\n{name}, {age}, member {member}, pays {(member ? price * 0.9m : price):F2}");
+
+static string? Read(string prompt)
+{
+    Console.Write($"{prompt}: ");
+    string? line = Console.ReadLine();
+    Console.WriteLine(line ?? "(end of input)");
+    return line;
+}
+
+static string AskText(string prompt)
+{
+    while (true)
+    {
+        string line = Read(prompt) ?? throw new EndOfStreamException("Input ended");
+        if (!string.IsNullOrWhiteSpace(line)) return line.Trim();
+        Console.WriteLine("  Please type something.");
+    }
+}
+
+static int AskInt(string prompt, int min, int max)
+{
+    while (true)
+    {
+        string? line = Read(prompt) ?? throw new EndOfStreamException("Input ended");
+        if (!int.TryParse(line, out int n)) Console.WriteLine("  That isn't a whole number.");
+        else if (n < min || n > max) Console.WriteLine($"  Please enter {min} to {max}.");
+        else return n;
+    }
+}
+
+static bool AskYesNo(string prompt)
+{
+    while (true)
+    {
+        string? line = Read(prompt + " (y/n)") ?? throw new EndOfStreamException("Input ended");
+        switch (line.Trim().ToLowerInvariant())
+        {
+            case "y" or "yes": return true;
+            case "n" or "no": return false;
+            default: Console.WriteLine("  Please answer y or n."); break;
+        }
+    }
+}
+
+static decimal AskDecimal(string prompt)
+{
+    while (true)
+    {
+        string? line = Read(prompt) ?? throw new EndOfStreamException("Input ended");
+        if (decimal.TryParse(line, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out decimal d) && d >= 0)
+            return d;
+        Console.WriteLine("  Please enter an amount like 12.50.");
+    }
+}
+```
+
+```text
+Name: 
+  Please type something.
+Name: Ana
+Age: fourteen
+  That isn't a whole number.
+Age: -3
+  Please enter 0 to 130.
+Age: 14
+Member? (y/n): maybe
+  Please answer y or n.
+Member? (y/n): Y
+Ticket price: 12,40
+  Please enter an amount like 12.50.
+Ticket price: 12.40
+
+Ana, 14, member True, pays 11.16
+```
+
+</Run>
+
+Every bad answer gets a specific reason and another chance. Notice `12,40` was rejected: the helper reads amounts in the invariant culture, where the decimal separator is a point, and it allows only digits and one point. With the looser `NumberStyles.Number` the comma would count as a thousands separator and the price would silently become 1240. A program for people in a country that writes `12,40` would pass their culture instead. The only exception left is `EndOfStreamException` when input ends completely, which really is exceptional: there's no way to ask again.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"When does a finally block run?", o:["Only when an exception was thrown","Only when no exception was thrown","Whenever the try block ends: normally, by return, or by an exception","Only if there's no catch block"], a:2, w:"finally always runs when control leaves the try, which makes it the place for cleanup."},
+{q:"Inside a catch block, what's the difference between throw; and throw e;?", o:["None","throw; keeps the original stack trace; throw e; restarts it at this line","throw e; keeps the trace; throw; loses it","throw; is a compile error"], a:1, w:"A bare throw; re-throws the same exception unchanged, which keeps the trace pointing at the real cause."},
+{q:"A user types their age. What should the program use?", o:["int.Parse inside try/catch","int.TryParse and ask again if it returns false","Convert.ToInt32 with no checks","catch (Exception) around the whole program"], a:1, w:"Bad input is expected, not exceptional. TryParse reports it with false, cheaply and clearly."},
+{q:"There are two catch blocks: catch (Exception) and then catch (FormatException). What happens?", o:["Both run","Only the second can ever run","It's a compile error: the first catches everything, so the second could never run","The compiler reorders them"], a:2, w:"C# refuses an unreachable catch. Put more specific types first."},
+{q:"What does catch (IOException e) when (e.Message.Contains(\"disk\")) do with an IOException whose message doesn't mention disk?", o:["Catches it anyway","Lets it keep climbing, as if this catch weren't there","Throws a new exception","Swallows it silently"], a:1, w:"A filter that returns false means this catch doesn't apply, and the search for a handler continues."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A safe divider
+
+Write `string Divide(string a, string b)` that returns the quotient to two decimals or a friendly message: "a is not a number", "b is not a number", or "can't divide by zero". Use `TryParse`, not exceptions. Test it with `("10", "4")`, `("ten", "4")`, `("10", "")` and `("5", "0")`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Safe divider">
+
+```csharp
+foreach (var (a, b) in new[] { ("10", "4"), ("ten", "4"), ("10", ""), ("5", "0") })
+    Console.WriteLine($"{a} / {b}: {Divide(a, b)}");
+
+static string Divide(string a, string b)
+{
+    if (!double.TryParse(a, out double x)) return "a is not a number";
+    if (!double.TryParse(b, out double y)) return "b is not a number";
+    if (y == 0) return "can't divide by zero";
+    return (x / y).ToString("F2");
+}
+```
+
+```text
+10 / 4: 2.50
+ten / 4: a is not a number
+10 / : b is not a number
+5 / 0: can't divide by zero
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Predict the order
+
+Predict the exact output, then run it.
+
+```csharp
+try
+{
+    Console.WriteLine("A");
+    Step();
+    Console.WriteLine("B");
+}
+catch (InvalidOperationException) { Console.WriteLine("C"); }
+finally { Console.WriteLine("D"); }
+Console.WriteLine("E");
+
+static void Step()
+{
+    try { throw new InvalidOperationException(); }
+    finally { Console.WriteLine("F"); }
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+<Run title="The order">
+
+```csharp
+try
+{
+    Console.WriteLine("A");
+    Step();
+    Console.WriteLine("B");
+}
+catch (InvalidOperationException) { Console.WriteLine("C"); }
+finally { Console.WriteLine("D"); }
+Console.WriteLine("E");
+
+static void Step()
+{
+    try { throw new InvalidOperationException(); }
+    finally { Console.WriteLine("F"); }
+}
+```
+
+```text
+A
+F
+C
+D
+E
+```
+
+</Run>
+
+`Step`'s own `finally` runs first (F), then `Main`'s `catch` (C) and its `finally` (D). B is skipped because the exception left that block, and E runs because the exception was handled.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Retry with a limit
+
+A flaky operation fails with `TimeoutException` the first two times and succeeds the third. Write `T Retry<T>(Func<T> action, int attempts)` that tries up to `attempts` times, catching only `TimeoutException`, and re-throws the last one if every attempt fails. Show one call that succeeds and one that runs out of attempts.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Retry">
+
+```csharp
+int calls = 0;
+string Flaky() => ++calls < 3 ? throw new TimeoutException($"timed out (call {calls})") : "data";
+
+Console.WriteLine($"got: {Retry(Flaky, 5)}");
+calls = -10;
+try { Retry(Flaky, 3); }
+catch (TimeoutException e) { Console.WriteLine($"gave up: {e.Message}"); }
+
+static T Retry<T>(Func<T> action, int attempts)
+{
+    for (int i = 1; ; i++)
+    {
+        try { return action(); }
+        catch (TimeoutException e) when (i < attempts)
+        {
+            Console.WriteLine($"  attempt {i} failed: {e.Message}, retrying");
+        }
+    }
+}
+```
+
+```text
+  attempt 1 failed: timed out (call 1), retrying
+  attempt 2 failed: timed out (call 2), retrying
+got: data
+  attempt 1 failed: timed out (call -9), retrying
+  attempt 2 failed: timed out (call -8), retrying
+gave up: timed out (call -7)
+```
+
+</Run>
+
+The filter `when (i < attempts)` is the neat part: on the last attempt the filter is false, so the exception isn't caught and simply escapes to the caller, original stack trace and all. `Func<T>` is a delegate type, a variable that holds a method; Advanced 1 covers them.
+
+</details>
+</div>

@@ -1,0 +1,572 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Files, input and output"
+track: f
+module: f9
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A program that forgets everything when it closes isn't much use. This lesson covers console input and output, the File and Path classes, reading and writing text, streams for big files, the using statement that closes files for you, and saving objects as JSON with System.Text.Json. The project is a notes app that saves to a JSON file and loads it again."
+next:
+  href: lessons/projects-and-debugging/
+  label: "Next: Projects, packages and debugging"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Objects, text, bytes, disk
+
+<Fig name="f9-io" wide caption="Saving data is a chain of conversions. A serializer turns objects into text such as JSON, an encoding such as UTF-8 turns text into bytes, and a stream hands the bytes to the operating system. Loading runs the same chain backwards." />
+
+Three ideas carry this lesson:
+
+1. **For small files, one line is enough.** `File.ReadAllText`, `File.WriteAllText`, `File.ReadAllLines` and `File.AppendAllText` open the file, do the work and close it again. Most programs never need more.
+2. **Anything you open, you must close, and `using` does it for you.** A file you forget to close stays locked and its last writes may never reach the disk. `using var writer = new StreamWriter(path);` closes it when the variable goes out of scope, even if an exception is thrown.
+3. **Build paths with `Path`, never by gluing strings.** Windows uses `\`, Linux and macOS use `/`. `Path.Combine(folder, "save.json")` gets it right everywhere, and `Path.GetFileName`, `GetExtension` and `GetTempPath` save you from slicing strings.
+
+## <span class="sec-tag">The theory</span>Reading, writing and serializing
+
+### The console
+
+`Console.WriteLine` prints a line, `Console.Write` prints without a newline, and `Console.ReadLine()` returns the next line the user types, or `null` when input has ended (for example when input is piped from a file). That's why its type is `string?`. `Console.ReadKey()` reads a single key press in an interactive terminal.
+
+### The File class
+
+| Method | Does |
+|---|---|
+| `File.WriteAllText(path, text)` | creates or replaces the file |
+| `File.AppendAllText(path, text)` | adds to the end, creating it if needed |
+| `File.ReadAllText(path)` | the whole file as one string |
+| `File.ReadAllLines(path)`, `File.WriteAllLines(path, lines)` | one string per line |
+| `File.ReadLines(path)` | lines one at a time, without loading the whole file |
+| `File.Exists`, `File.Delete`, `File.Copy`, `File.Move` | file management |
+| `Directory.CreateDirectory`, `Directory.GetFiles` | folders |
+
+They all have `Async` versions (`File.ReadAllTextAsync`) for programs that mustn't freeze while waiting on the disk; Advanced 8 covers `async`.
+
+### Streams
+
+A stream is a sequence of bytes you read or write in order. `FileStream` talks to a file; `StreamReader` and `StreamWriter` sit on top and convert between bytes and text, using UTF-8 unless told otherwise. Reading a 5 GB log with `File.ReadAllText` needs 10 GB of memory (strings are UTF-16); reading it with `File.ReadLines` or a `StreamReader` needs one line's worth.
+
+### using
+
+```csharp
+using (var reader = new StreamReader(path))
+{
+    // read
+}   // reader.Dispose() is called here, closing the file
+
+using var writer = new StreamWriter(path);   // closed at the end of the enclosing block
+```
+
+### JSON with System.Text.Json
+
+```csharp
+using System.Text.Json;
+
+string json = JsonSerializer.Serialize(notes, new JsonSerializerOptions { WriteIndented = true });
+List<Note>? back = JsonSerializer.Deserialize<List<Note>>(json);
+```
+
+The serializer reads public properties (records work perfectly), writes them as JSON, and can read them back. `Deserialize` returns `null` for the JSON text `null`, and throws `JsonException` for text that isn't valid JSON or doesn't match the type.
+
+### When files fail
+
+Files are shared with the rest of the world, so they fail in ways your program can't prevent: the file was deleted, the disk is full, another program has it locked, you don't have permission. `File.Exists` followed by `File.ReadAllText` can still fail if the file disappears in between, so wrap file work in `try`/`catch (IOException)` (and `UnauthorizedAccessException`) at the point where you can tell the user what happened.
+
+<Callout kind="core">
+Writing to a file usually doesn't put bytes on the disk straight away. <code>StreamWriter</code> collects text in a buffer and writes it in large blocks, and the operating system keeps its own cache too. <code>Dispose</code> flushes the writer's buffer to the operating system; if the program crashes before that, the end of the file is lost. That's the real reason for <code>using</code>. Advanced 7 shows how <code>IDisposable</code> works and how to write your own disposable types.
+</Callout>
+
+## <span class="sec-tag">The code</span>Files at work
+
+Every program here writes into your temporary folder (`Path.GetTempPath()`) and deletes what it made, so you can run them as often as you like.
+
+<Run title="1. Paths, built safely">
+
+```csharp
+string folder = Path.Combine(Path.GetTempPath(), "koc-demo");
+string file = Path.Combine(folder, "saves", "slot1.json");
+
+Console.WriteLine($"file name:  {Path.GetFileName(file)}");
+Console.WriteLine($"no ext:     {Path.GetFileNameWithoutExtension(file)}");
+Console.WriteLine($"extension:  {Path.GetExtension(file)}");
+Console.WriteLine($"folder:     {Path.GetFileName(Path.GetDirectoryName(file))}");
+Console.WriteLine($"changed:    {Path.GetFileName(Path.ChangeExtension(file, ".bak"))}");
+Console.WriteLine($"separator:  {(Path.DirectorySeparatorChar == '/' || Path.DirectorySeparatorChar == '\\' ? "/ or \\ depending on the system" : "?")}");
+Console.WriteLine($"rooted?     {Path.IsPathRooted(file)}, \"saves/x\" rooted? {Path.IsPathRooted("saves/x")}");
+```
+
+```text
+file name:  slot1.json
+no ext:     slot1
+extension:  .json
+folder:     saves
+changed:    slot1.bak
+separator:  / or \ depending on the system
+rooted?     True, "saves/x" rooted? False
+```
+
+</Run>
+
+<Run title="2. Writing, appending and reading text">
+
+```csharp
+string path = Path.Combine(Path.GetTempPath(), "koc-log.txt");
+
+File.WriteAllText(path, "first line\n");
+File.AppendAllText(path, "second line\n");
+File.AppendAllLines(path, ["third line", "fourth line"]);
+
+string all = File.ReadAllText(path);
+Console.WriteLine($"{all.Length} chars, {all.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length} lines");
+
+string[] lines = File.ReadAllLines(path);
+for (int i = 0; i < lines.Length; i++) Console.WriteLine($"{i + 1}: {lines[i]}");
+
+Console.WriteLine($"exists before delete: {File.Exists(path)}");
+File.Delete(path);
+Console.WriteLine($"exists after delete:  {File.Exists(path)}");
+
+try
+{
+    File.ReadAllText(path);
+}
+catch (FileNotFoundException)
+{
+    Console.WriteLine("reading a missing file throws FileNotFoundException");
+}
+```
+
+```text
+46 chars, 4 lines
+1: first line
+2: second line
+3: third line
+4: fourth line
+exists before delete: True
+exists after delete:  False
+reading a missing file throws FileNotFoundException
+```
+
+</Run>
+
+<Run title="3. Streams and using, for files of any size">
+
+```csharp
+string path = Path.Combine(Path.GetTempPath(), "koc-big.csv");
+
+using (var writer = new StreamWriter(path))
+{
+    writer.WriteLine("id,score");
+    for (int i = 1; i <= 100_000; i++)
+        writer.WriteLine($"{i},{i * 7 % 1000}");
+}   // closed and flushed here
+
+Console.WriteLine($"file size: {new FileInfo(path).Length:N0} bytes");
+
+long total = 0;
+int rows = 0, best = -1;
+foreach (string line in File.ReadLines(path).Skip(1))   // one line at a time
+{
+    int score = int.Parse(line[(line.IndexOf(',') + 1)..]);
+    total += score;
+    rows++;
+    if (score > best) best = score;
+}
+Console.WriteLine($"{rows:N0} rows, average {(double)total / rows:F1}, best {best}");
+
+using (var reader = new StreamReader(path))
+{
+    Console.WriteLine($"first line: {reader.ReadLine()}");
+    Console.WriteLine($"second line: {reader.ReadLine()}");
+}
+File.Delete(path);
+```
+
+```text
+file size: 977,904 bytes
+100,000 rows, average 499.5, best 999
+first line: id,score
+second line: 1,7
+```
+
+</Run>
+
+`File.ReadLines` hands back one line at a time as the loop asks for it, so the program never holds all 100,000 lines in memory. That laziness is the same idea behind LINQ's deferred execution in Advanced 4.
+
+<Run title="4. Saving and loading objects as JSON">
+
+```csharp
+using System.Text.Json;
+
+var party = new List<Hero>
+{
+    new("Ana", "Mage", 12, ["fireball", "blink"]),
+    new("Bo", "Knight", 9, ["shield bash"]),
+};
+
+var options = new JsonSerializerOptions { WriteIndented = true };
+string json = JsonSerializer.Serialize(party, options);
+Console.WriteLine(json);
+
+string path = Path.Combine(Path.GetTempPath(), "koc-party.json");
+File.WriteAllText(path, json);
+
+List<Hero> loaded = JsonSerializer.Deserialize<List<Hero>>(File.ReadAllText(path)) ?? [];
+foreach (Hero h in loaded)
+    Console.WriteLine($"{h.Name} the level {h.Level} {h.Role} knows {string.Join(" and ", h.Spells)}");
+File.Delete(path);
+
+record Hero(string Name, string Role, int Level, List<string> Spells);
+```
+
+```text
+[
+  {
+    "Name": "Ana",
+    "Role": "Mage",
+    "Level": 12,
+    "Spells": [
+      "fireball",
+      "blink"
+    ]
+  },
+  {
+    "Name": "Bo",
+    "Role": "Knight",
+    "Level": 9,
+    "Spells": [
+      "shield bash"
+    ]
+  }
+]
+Ana the level 12 Mage knows fireball and blink
+Bo the level 9 Knight knows shield bash
+```
+
+</Run>
+
+A `record` gets its properties from the brackets after its name, and the serializer turns each property into a JSON field. Types 7 covers records.
+
+<Run title="5. When the JSON is wrong">
+
+```csharp
+using System.Text.Json;
+
+string[] samples =
+[
+    """{ "Name": "Cy", "Level": 3 }""",
+    """{ "Name": "Cy", "Level": "three" }""",
+    """{ "Name": "Cy", "Level": 3 """,
+    "null",
+];
+
+foreach (string text in samples)
+{
+    try
+    {
+        Player? p = JsonSerializer.Deserialize<Player>(text);
+        Console.WriteLine(p is null ? "got null" : $"got {p.Name} at level {p.Level}");
+    }
+    catch (JsonException e)
+    {
+        Console.WriteLine($"JsonException: {e.Message.Split('.')[0]}");
+    }
+}
+
+var lenient = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+Player? q = JsonSerializer.Deserialize<Player>("""{ "name": "Di", "level": 5 }""", lenient);
+Console.WriteLine($"case-insensitive: {q?.Name} {q?.Level}");
+
+record Player(string Name, int Level);
+```
+
+```text
+got Cy at level 3
+JsonException: The JSON value could not be converted to Player
+JsonException: Expected depth to be zero at the end of the JSON payload
+got null
+case-insensitive: Di 5
+```
+
+</Run>
+
+<Run title="6. Folders: create, list, clean up">
+
+```csharp
+string root = Path.Combine(Path.GetTempPath(), "koc-saves");
+Directory.CreateDirectory(root);                // does nothing if it already exists
+foreach (string name in new[] { "slot1.json", "slot2.json", "notes.txt" })
+    File.WriteAllText(Path.Combine(root, name), name);
+
+string[] saves = Directory.GetFiles(root, "*.json");
+Array.Sort(saves);
+Console.WriteLine($"{saves.Length} save files:");
+foreach (string s in saves) Console.WriteLine($"  {Path.GetFileName(s)} ({new FileInfo(s).Length} bytes)");
+
+Directory.Delete(root, recursive: true);
+Console.WriteLine($"folder still there? {Directory.Exists(root)}");
+```
+
+```text
+2 save files:
+  slot1.json (10 bytes)
+  slot2.json (10 bytes)
+folder still there? False
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A notes app that remembers
+
+The app loads notes from a JSON file when it starts (or starts empty if there's no file, or the file is damaged), runs commands, and saves after every change. To prove it remembers, the program runs two "sessions" back to back with the same file.
+
+<Run title="7. Notes, saved as JSON">
+
+```csharp
+using System.Text.Json;
+
+string path = Path.Combine(Path.GetTempPath(), "koc-notes.json");
+File.Delete(path);                             // start fresh for the demo
+
+Session(path, ["add Buy strings for the guitar", "add Practise the C# quiz", "add Call Bo", "list"]);
+Console.WriteLine("--- program closed and opened again ---");
+Session(path, ["list", "done 2", "add Fix the save system", "list", "search bo"]);
+
+File.WriteAllText(path, "{ this isn't JSON");
+Console.WriteLine("--- the file got damaged ---");
+Session(path, ["list"]);
+File.Delete(path);
+
+static void Session(string path, string[] commands)
+{
+    List<Note> notes = Load(path);
+    foreach (string command in commands)
+    {
+        Console.WriteLine($"> {command}");
+        string[] parts = command.Split(' ', 2);
+        switch (parts[0])
+        {
+            case "add":
+                notes.Add(new Note(parts[1], DateOnly.FromDateTime(new DateTime(2026, 12, 21))));
+                Save(path, notes);
+                break;
+            case "done" when int.TryParse(parts[1], out int n) && n >= 1 && n <= notes.Count:
+                Console.WriteLine($"  removed: {notes[n - 1].Text}");
+                notes.RemoveAt(n - 1);
+                Save(path, notes);
+                break;
+            case "list":
+                if (notes.Count == 0) Console.WriteLine("  (no notes)");
+                for (int i = 0; i < notes.Count; i++) Console.WriteLine($"  {i + 1}. {notes[i].Text}");
+                break;
+            case "search":
+                foreach (Note note in notes)
+                    if (note.Text.Contains(parts[1], StringComparison.OrdinalIgnoreCase))
+                        Console.WriteLine($"  found: {note.Text}");
+                break;
+        }
+    }
+}
+
+static List<Note> Load(string path)
+{
+    try
+    {
+        return JsonSerializer.Deserialize<List<Note>>(File.ReadAllText(path)) ?? [];
+    }
+    catch (FileNotFoundException)
+    {
+        return [];
+    }
+    catch (JsonException)
+    {
+        Console.WriteLine("  (notes file is damaged; starting with an empty list)");
+        return [];
+    }
+}
+
+static void Save(string path, List<Note> notes) =>
+    File.WriteAllText(path, JsonSerializer.Serialize(notes, new JsonSerializerOptions { WriteIndented = true }));
+
+record Note(string Text, DateOnly Added);
+```
+
+```text
+> add Buy strings for the guitar
+> add Practise the C# quiz
+> add Call Bo
+> list
+  1. Buy strings for the guitar
+  2. Practise the C# quiz
+  3. Call Bo
+--- program closed and opened again ---
+> list
+  1. Buy strings for the guitar
+  2. Practise the C# quiz
+  3. Call Bo
+> done 2
+  removed: Practise the C# quiz
+> add Fix the save system
+> list
+  1. Buy strings for the guitar
+  2. Call Bo
+  3. Fix the save system
+> search bo
+  found: Call Bo
+--- the file got damaged ---
+  (notes file is damaged; starting with an empty list)
+> list
+  (no notes)
+```
+
+</Run>
+
+`Load` handles the two failures that will happen to real users: the first run, when there's no file yet, and a damaged file. A real app would also keep the damaged file as a backup instead of overwriting it at the next save, so the user's notes could be rescued; exercise 3 does exactly that.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does Console.ReadLine() return when input has ended?", o:["An empty string","null","It throws","\"EOF\""], a:1, w:"That's why its type is string?. Check for null before using the result."},
+{q:"Why use Path.Combine(folder, \"save.json\") instead of folder + \"\\\\save.json\"?", o:["It's faster","It uses the right separator on every operating system and handles trailing separators","It checks that the file exists","It creates the folder"], a:1, w:"Windows, Linux and macOS use different separators. Path.Combine picks the right one."},
+{q:"What does using var w = new StreamWriter(path); guarantee?", o:["The file is created on disk immediately","w.Dispose() runs when the enclosing block ends, closing and flushing the file, even after an exception","The file is locked forever","Nothing, it's just a style"], a:1, w:"using calls Dispose at the end of the scope, which flushes buffered text and releases the file."},
+{q:"You need the total of a column in a 20 GB CSV file. Which read method?", o:["File.ReadAllText","File.ReadAllLines","File.ReadLines","File.ReadAllBytes"], a:2, w:"ReadLines streams one line at a time. The others load the whole file into memory first."},
+{q:"JsonSerializer.Deserialize<Player>(\"not json\") does what?", o:["Returns null","Returns a default Player","Throws JsonException","Returns an empty Player"], a:2, w:"Invalid JSON throws JsonException. Only the JSON text null gives back null."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Word count for a file
+
+Write a text file with three lines of your choice, then count its lines, words and characters with `File.ReadLines`, the way the Unix `wc` command does.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="wc in C#">
+
+```csharp
+string path = Path.Combine(Path.GetTempPath(), "koc-poem.txt");
+File.WriteAllLines(path, ["The quick brown fox", "jumps over", "the lazy dog"]);
+
+int lines = 0, words = 0, chars = 0;
+foreach (string line in File.ReadLines(path))
+{
+    lines++;
+    words += line.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+    chars += line.Length + 1;          // + 1 for the newline
+}
+Console.WriteLine($"{lines} lines, {words} words, {chars} characters");
+File.Delete(path);
+```
+
+```text
+3 lines, 9 words, 44 characters
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>CSV to JSON
+
+Convert this CSV into a JSON array of objects with a `record`, skipping the header and any line that doesn't have exactly three fields:
+
+```text
+name,level,class
+Ana,12,Mage
+Bo,9
+Cy,4,Rogue
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="CSV to JSON">
+
+```csharp
+using System.Text.Json;
+
+string csv = "name,level,class\nAna,12,Mage\nBo,9\nCy,4,Rogue";
+var heroes = new List<Hero>();
+foreach (string line in csv.Split('\n').Skip(1))
+{
+    string[] f = line.Split(',');
+    if (f.Length != 3 || !int.TryParse(f[1], out int level))
+    {
+        Console.WriteLine($"skipped: {line}");
+        continue;
+    }
+    heroes.Add(new Hero(f[0], level, f[2]));
+}
+Console.WriteLine(JsonSerializer.Serialize(heroes));
+
+record Hero(string Name, int Level, string Class);
+```
+
+```text
+skipped: Bo,9
+[{"Name":"Ana","Level":12,"Class":"Mage"},{"Name":"Cy","Level":4,"Class":"Rogue"}]
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Never lose a damaged file
+
+Change the notes app's `Load` so that when the file is damaged it renames it to `notes.json.broken-1` (or `-2`, `-3` if that name is taken) before starting empty. Show that the damaged text survives.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Keeping a damaged file">
+
+```csharp
+using System.Text.Json;
+
+string path = Path.Combine(Path.GetTempPath(), "koc-notes2.json");
+File.WriteAllText(path, "{ broken");
+var notes = Load(path);
+Console.WriteLine($"loaded {notes.Count} notes");
+string kept = path + ".broken-1";
+Console.WriteLine($"kept copy says: {File.ReadAllText(kept)}");
+File.Delete(kept);
+
+static List<string> Load(string path)
+{
+    try
+    {
+        return JsonSerializer.Deserialize<List<string>>(File.ReadAllText(path)) ?? [];
+    }
+    catch (FileNotFoundException) { return []; }
+    catch (JsonException)
+    {
+        int n = 1;
+        while (File.Exists($"{path}.broken-{n}")) n++;
+        File.Move(path, $"{path}.broken-{n}");
+        Console.WriteLine($"damaged file kept as {Path.GetFileName(path)}.broken-{n}");
+        return [];
+    }
+}
+```
+
+```text
+damaged file kept as koc-notes2.json.broken-1
+loaded 0 notes
+kept copy says: { broken
+```
+
+</Run>
+
+</details>
+</div>

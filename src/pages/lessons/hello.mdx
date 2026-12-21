@@ -3,18 +3,34 @@ layout: ../../layouts/Lesson.astro
 title: "Your first C# program, and what really runs it"
 track: f
 module: f1
-meta: about 25 minutes · no experience needed
-lede: You'll install .NET, write and run a program, then follow that one line all the way from your editor to machine code. Knowing the path early makes every later error message easier to read.
+meta: about 40 minutes · no experience needed · 6 programs · 5-question quiz · 3 exercises
+lede: "You'll install .NET, write and run a program, then follow that one line all the way from your editor to machine code. Knowing the path early makes every later error message easier to read. The project is Hello, World three ways, ending with a look at the IL it turns into."
 next:
   href: lessons/variables-and-types/
   label: "Next: Variables and built-in types"
 ---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
 
-## What you need
+## <span class="sec-tag">The picture</span>From your editor to the CPU
+
+<Fig name="f1-pipeline" wide caption="Your code goes through two compilers. <b>Roslyn</b>, the C# compiler, turns it into <b>IL</b> (Intermediate Language) inside a <code>.dll</code> when you build. When the program runs, the runtime's <b>JIT</b> compiler turns each method's IL into machine code for the exact processor it's running on." />
+
+Three ideas carry this lesson:
+
+1. **.NET is the platform, C# is the language.** The .NET SDK gives you the compiler, the runtime that runs programs, a huge standard library and the `dotnet` command. C# is one of the languages that compile to it; F# and Visual Basic are others.
+2. **A C# program starts at one entry point.** With *top-level statements*, the first line of `Program.cs` is where the program begins. The compiler writes the `Main` method around your code for you.
+3. **C# compiles twice.** Building makes IL, which is the same on every computer. Running turns IL into machine code for this computer. That's why one `.dll` runs on Windows, Linux and macOS, on Intel and Arm.
+
+## <span class="sec-tag">The theory</span>Installing, creating and running
+
+### What you need
 
 Two things: the **.NET SDK** and an editor.
 
-- **The .NET SDK** (software development kit) has the compiler, the runtime and the `dotnet` command. Download it from dot.net, choosing the newest LTS release (long-term support).
+- **The .NET SDK** (software development kit) has the compiler, the runtime and the `dotnet` command. Download it from dot.net, choosing the newest LTS release (long-term support). At the time of writing that's .NET 10, which comes with C# 14.
 - **An editor.** Visual Studio Community on Windows, VS Code with the C# Dev Kit extension on any system, or JetBrains Rider. If you'll use Unity later, any of these works with it.
 
 Check the install in a terminal:
@@ -25,7 +41,7 @@ dotnet --version
 
 If it prints a version number such as `10.0.100`, you're ready.
 
-## Your first program
+### Your first program
 
 ```shell
 dotnet new console -o Hello
@@ -33,9 +49,7 @@ cd Hello
 dotnet run
 ```
 
-`dotnet new console` made a folder with two files, and `dotnet run` built and ran it. You should see `Hello, World!`.
-
-Open `Program.cs`. Apart from a comment, it is one line:
+`dotnet new console` made a folder with two files, and `dotnet run` built and ran it. You should see `Hello, World!`. Open `Program.cs`. Apart from a comment, it is one line:
 
 ```csharp
 Console.WriteLine("Hello, World!");
@@ -55,33 +69,18 @@ class Program
 }
 ```
 
-> Only one file in a project may have top-level statements, because a program has only one place to start.
+Only one file in a project may have top-level statements, because a program has only one place to start.
 
-## From source to running code
+### The pieces of that line
 
-Here is what happens between `dotnet run` and the text appearing. Tap each note in turn.
+- `Console` is a class in the `System` namespace that talks to the terminal.
+- `.WriteLine(...)` calls one of its methods, which prints its argument and a line break.
+- `"Hello, World!"` is a string literal: text in double quotes.
+- `;` ends the statement. C# ignores line breaks and spacing, so the semicolon is how it knows a statement is finished.
 
-<div class="pipe"></div>
+C# is case-sensitive: `console.writeline` is a compile error. Comments start with `//` and run to the end of the line, or sit between `/*` and `*/`.
 
-The big idea: **C# compiles twice.** First to IL when you build, then to machine code when it runs. That second step is why the same `.dll` runs on a Windows laptop, a Linux server and an ARM Mac, and why the runtime can optimise for the exact CPU it finds. The Core movement goes deep on each stage.
-
-## Make it talk back
-
-Replace the line in `Program.cs` with this, then run it again:
-
-```csharp
-Console.Write("What's your name? ");
-string? name = Console.ReadLine();
-Console.WriteLine($"Nice to meet you, {name}!");
-```
-
-Three new things:
-
-- `Console.Write` doesn't end the line, so the answer is typed after the question.
-- `string?` means "a string, or nothing". `ReadLine` gives nothing back if the input ends, and the `?` admits that. Types 9 explains it fully.
-- `$"..."` is an **interpolated string**: anything in braces is worked out and dropped into the text.
-
-## What's in the project folder
+### What's in the project folder
 
 `Hello.csproj` tells the build what to make:
 
@@ -105,18 +104,186 @@ Three new things:
 
 After a build, look in `bin/Debug/net10.0/`. You'll find `Hello.dll` (your IL), `Hello.runtimeconfig.json` (which runtime to use) and, on most systems, a small `Hello` or `Hello.exe` launcher.
 
-## Check yourself
+### Step through the pipeline
 
-<div class="quiz" data-q="hello"></div>
+Here is what happens between `dotnet run` and the text appearing. Tap each note in turn.
+
+<div class="pipe"></div>
+
+<Callout kind="core">
+The JIT compiles a method the first time it's called, not before, so a program only pays for the code it uses. Since .NET 8 it does this in tiers: a quick first compile to start fast, then a carefully optimised recompile for methods that turn out to be busy. Core 1 explains what the <code>dotnet</code> host does before your first line runs, Core 2 reads IL in detail, and Core 4 watches the JIT at work.
+</Callout>
+
+## <span class="sec-tag">The code</span>First programs
+
+Every program on this site has a **Run it** button, which builds and runs the code on Compiler Explorer, and an **Edit** button so you can change it first. Try changing the text in the first one.
+
+<Run title="1. Hello, World">
+
+```csharp
+Console.WriteLine("Hello, World!");
+```
+
+```text
+Hello, World!
+```
+
+</Run>
+
+<Run title="2. Several statements, Write and WriteLine">
+
+```csharp
+// A comment: the compiler ignores everything after //
+Console.WriteLine("Key of C#");
+Console.WriteLine("=========");
+Console.Write("Write doesn't end the line, ");
+Console.Write("so this continues it.");
+Console.WriteLine();                       /* an empty line */
+Console.WriteLine("2 + 3 = " + (2 + 3));
+Console.WriteLine($"2 * 3 = {2 * 3}");
+```
+
+```text
+Key of C#
+=========
+Write doesn't end the line, so this continues it.
+2 + 3 = 5
+2 * 3 = 6
+```
+
+</Run>
+
+`$"..."` is an **interpolated string**: anything in braces is worked out and dropped into the text. Foundations 6 shows everything strings can do.
+
+<Run title="3. Make it talk back" stdin="Sam">
+
+```csharp
+Console.Write("What's your name? ");
+string? name = Console.ReadLine();
+Console.WriteLine();
+Console.WriteLine($"Nice to meet you, {name}!");
+Console.WriteLine($"Your name has {name?.Length ?? 0} letters.");
+```
+
+```text
+What's your name? 
+Nice to meet you, Sam!
+Your name has 3 letters.
+```
+
+</Run>
+
+`string?` means "a string, or nothing". `ReadLine` gives nothing back if the input ends, and the `?` admits that. Types 9 explains it fully. On this site, the text a program reads is supplied for you; on your own computer, you type it.
+
+<Run title="4. The long form, with Main">
+
+```csharp
+using System;
+
+class Program
+{
+    static void Main(string[] args)
+    {
+        Console.WriteLine("Hello from Main!");
+        Console.WriteLine($"I was given {args.Length} command-line arguments.");
+    }
+}
+```
+
+```text
+Hello from Main!
+I was given 0 command-line arguments.
+```
+
+</Run>
+
+`args` holds the words typed after the program's name, as in `dotnet run -- one two`. With top-level statements, the same `args` variable is available without declaring it.
+
+## <span class="sec-tag">The project</span>Hello, World three ways, and the IL underneath
+
+Here's the same greeting written three ways: plainly, with a method of your own, and with a loop. Then the program asks .NET about itself, proving that a class and an entry method exist even though you never wrote them.
+
+<Run title="5. Hello three ways">
+
+```csharp
+using System.Reflection;
+
+// 1. Plainly
+Console.WriteLine("Hello, World!");
+
+// 2. With a method of our own
+Greet("World");
+
+// 3. With a loop, one letter at a time
+foreach (char c in "Hello, World!") Console.Write(c);
+Console.WriteLine();
+
+// What did the compiler build around these lines?
+MethodInfo entry = Assembly.GetEntryAssembly()!.EntryPoint!;
+Console.WriteLine($"Entry point: class {entry.DeclaringType!.Name}, method {entry.Name}");
+
+static void Greet(string who) => Console.WriteLine($"Hello, {who}!");
+```
+
+```text
+Hello, World!
+Hello, World!
+Hello, World!
+Entry point: class Program, method <Main>$
+```
+
+</Run>
+
+The compiler named the hidden method `<Main>$`, with characters you can't type, so it can never clash with a name of yours. Now look at the IL it produced. This is what Roslyn wrote for the first line, as shown by a tool such as ILSpy:
+
+```asm
+IL_0000: ldstr "Hello, World!"
+IL_0005: call void [System.Console]System.Console::WriteLine(string)
+```
+
+`ldstr` ("load string") pushes a reference to your text onto IL's evaluation stack, and `call` pops it off as the argument to `WriteLine`. Every C# program, however big, becomes instructions like these. Core 2 teaches you to read them.
+
+<Run title="6. When it doesn't build">
+
+```csharp
+Console.WriteLine("Every program you write will fail to build sometimes.");
+Console.WriteLine("That's normal. Read the first error; it names the file, line and column.");
+// Remove the semicolon on the next line and press Run it to see an error:
+Console.WriteLine("Try breaking me");
+```
+
+```text
+Every program you write will fail to build sometimes.
+That's normal. Read the first error; it names the file, line and column.
+Try breaking me
+```
+
+</Run>
+
+Press **Edit**, delete the semicolon at the end of the last line, and press **Run it**. You'll see `error CS1002: ; expected` with a line and column. Every error has a code like `CS1002` that you can search for. Fix the code and run again.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does the C# compiler make from Program.cs?", o:["Machine code for your CPU","IL and metadata inside a .dll","A copy of the .cs file without comments","JavaScript for the browser"], a:1, w:"Roslyn writes IL (Intermediate Language) plus metadata. Machine code comes later, from the JIT, on the computer that runs it."},
+{q:"When does the JIT compile a method?", o:["When you run dotnet build","The first time the method is called","When the program is installed","Never; .NET interprets IL"], a:1, w:"The JIT compiles each method just before its first call, then reuses the machine code."},
+{q:"Why can one .dll run on both Windows and Linux?", o:["It contains machine code for both","It contains IL, which each machine's runtime turns into its own machine code","Linux emulates Windows","It can't"], a:1, w:"IL is the same everywhere. The runtime on each machine does the final compile."},
+{q:"With top-level statements, where does the program start?", o:["At a method called Start","At the first statement in the file that has top-level statements","At the last line","In the .csproj"], a:1, w:"The compiler wraps your top-level statements in a hidden entry method, so the first statement runs first."},
+{q:"Which line prints text and stays on the same line?", o:["Console.WriteLine(\"Hi\");","Console.Write(\"Hi\");","Console.Print(\"Hi\");","print(\"Hi\")"], a:1, w:"Write leaves the cursor after the text. WriteLine adds a line break."}
+]} />
 
 ## Exercises
 
-### 1. A greeting that does some maths
+<div class="ex">
+
+#### <span>Ex 1</span>A greeting that does some maths
 
 Ask for a name and an age, then print `Hi Sam! Next year you'll be 21.`
 
 <details>
 <summary>Show a solution</summary>
+
+<Run title="Name and age" stdin="Sam\n20">
 
 ```csharp
 Console.Write("What's your name? ");
@@ -125,25 +292,39 @@ string? name = Console.ReadLine();
 Console.Write("How old are you? ");
 int age = int.Parse(Console.ReadLine() ?? "0");
 
+Console.WriteLine();
 Console.WriteLine($"Hi {name}! Next year you'll be {age + 1}.");
 ```
+
+```text
+What's your name? How old are you? 
+Hi Sam! Next year you'll be 21.
+```
+
+</Run>
 
 `int.Parse` turns text into a number. Type "twelve" and it crashes with a `FormatException`; Foundations 8 shows the safe way with `int.TryParse`.
 
 </details>
+</div>
 
-### 2. Read your own IL
+<div class="ex">
 
-Paste your program into sharplab.io and set the output to IL. Find the `ldstr` and `call` instructions you saw in the explorer above. Then change the text and watch which line changes.
+#### <span>Ex 2</span>Read your own IL
+
+Press **Open in Compiler Explorer** under program 1, then switch the compiler to ".NET 10.0 ILDasm" or ".NET 10.0 ILSpy" to see the IL. Find the `ldstr` and `call` instructions. Then change the text and watch which line changes.
 
 <details>
 <summary>Show what to look for</summary>
 
-`ldstr` ("load string") pushes your text onto IL's evaluation stack, and `call` pops it off as the argument to `WriteLine`. In a Debug build you'll also see `nop` instructions, which do nothing; they give the debugger a place to stop on each line.
+`ldstr` pushes your text onto IL's evaluation stack, and `call` pops it off as the argument to `WriteLine`. Change the text and only the `ldstr` line changes. In a Debug build you'll also see `nop` instructions, which do nothing; they give the debugger a place to stop on each line.
 
 </details>
+</div>
 
-### 3. Run it without dotnet run
+<div class="ex">
+
+#### <span>Ex 3</span>Run it without dotnet run
 
 Build once, then start the program from the `.dll` directly:
 
@@ -160,3 +341,4 @@ Open `Hello.runtimeconfig.json` from the same folder. What would happen on a mac
 The host reads the framework name and version from `runtimeconfig.json` and looks for a matching runtime. With only an older one installed, it stops before your code runs and prints a message saying which runtime is missing, with a link to download it. Core 1 covers how the host makes this choice.
 
 </details>
+</div>
