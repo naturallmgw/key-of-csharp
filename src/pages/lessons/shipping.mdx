@@ -1,0 +1,588 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Shipping your work"
+track: u
+module: u8
+meta: about 50 minutes · 3 programs · a published tool and package · 5-question quiz · 3 exercises
+lede: "Code that only runs on your machine isn't finished. This last lesson takes a small command-line tool from source to something anyone can install: tests, versioning, a NuGet package that installs as a .NET tool, single-file and native AOT executables, a container image, and a GitHub Actions workflow that does all of it on every push. Every command here was run for real, and the outputs are the ones it printed."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>From a commit to a release
+
+<Fig name="u8-ship" wide caption="Continuous integration builds and tests every push on a clean machine. A release turns the same build into whatever people install: a NuGet package, a single executable, or a container image." />
+
+Three ideas carry this lesson:
+
+1. **`dotnet publish` decides what you ship.** The same project can become a small `.dll` that needs .NET installed, one self-contained executable, a native executable with no runtime at all, or a container image. Each trades size, start-up time and compatibility differently.
+2. **A package is a versioned zip.** A `.nupkg` holds your compiled assembly and a manifest with its name, version and dependencies. NuGet.org hosts them, and a package marked as a *tool* installs as a command.
+3. **Automate it, then trust the automation.** A workflow file in the repository builds, tests and packs on a fresh machine for every push. If it isn't green, it isn't done; if it's green, releasing is one tag.
+
+## <span class="sec-tag">The theory</span>Publishing, packages and CI
+
+### Ways to publish
+
+| Command | You get | Needs on the target |
+|---|---|---|
+| `dotnet publish` | your `.dll` plus a small launcher | the .NET runtime installed |
+| `dotnet publish -r linux-x64 --self-contained -p:PublishSingleFile=true` | one executable with the runtime inside | nothing |
+| `... -p:PublishTrimmed=true` | the same, with unused framework code removed | nothing |
+| `dotnet publish -r linux-x64 -p:PublishAot=true` | a native executable, no JIT (Core 4, Core 11) | nothing |
+| `dotnet publish /t:PublishContainer` | a container image with your app on a .NET base image | a container runtime |
+
+`-r` (runtime identifier) chooses the platform: `win-x64`, `linux-x64`, `linux-arm64`, `osx-arm64`. Native AOT must be built on (or for) the platform it targets and needs a C toolchain, and the code must be AOT-compatible: no `Reflection.Emit`, no loading assemblies at run time, and trimming warnings fixed (Core 11).
+
+### Packages and versions
+
+Packages use **semantic versioning**, `MAJOR.MINOR.PATCH`: bump PATCH for fixes, MINOR for new features that don't break anyone, MAJOR for breaking changes. A suffix like `2.0.0-beta.1` marks a prerelease, which sorts before `2.0.0`. Package metadata lives in the `.csproj`; `dotnet pack` builds the `.nupkg`, and `dotnet nuget push` uploads it with an API key from nuget.org.
+
+### Tools
+
+With `<PackAsTool>true</PackAsTool>`, the package installs as a command: `dotnet tool install -g LevelStats` puts `levelstats` on your path for every project, and `dotnet tool install LevelStats` (with a tool manifest) pins it to one repository, so everyone on the team gets the same version with `dotnet tool restore`.
+
+### Continuous integration
+
+A GitHub Actions workflow is a YAML file in `.github/workflows/`. It says when to run (on push, on pull request, on a tag) and what to run, as steps on a fresh virtual machine: check out the code, install .NET, `dotnet build`, `dotnet test`, and on a version tag `dotnet pack` and push. Because the machine is new every time, CI catches the file you forgot to commit and the test that only passes on your computer.
+
+<Callout kind="core">
+A framework-dependent app is a few kilobytes of IL plus a host that finds the installed runtime, JIT-compiles your methods as they're called, and tiers them up (Core 4). Single-file bundles that same runtime and IL into one file. Native AOT runs the JIT's optimiser at build time instead, on every method that could be reached, and links the result with a small runtime (GC, type system, threads) into an ordinary native executable. That's why it starts in milliseconds and why anything that needs to create code at run time can't work there.
+</Callout>
+
+## <span class="sec-tag">The code</span>Pieces of a shippable tool
+
+<Run title="1. What am I running on?" check="skip">
+
+```csharp
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+var asm = typeof(Program).Assembly;
+Console.WriteLine($"app version:     {asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion}");
+#if DEBUG
+Console.WriteLine("configuration:   Debug");
+#else
+Console.WriteLine("configuration:   Release");
+#endif
+Console.WriteLine($".NET runtime:    {RuntimeInformation.FrameworkDescription}");
+Console.WriteLine($"operating system: {RuntimeInformation.OSDescription.Split('#')[0].Trim()} ({RuntimeInformation.OSArchitecture})");
+Console.WriteLine($"runtime id:      {RuntimeInformation.RuntimeIdentifier}");
+Console.WriteLine($"process:         {(Environment.Is64BitProcess ? 64 : 32)}-bit, {Environment.ProcessorCount} cores");
+Console.WriteLine($"native AOT:      {!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported}");
+```
+
+```text
+app version:     1.0.0
+configuration:   Debug
+.NET runtime:    .NET 10.0.16
+operating system: Ubuntu 24.04.5 LTS (X64)
+runtime id:      ubuntu.24.04-x64
+process:         64-bit, 4 cores
+native AOT:      False
+```
+
+</Run>
+
+That's one cloud machine's answer; press Run to see the machine that compiles programs for this site. A tool's `--version` output and a crash report should include exactly this kind of information, because "which build, on what" is the first question in every bug report.
+
+<Run title="2. A command-line interface with exit codes">
+
+```csharp
+var files = new Dictionary<string, string[]>
+{
+    ["canyon.txt"] = ["   ~    ", "========", "........"],
+    ["empty.txt"] = [],
+};
+
+foreach (var callArgs in new[] { new[] { "canyon.txt" }, new[] { "canyon.txt", "nope.txt" }, Array.Empty<string>(), new[] { "--help" } })
+{
+    var output = new StringWriter();
+    var errors = new StringWriter();
+    int exit = Run(callArgs, output, errors);
+    Console.WriteLine($"$ levelstats {string.Join(' ', callArgs)}");
+    Console.Write(output); Console.Write(errors);
+    Console.WriteLine($"(exit code {exit})\n");
+}
+
+int Run(string[] args, TextWriter output, TextWriter errors)
+{
+    if (args.Length == 0 || args is ["--help"] or ["-h"])
+    {
+        output.WriteLine("usage: levelstats <level.txt>...");
+        return args.Length == 0 ? 1 : 0;                  // asked for help: success; forgot arguments: failure
+    }
+    int exit = 0;
+    foreach (string path in args)
+    {
+        if (!files.TryGetValue(path, out var lines)) { errors.WriteLine($"levelstats: {path}: no such file"); exit = 2; continue; }
+        var counts = lines.SelectMany(l => l).GroupBy(c => c).OrderBy(g => g.Key).Select(g => $"'{g.Key}' {g.Count()}");
+        output.WriteLine($"{path}: {string.Join(", ", counts)}");
+    }
+    return exit;
+}
+```
+
+```text
+$ levelstats canyon.txt
+canyon.txt: ' ' 7, '.' 8, '=' 8, '~' 1
+(exit code 0)
+
+$ levelstats canyon.txt nope.txt
+canyon.txt: ' ' 7, '.' 8, '=' 8, '~' 1
+levelstats: nope.txt: no such file
+(exit code 2)
+
+$ levelstats 
+usage: levelstats <level.txt>...
+(exit code 1)
+
+$ levelstats --help
+usage: levelstats <level.txt>...
+(exit code 0)
+```
+
+</Run>
+
+Three habits make a tool behave well in scripts and CI: results go to standard output and problems to standard error, so `levelstats *.txt > report.txt` still shows errors on screen; the exit code is 0 only on success; and `Run` takes its arguments and writers as parameters, so tests can call it directly, as the project's tests do. For bigger tools, the `System.CommandLine` package parses options, validates them and writes help text for you.
+
+<Run title="3. Semantic versions">
+
+```csharp
+var versions = new[] { "1.10.0", "1.2.0", "2.0.0-beta.2", "2.0.0", "1.2.1", "2.0.0-beta.10", "2.0.0-alpha" }
+    .Select(SemVer.Parse).Order().ToList();
+Console.WriteLine("sorted: " + string.Join("  ", versions));
+
+var current = SemVer.Parse("1.4.2");
+foreach (var change in new[] { "fix: crash on empty file", "feat: --json output", "feat!: rename tiles in output" })
+    Console.WriteLine($"{change,-32} -> {current.Next(change)}");
+
+record SemVer(int Major, int Minor, int Patch, string? Pre) : IComparable<SemVer>
+{
+    public static SemVer Parse(string s)
+    {
+        var (core, pre) = s.Split('-', 2) is [var c, var p] ? (c, p) : (s, null);
+        var n = core.Split('.').Select(int.Parse).ToArray();
+        return new(n[0], n[1], n[2], pre);
+    }
+
+    public int CompareTo(SemVer? o)
+    {
+        int c = (Major, Minor, Patch).CompareTo((o!.Major, o.Minor, o.Patch));
+        if (c != 0) return c;
+        if (Pre == o.Pre) return 0;
+        if (Pre is null) return 1;                       // 2.0.0 comes after every 2.0.0-something
+        if (o.Pre is null) return -1;
+        return ComparePre(Pre, o.Pre);
+    }
+
+    private static int ComparePre(string a, string b)    // numeric parts compare as numbers: beta.2 < beta.10
+    {
+        var (x, y) = (a.Split('.'), b.Split('.'));
+        for (int i = 0; i < Math.Min(x.Length, y.Length); i++)
+        {
+            int c = int.TryParse(x[i], out int nx) && int.TryParse(y[i], out int ny) ? nx.CompareTo(ny) : string.CompareOrdinal(x[i], y[i]);
+            if (c != 0) return c;
+        }
+        return x.Length.CompareTo(y.Length);
+    }
+
+    public SemVer Next(string change) => change switch
+    {
+        _ when change.Contains('!') => new(Major + 1, 0, 0, null),        // breaking change
+        _ when change.StartsWith("feat") => new(Major, Minor + 1, 0, null), // new feature
+        _ => new(Major, Minor, Patch + 1, null),                            // fix
+    };
+
+    public override string ToString() => $"{Major}.{Minor}.{Patch}{(Pre is null ? "" : "-" + Pre)}";
+}
+```
+
+```text
+sorted: 1.2.0  1.2.1  1.10.0  2.0.0-alpha  2.0.0-beta.2  2.0.0-beta.10  2.0.0
+fix: crash on empty file         -> 1.4.3
+feat: --json output              -> 1.5.0
+feat!: rename tiles in output    -> 2.0.0
+```
+
+</Run>
+
+Versions aren't strings: `1.10.0` is newer than `1.2.0`, and `beta.10` is newer than `beta.2`, though both sort the other way alphabetically. The change messages follow the *Conventional Commits* style (`fix:`, `feat:`, `!` for breaking), which release tools read to choose the next version automatically.
+
+## <span class="sec-tag">The project</span>Publish a command-line tool and its package
+
+The tool is `levelstats`, which counts the tiles in the level files saved by the editor from Applied 7. The repository has the tool in `src/LevelStats`, its tests in `tests/LevelStats.Tests`, and a solution file tying them together (`dotnet new sln` makes a `.slnx` file in .NET 10).
+
+### The project file
+
+Everything about packaging is in the `.csproj`:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+
+    <!-- What the package is -->
+    <PackageId>LevelStats</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>Your Name</Authors>
+    <Description>Counts the tiles in Key of C# level files.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+
+    <!-- Make it a .NET tool: installs with 'dotnet tool install', runs as 'levelstats' -->
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>levelstats</ToolCommandName>
+
+    <!-- Allow 'dotnet publish -p:PublishAot=true' to make a native executable -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="/" />
+    <InternalsVisibleTo Include="LevelStats.Tests" />
+  </ItemGroup>
+</Project>
+```
+
+### The code
+
+```csharp
+using System.Reflection;
+
+return Cli.Run(args, Console.Out, Console.Error);
+
+static class Cli
+{
+    public static int Run(string[] args, TextWriter output, TextWriter errors)
+    {
+        if (args is ["--version"])
+        {
+            output.WriteLine(typeof(Cli).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
+            return 0;
+        }
+        if (args.Length == 0 || args is ["--help"] or ["-h"])
+        {
+            output.WriteLine("usage: levelstats <level.txt>...");
+            return args.Length == 0 ? 1 : 0;
+        }
+
+        int exit = 0;
+        foreach (string path in args)
+        {
+            if (!File.Exists(path)) { errors.WriteLine($"levelstats: {path}: no such file"); exit = 2; continue; }
+            var counts = LevelFile.Count(File.ReadAllLines(path));
+            output.WriteLine($"{Path.GetFileName(path)}: " + string.Join(", ", counts.Select(c => $"{c.Key} {c.Value}")));
+        }
+        return exit;                                   // 0 = success, non-zero = something failed: scripts and CI rely on this
+    }
+}
+
+static class LevelFile
+{
+    private static readonly Dictionary<char, string> Kinds = new() { [' '] = "Empty", ['.'] = "Grass", ['='] = "Road", ['~'] = "Water", ['#'] = "Wall" };
+
+    public static SortedDictionary<string, int> Count(IEnumerable<string> lines)
+    {
+        var counts = new SortedDictionary<string, int>();
+        foreach (char c in lines.SelectMany(l => l))
+        {
+            string kind = Kinds.GetValueOrDefault(c, "Unknown");
+            counts[kind] = counts.GetValueOrDefault(kind) + 1;
+        }
+        return counts;
+    }
+}
+```
+
+### The tests
+
+```csharp
+using Xunit;
+
+public class CliTests
+{
+    [Fact]
+    public void Counts_each_kind_of_tile()
+    {
+        var counts = LevelFile.Count(["=~", " #"]);
+        Assert.Equal(1, counts["Road"]);
+        Assert.Equal(1, counts["Water"]);
+        Assert.Equal(1, counts["Wall"]);
+        Assert.Equal(1, counts["Empty"]);
+    }
+
+    [Fact]
+    public void Unknown_characters_are_counted_not_ignored()
+    {
+        Assert.Equal(2, LevelFile.Count(["?!"])["Unknown"]);
+    }
+
+    [Fact]
+    public void Missing_file_gives_exit_code_2_and_an_error()
+    {
+        var output = new StringWriter();
+        var errors = new StringWriter();
+        int exit = Cli.Run(["no-such-file.txt"], output, errors);
+        Assert.Equal(2, exit);
+        Assert.Contains("no such file", errors.ToString());
+    }
+
+    [Fact]
+    public void No_arguments_prints_usage_and_fails()
+    {
+        var output = new StringWriter();
+        Assert.Equal(1, Cli.Run([], output, TextWriter.Null));
+        Assert.StartsWith("usage:", output.ToString());
+    }
+}
+```
+
+### Build, test, pack, install
+
+These are the real commands and outputs, lightly trimmed:
+
+```text
+$ dotnet run --project src/LevelStats -- canyon.txt missing.txt
+canyon.txt: Empty 7, Grass 8, Road 8, Water 1
+levelstats: missing.txt: no such file
+$ echo $?
+2
+
+$ dotnet test
+Passed!  - Failed:     0, Passed:     4, Skipped:     0, Total:     4, Duration: 31 ms - LevelStats.Tests.dll (net10.0)
+
+$ dotnet pack src/LevelStats -c Release -o nupkg
+  Successfully created package '/tmp/ship/nupkg/LevelStats.1.0.0.nupkg'.
+
+$ unzip -l nupkg/LevelStats.1.0.0.nupkg      (the files inside)
+LevelStats.nuspec
+tools/net10.0/any/DotnetToolSettings.xml
+tools/net10.0/any/LevelStats.dll
+tools/net10.0/any/LevelStats.deps.json
+tools/net10.0/any/LevelStats.runtimeconfig.json
+tools/net10.0/any/LevelStats.pdb
+README.md
+
+$ dotnet new tool-manifest
+$ dotnet tool install LevelStats --add-source ./nupkg
+Tool 'levelstats' (version '1.0.0') was successfully installed. Entry is added to the manifest file /tmp/ship/dotnet-tools.json.
+$ dotnet levelstats canyon.txt
+canyon.txt: Empty 7, Grass 8, Road 8, Water 1
+```
+
+The package is 13 KB. To share it with the world you'd run `dotnet nuget push nupkg/LevelStats.1.0.0.nupkg --api-key <key> --source https://api.nuget.org/v3/index.json`; after that, anyone with .NET can run `dotnet tool install -g LevelStats`. (Package ids on nuget.org are first come, first served, so pick a name nobody has.)
+
+### Three executables and a container
+
+For people without .NET, publish an executable. The same project, three ways, on linux-x64:
+
+```text
+$ dotnet publish src/LevelStats -c Release -r linux-x64 --self-contained false -o out/fdd
+$ dotnet publish src/LevelStats -c Release -r linux-x64 --self-contained -p:PublishSingleFile=true -p:PublishTrimmed=true -o out/single
+$ dotnet publish src/LevelStats -c Release -r linux-x64 -p:PublishAot=true -o out/aot
+```
+
+| Build | Size | Start-up and run, median of 21 | Needs |
+|---|---|---|---|
+| framework-dependent | 78 KB launcher + 7 KB dll | 45.8 ms | .NET 10 installed |
+| single-file, self-contained, trimmed | 14.8 MB | 96.3 ms | nothing |
+| native AOT | 2.0 MB | 2.6 ms | nothing |
+
+All three printed the same line. Native AOT is the clear winner for a small command-line tool: one small file, nothing to install, and it's finished before the others have started their runtime. It needed no code changes because the tool uses no reflection that trimming can't see (the `IsAotCompatible` property turns on the analyzers that would have warned).
+
+A container image, for running the tool (or a web API like Applied 5's) on a server, needs no Dockerfile:
+
+```text
+$ dotnet publish src/LevelStats -c Release -r linux-x64 /t:PublishContainer -p:ContainerArchiveOutputPath=out/levelstats.tar.gz -p:ContainerRepository=levelstats
+  Building image 'levelstats' with tags 'latest' on top of base image 'mcr.microsoft.com/dotnet/runtime:10.0'.
+  Pushed image 'levelstats:latest' to local archive at '.../out/levelstats.tar.gz'.
+```
+
+That 85 MB archive is mostly the .NET runtime base image, shared by every .NET image on a server. Load it with `docker load -i out/levelstats.tar.gz`, or leave out `ContainerArchiveOutputPath` to send it straight to a local Docker or to a registry.
+
+### The CI workflow
+
+Save this as `.github/workflows/ci.yml`. It builds and tests every push and pull request on Linux, Windows and macOS, and when you push a tag like `v1.1.0` it also packs with that version, publishes the native executables and attaches everything to a GitHub release.
+
+```yaml
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet test -c Release
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write                      # to create the GitHub release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Version from the tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - run: dotnet pack src/LevelStats -c Release -o nupkg -p:Version=$VERSION
+      - run: dotnet publish src/LevelStats -c Release -r linux-x64 -p:PublishAot=true -p:Version=$VERSION -o out/linux-x64
+      - run: gh release create "$GITHUB_REF_NAME" nupkg/*.nupkg out/linux-x64/LevelStats --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # To publish to nuget.org too, add a repository secret NUGET_API_KEY and:
+      # - run: dotnet nuget push nupkg/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json
+```
+
+The workflow is standard and the same shape as the one that deploys this site, but it wasn't run for this lesson, so watch its first run in your repository's Actions tab. Releasing is then: update the changelog, `git tag v1.1.0`, `git push --tags`. The tag sets the version, so the version is never edited by hand in two places.
+
+That's the whole road: a language, a runtime you understand to the bottom, and code that leaves your machine. Congratulations on finishing Key of C#.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"You want users without .NET installed to run your tool as one small file that starts instantly. Which publish option?", o:["Framework-dependent","Native AOT","A NuGet package","Debug build"], a:1, w:"It produces a native executable with no runtime to install and almost no start-up time."},
+{q:"Your library removes a public method. Which version number changes?", o:["PATCH","MINOR","MAJOR","None"], a:2, w:"Removing something people may use is a breaking change."},
+{q:"Which version is newest?", o:["2.0.0-beta.10","2.0.0-beta.2","2.0.0","1.10.0"], a:2, w:"A release sorts after all of its prereleases."},
+{q:"What does <PackAsTool>true</PackAsTool> do?", o:["Makes the app faster","Packs the app so dotnet tool install puts it on the path as a command","Enables AOT","Adds tests"], a:1, w:"ToolCommandName sets the command's name."},
+{q:"Why run CI on a fresh machine for every push?", o:["It's free","It catches problems that only your computer hides, like uncommitted files and machine-specific settings","It makes builds faster","GitHub requires it"], a:1, w:"If it builds and passes there, it isn't just working by luck on yours."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Add a --json option
+
+Add `--json` to program 2's `Run`, printing each file's counts as a JSON object instead of text (use `System.Text.Json`). Make sure `levelstats --json` with no files still fails with exit code 1.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="--json output">
+
+```csharp
+using System.Text.Json;
+
+var files = new Dictionary<string, string[]> { ["canyon.txt"] = ["  ~ ", "===="] };
+
+foreach (var callArgs in new[] { new[] { "--json", "canyon.txt" }, new[] { "--json" } })
+{
+    var output = new StringWriter();
+    int exit = Run(callArgs, output);
+    Console.Write($"$ levelstats {string.Join(' ', callArgs)}\n{output}(exit code {exit})\n\n");
+}
+
+int Run(string[] args, TextWriter output)
+{
+    bool json = args.Contains("--json");
+    var paths = args.Where(a => a != "--json").ToArray();
+    if (paths.Length == 0) { output.WriteLine("usage: levelstats [--json] <level.txt>..."); return 1; }
+    foreach (var path in paths)
+    {
+        var counts = files[path].SelectMany(l => l).GroupBy(c => c switch { ' ' => "Empty", '=' => "Road", '~' => "Water", _ => "Unknown" })
+                                .OrderBy(g => g.Key).ToDictionary(g => g.Key, g => g.Count());
+        output.WriteLine(json
+            ? JsonSerializer.Serialize(new { file = path, tiles = counts })
+            : $"{path}: {string.Join(", ", counts.Select(c => $"{c.Key} {c.Value}"))}");
+    }
+    return 0;
+}
+```
+
+```text
+$ levelstats --json canyon.txt
+{"file":"canyon.txt","tiles":{"Empty":3,"Road":4,"Water":1}}
+(exit code 0)
+
+$ levelstats --json
+usage: levelstats [--json] <level.txt>...
+(exit code 1)
+```
+
+</Run>
+
+Adding an option is a new feature that doesn't change existing output, so it's a MINOR version bump: 1.0.0 to 1.1.0. For native AOT, use a `JsonSerializerContext` source generator (Advanced 13) instead of serialising an anonymous type, which needs reflection.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Publish for every platform
+
+Change the workflow's release job to build native executables for `linux-x64`, `win-x64` and `osx-arm64` and attach all three. Remember that native AOT builds on the platform it targets.
+
+<details>
+<summary>Show a solution</summary>
+
+Use a matrix job that builds on three runners and uploads each result, and a final job that downloads them and makes the release:
+
+```yaml
+  native:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest,  rid: linux-x64 }
+          - { os: windows-latest, rid: win-x64 }
+          - { os: macos-latest,   rid: osx-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 10.0.x }
+      - run: dotnet publish src/LevelStats -c Release -r ${{ matrix.rid }} -p:PublishAot=true -o out
+      - uses: actions/upload-artifact@v4
+        with: { name: levelstats-${{ matrix.rid }}, path: out/LevelStats* }
+```
+
+The release job then `needs: native`, uses `actions/download-artifact@v4` to fetch all three, and passes them to `gh release create`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>What would you choose?
+
+For each, choose how to ship it: a NuGet library, a .NET tool, a native AOT executable, a container image, or an app installer.
+
+1. A helper library of tile-map functions that other C# projects reference.
+2. A web API with a database (Applied 5 and 6) running on a cloud server.
+3. A code generator your team runs in each repository.
+4. The level editor (Applied 7) for artists who don't use .NET.
+
+<details>
+<summary>Show the answer</summary>
+
+1. **A NuGet library** (`dotnet pack` without `PackAsTool`): projects add it with `dotnet add package`.
+2. **A container image**: the server runs the same image everywhere, with the runtime inside; scale it by running more copies.
+3. **A .NET tool in a tool manifest**: `dotnet tool restore` gives everyone the same pinned version.
+4. **An app installer** or a self-contained single-file build per platform (Avalonia supports both); artists just download and double-click. Native AOT works for Avalonia apps too, for a faster start.
+
+</details>
+</div>

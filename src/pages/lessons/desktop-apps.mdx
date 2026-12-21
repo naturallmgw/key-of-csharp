@@ -1,0 +1,630 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Desktop and cross-platform apps"
+track: u
+module: u7
+meta: about 50 minutes · 4 programs · a complete Avalonia app · 5-question quiz · 3 exercises
+lede: "C# builds desktop apps for Windows with WPF and WinUI, and for Windows, macOS and Linux with Avalonia and .NET MAUI (which also targets phones). They share one idea: the window is described in XAML, and it's connected to plain C# objects through data binding, the MVVM pattern. This lesson builds the binding machinery in plain C#, then writes a level editor for your game, with a view model you can run and test without any window at all."
+next:
+  href: lessons/shipping/
+  label: "Next: Shipping your work"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>View, view model, model
+
+<Fig name="u7-mvvm" wide caption="The view (XAML) binds to properties and commands on the view model. When a property changes, the view model raises PropertyChanged and the bound controls update. The view model calls into the model and knows nothing about buttons or windows, which is what makes it testable." />
+
+Three ideas carry this lesson:
+
+1. **Bindings replace glue code.** Instead of `nameBox.Text = level.Name` and an event handler to copy it back, the XAML says `Text="{Binding LevelName}"` and the framework keeps both sides in sync.
+2. **Change notification is the contract.** A binding can only update the screen if the object tells it something changed: `INotifyPropertyChanged` for properties, `INotifyCollectionChanged` (`ObservableCollection<T>`) for lists, `ICommand.CanExecuteChanged` for buttons.
+3. **The view model is plain C#.** It has no reference to any control, so the same class works under WPF, Avalonia or MAUI, and you can drive it from a unit test or a console program exactly as the window would.
+
+## <span class="sec-tag">The theory</span>Frameworks, XAML and MVVM
+
+### Choosing a framework
+
+| Framework | Runs on | Notes |
+|---|---|---|
+| **WPF** | Windows | Mature, huge ecosystem, XAML and MVVM's original home |
+| **WinUI 3** | Windows | Microsoft's current native Windows UI, Fluent design |
+| **Avalonia** | Windows, macOS, Linux (also mobile and browser) | WPF-like XAML, draws its own controls, so it looks the same everywhere |
+| **.NET MAUI** | Windows, macOS, Android, iOS | Uses each platform's native controls; strongest for phone apps |
+| **Windows Forms** | Windows | The oldest, drag-and-drop designer, no XAML; fine for quick tools |
+
+For a tool that should run on every desktop, Avalonia is the simplest choice today, and its XAML is close enough to WPF that skills move both ways.
+
+### XAML
+
+XAML is XML that builds an object tree: `<Button Content="Save" />` creates a `Button` and sets its `Content` property. Layout panels (`StackPanel`, `DockPanel`, `Grid`, `UniformGrid`) arrange children. `x:DataType` tells the compiler what type the bindings refer to, so a misspelt property name is a build error instead of a silent blank.
+
+### Bindings
+
+`{Binding LevelName}` reads `LevelName` from the control's `DataContext` (normally the view model) and, for editable controls such as `TextBox`, writes the user's changes back. Converters (`IValueConverter`) translate between view-model values and control values, like a `TileKind` into a colour. Inside an item template, the `DataContext` is the item, and you can reach the window's view model with a relative path.
+
+### Commands
+
+A button's `Command` is an `ICommand`: `Execute` runs it, `CanExecute` says whether it's allowed now, and raising `CanExecuteChanged` makes the button re-check and enable or disable itself. The **CommunityToolkit.Mvvm** package generates most of this for you: `[ObservableProperty]` on a field writes the property and its notification, and `[RelayCommand]` on a method writes the command (Advanced 13 explains how source generators do this). This lesson writes them by hand so you can see what's generated.
+
+<Callout kind="core">
+UI frameworks are single-threaded: only the UI thread may touch controls. Each one installs a <code>SynchronizationContext</code> on that thread (Core 9), which is why <code>await</code> in a button handler comes back to the UI thread and can update the screen safely. Raising <code>PropertyChanged</code> from a background thread is tolerated by some frameworks for simple properties, but changing an <code>ObservableCollection</code> from one is not. Do the slow work with <code>await</code> or <code>Task.Run</code>, and update the view model after the <code>await</code>, back on the UI thread.
+</Callout>
+
+## <span class="sec-tag">The code</span>Binding, by hand
+
+<Run title="1. A two-way binding">
+
+```csharp
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+
+var vm = new SettingsViewModel();
+var box = new FakeTextBox();
+using var binding = new TwoWayBinding(vm, nameof(SettingsViewModel.PlayerName), box);
+
+Console.WriteLine($"box shows:   \"{box.Text}\"");
+vm.PlayerName = "ana";                                   // code changes the view model...
+Console.WriteLine($"box shows:   \"{box.Text}\"");        // ...and the box follows
+box.Type("kiri");                                        // the user types...
+Console.WriteLine($"view model:  \"{vm.PlayerName}\"");   // ...and the view model follows
+Console.WriteLine($"greeting:    \"{vm.Greeting}\"");
+
+class SettingsViewModel : INotifyPropertyChanged
+{
+    private string playerName = "player";
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public string PlayerName
+    {
+        get => playerName;
+        set
+        {
+            if (playerName == value) return;            // no event if nothing changed: stops endless loops
+            playerName = value;
+            Raise();
+            Raise(nameof(Greeting));                     // a computed property changes with it
+        }
+    }
+
+    public string Greeting => $"Welcome back, {PlayerName}!";
+
+    private void Raise([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new(name));
+}
+
+class FakeTextBox
+{
+    public string Text { get; private set; } = "";
+    public event Action<string>? TextChanged;
+    public void SetText(string t) => Text = t;                         // the binding sets it: no event
+    public void Type(string t) { Text = t; TextChanged?.Invoke(t); }    // the user types: event
+}
+
+// What {Binding PlayerName, Mode=TwoWay} sets up for you.
+sealed class TwoWayBinding : IDisposable
+{
+    private readonly INotifyPropertyChanged source;
+    private readonly System.Reflection.PropertyInfo property;
+    private readonly FakeTextBox target;
+
+    public TwoWayBinding(INotifyPropertyChanged source, string path, FakeTextBox target)
+    {
+        (this.source, this.target) = (source, target);
+        property = source.GetType().GetProperty(path)!;
+        source.PropertyChanged += OnSourceChanged;
+        target.TextChanged += OnTargetChanged;
+        target.SetText((string)property.GetValue(source)!);              // initial value
+    }
+
+    private void OnSourceChanged(object? s, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == property.Name) target.SetText((string)property.GetValue(source)!);
+    }
+
+    private void OnTargetChanged(string text) => property.SetValue(source, text);
+
+    public void Dispose() { source.PropertyChanged -= OnSourceChanged; target.TextChanged -= OnTargetChanged; }
+}
+```
+
+```text
+box shows:   "player"
+box shows:   "ana"
+view model:  "kiri"
+greeting:    "Welcome back, kiri!"
+```
+
+</Run>
+
+A binding is two event subscriptions and some reflection. When the view model raises `PropertyChanged("PlayerName")`, the binding reads the new value into the box; when the box reports typing, the binding writes it into the view model. Raising `Greeting` as well is how a computed property tells the screen to refresh. The equality check in the setter matters: without it, the two sides could keep updating each other forever.
+
+<Run title="2. Commands that enable and disable buttons">
+
+```csharp
+using System.Windows.Input;
+
+int lives = 1;
+var revive = new RelayCommand(_ => lives++, _ => lives == 0);
+var button = new FakeButton(revive);
+
+button.Show("start");
+lives = 0; revive.RaiseCanExecuteChanged();          // the view model says "check again"
+button.Show("after dying");
+button.Click();
+revive.RaiseCanExecuteChanged();
+button.Show($"after clicking (lives = {lives})");
+
+sealed class RelayCommand(Action<object?> run, Func<object?, bool>? canRun = null) : ICommand
+{
+    public event EventHandler? CanExecuteChanged;
+    public bool CanExecute(object? p) => canRun?.Invoke(p) ?? true;
+    public void Execute(object? p) { if (CanExecute(p)) run(p); }
+    public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+}
+
+sealed class FakeButton
+{
+    private readonly ICommand command;
+    public bool IsEnabled { get; private set; }
+
+    public FakeButton(ICommand command)
+    {
+        this.command = command;
+        command.CanExecuteChanged += (_, _) => IsEnabled = command.CanExecute(null);   // what a real Button does
+        IsEnabled = command.CanExecute(null);
+    }
+
+    public void Click() { if (IsEnabled) command.Execute(null); }
+    public void Show(string when) => Console.WriteLine($"{when,-28} Revive button {(IsEnabled ? "enabled" : "greyed out")}");
+}
+```
+
+```text
+start                        Revive button greyed out
+after dying                  Revive button enabled
+after clicking (lives = 1)   Revive button greyed out
+```
+
+</Run>
+
+The button never decides on its own whether it's enabled; it asks the command, and asks again whenever the command raises `CanExecuteChanged`. Forgetting to raise it is the classic MVVM bug: the rule changes but the button stays grey.
+
+<Run title="3. A collection the screen can watch">
+
+```csharp
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+
+var enemies = new ObservableCollection<string> { "goblin", "orc" };
+enemies.CollectionChanged += (_, e) => Console.WriteLine(e.Action switch
+{
+    NotifyCollectionChangedAction.Add     => $"list view: insert row {e.NewStartingIndex} \"{e.NewItems![0]}\"",
+    NotifyCollectionChangedAction.Remove  => $"list view: remove row {e.OldStartingIndex} \"{e.OldItems![0]}\"",
+    NotifyCollectionChangedAction.Replace => $"list view: redraw row {e.NewStartingIndex} as \"{e.NewItems![0]}\"",
+    NotifyCollectionChangedAction.Move    => $"list view: move row {e.OldStartingIndex} to {e.NewStartingIndex}",
+    _                                     => $"list view: rebuild everything ({e.Action})",
+});
+
+enemies.Add("troll");
+enemies.Remove("goblin");
+enemies[0] = "orc chief";
+enemies.Move(1, 0);
+enemies.Clear();
+```
+
+```text
+list view: insert row 2 "troll"
+list view: remove row 0 "goblin"
+list view: redraw row 0 as "orc chief"
+list view: move row 1 to 0
+list view: rebuild everything (Reset)
+```
+
+</Run>
+
+A plain `List<T>` changes silently, so a bound list on screen would never update. `ObservableCollection<T>` says exactly what changed, so a list control can insert or remove one row instead of redrawing all of them.
+
+## <span class="sec-tag">The project</span>A level editor for your game
+
+A tile-map editor: a grid of tiles, a palette, painting by clicking, undo, clear, a level name, and save, with the window title showing `*` when there are unsaved changes. All of the behaviour lives in `LevelEditorViewModel`. Here it runs with no window at all: the program clicks tiles and buttons through the same commands the window would use.
+
+<Run title="4. The editor's view model, driven without a window">
+
+```csharp
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Windows.Input;
+
+var storage = new MemoryStorage();
+var editor = new LevelEditorViewModel(width: 8, height: 3, storage);
+editor.PropertyChanged += (_, e) => Console.WriteLine($"   PropertyChanged: {e.PropertyName}");
+
+void Click(int x, int y) => editor.PaintCommand.Execute(editor.Tiles[y * editor.Width + x]);
+void Show(string what) => Console.WriteLine($"{what}\n   title \"{editor.Title}\", Save enabled: {editor.SaveCommand.CanExecute(null)}, Undo enabled: {editor.UndoCommand.CanExecute(null)}");
+
+Show("new level:");
+editor.LevelName = "Canyon";
+editor.Brush = TileKind.Road;
+for (int x = 0; x < 8; x++) Click(x, 1);                     // the user drags a road across the middle row
+editor.Brush = TileKind.Water;
+Click(3, 0); Click(4, 0);
+Show("after painting:");
+editor.UndoCommand.Execute(null);                            // the user presses Undo once
+editor.SaveCommand.Execute(null);
+Show("after undo and save:");
+Console.WriteLine($"saved \"{storage.Name}\":\n{storage.Contents}");
+
+sealed class MemoryStorage : ILevelStorage
+{
+    public string Name = "", Contents = "";
+    public void Save(string name, string contents) { Name = name; Contents = contents; }
+}
+
+// Raises PropertyChanged so bound controls update themselves.
+public abstract class ViewModelBase : INotifyPropertyChanged
+{
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    protected bool Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return false;
+        field = value;
+        Raise(name!);
+        return true;
+    }
+
+    protected void Raise(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+// A button's Command: what to run, and whether it may run right now.
+public sealed class RelayCommand(Action<object?> run, Func<object?, bool>? canRun = null) : ICommand
+{
+    public event EventHandler? CanExecuteChanged;
+    public bool CanExecute(object? parameter) => canRun?.Invoke(parameter) ?? true;
+    public void Execute(object? parameter) { if (CanExecute(parameter)) run(parameter); }
+    public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+}
+
+public enum TileKind { Empty, Grass, Road, Water, Wall }
+
+public sealed class TileViewModel(int x, int y) : ViewModelBase
+{
+    private TileKind kind;
+    public int X => x;
+    public int Y => y;
+    public TileKind Kind { get => kind; set => Set(ref kind, value); }
+}
+
+public interface ILevelStorage { void Save(string name, string contents); }
+
+public sealed class LevelEditorViewModel : ViewModelBase
+{
+    private readonly ILevelStorage storage;
+    private readonly Stack<(TileViewModel Tile, TileKind Before)> undo = new();
+    private string levelName = "Untitled";
+    private TileKind brush = TileKind.Grass;
+    private bool isDirty;
+
+    public LevelEditorViewModel(int width, int height, ILevelStorage storage)
+    {
+        Width = width;
+        Height = height;
+        this.storage = storage;
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+                Tiles.Add(new TileViewModel(x, y));
+
+        PaintCommand = new RelayCommand(p => Paint((TileViewModel)p!));
+        UndoCommand = new RelayCommand(_ => Undo(), _ => undo.Count > 0);
+        ClearCommand = new RelayCommand(_ => Clear());
+        SaveCommand = new RelayCommand(_ => Save(), _ => IsDirty && !string.IsNullOrWhiteSpace(LevelName));
+    }
+
+    public int Width { get; }
+    public int Height { get; }
+    public ObservableCollection<TileViewModel> Tiles { get; } = new();
+    public TileKind[] Palette { get; } = Enum.GetValues<TileKind>();
+
+    public RelayCommand PaintCommand { get; }
+    public RelayCommand UndoCommand { get; }
+    public RelayCommand ClearCommand { get; }
+    public RelayCommand SaveCommand { get; }
+
+    public string LevelName
+    {
+        get => levelName;
+        set { if (Set(ref levelName, value)) { IsDirty = true; Raise(nameof(Title)); SaveCommand.RaiseCanExecuteChanged(); } }
+    }
+
+    public TileKind Brush { get => brush; set => Set(ref brush, value); }
+
+    public bool IsDirty
+    {
+        get => isDirty;
+        private set { if (Set(ref isDirty, value)) { Raise(nameof(Title)); SaveCommand.RaiseCanExecuteChanged(); } }
+    }
+
+    public string Title => $"{LevelName}{(IsDirty ? " *" : "")} - Level Editor";
+
+    private void Paint(TileViewModel tile)
+    {
+        if (tile.Kind == Brush) return;
+        undo.Push((tile, tile.Kind));
+        tile.Kind = Brush;
+        IsDirty = true;
+        UndoCommand.RaiseCanExecuteChanged();
+    }
+
+    private void Undo()
+    {
+        var (tile, before) = undo.Pop();
+        tile.Kind = before;
+        IsDirty = true;
+        UndoCommand.RaiseCanExecuteChanged();
+    }
+
+    private void Clear()
+    {
+        foreach (var t in Tiles) t.Kind = TileKind.Empty;
+        undo.Clear();
+        IsDirty = true;
+        UndoCommand.RaiseCanExecuteChanged();
+    }
+
+    private void Save()
+    {
+        storage.Save(LevelName, ToText());
+        IsDirty = false;
+    }
+
+    // One character per tile, one line per row: easy to read, diff and load in Unity.
+    public string ToText()
+    {
+        var sb = new StringBuilder();
+        for (int y = 0; y < Height; y++)
+        {
+            for (int x = 0; x < Width; x++) sb.Append(" .=~#"[(int)Tiles[y * Width + x].Kind]);
+            sb.AppendLine();
+        }
+        return sb.ToString();
+    }
+}
+```
+
+```text
+new level:
+   title "Untitled - Level Editor", Save enabled: False, Undo enabled: False
+   PropertyChanged: LevelName
+   PropertyChanged: IsDirty
+   PropertyChanged: Title
+   PropertyChanged: Title
+   PropertyChanged: Brush
+   PropertyChanged: Brush
+after painting:
+   title "Canyon * - Level Editor", Save enabled: True, Undo enabled: True
+   PropertyChanged: IsDirty
+   PropertyChanged: Title
+after undo and save:
+   title "Canyon - Level Editor", Save enabled: False, Undo enabled: True
+saved "Canyon":
+   ~    
+========
+```
+
+</Run>
+
+Each change to a bound property raised `PropertyChanged`, which is what the window listens to. Save was disabled until there was something to save, the title gained and lost its `*`, and undo restored the last tile painted. Because this works without a window, the editor's rules can be unit-tested (Advanced 14) like any other class.
+
+### The Avalonia app
+
+The same view model, unchanged, becomes a cross-platform desktop app with Avalonia 11. The project needs the `Avalonia`, `Avalonia.Desktop` and `Avalonia.Themes.Fluent` packages; put the view model above in `ViewModels.cs` inside `namespace LevelEditor;`. The window:
+
+```xml
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:LevelEditor"
+        x:Class="LevelEditor.MainWindow"
+        x:DataType="vm:LevelEditorViewModel"
+        Title="{Binding Title}" Width="680" Height="560">
+  <Window.Resources>
+    <vm:TileBrushConverter x:Key="TileBrush" />
+  </Window.Resources>
+  <DockPanel Margin="12">
+    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Spacing="8" Margin="0,0,0,12">
+      <TextBox Text="{Binding LevelName}" Width="200" Watermark="Level name" />
+      <ComboBox ItemsSource="{Binding Palette}" SelectedItem="{Binding Brush}" Width="120" />
+      <Button Content="Undo" Command="{Binding UndoCommand}" />
+      <Button Content="Clear" Command="{Binding ClearCommand}" />
+      <Button Content="Save" Command="{Binding SaveCommand}" />
+    </StackPanel>
+    <ItemsControl ItemsSource="{Binding Tiles}">
+      <ItemsControl.ItemsPanel>
+        <ItemsPanelTemplate>
+          <UniformGrid Columns="16" />
+        </ItemsPanelTemplate>
+      </ItemsControl.ItemsPanel>
+      <ItemsControl.ItemTemplate>
+        <DataTemplate x:DataType="vm:TileViewModel">
+          <Button Width="38" Height="38" Margin="1" Padding="0"
+                  Background="{Binding Kind, Converter={StaticResource TileBrush}}"
+                  Command="{Binding $parent[Window].((vm:LevelEditorViewModel)DataContext).PaintCommand}"
+                  CommandParameter="{Binding}" />
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+  </DockPanel>
+</Window>
+```
+
+Its code-behind is nearly empty: one constructor, and a converter that turns a `TileKind` into a colour.
+
+```csharp
+using System.Globalization;
+using Avalonia.Controls;
+using Avalonia.Data.Converters;
+using Avalonia.Media;
+
+namespace LevelEditor;
+
+public partial class MainWindow : Window
+{
+    public MainWindow() => InitializeComponent();
+}
+
+// Turns a TileKind into a colour for the tile's button.
+public sealed class TileBrushConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture) => value switch
+    {
+        TileKind.Grass => Brushes.ForestGreen,
+        TileKind.Road => Brushes.DimGray,
+        TileKind.Water => Brushes.SteelBlue,
+        TileKind.Wall => Brushes.SaddleBrown,
+        _ => Brushes.WhiteSmoke,
+    };
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => throw new NotSupportedException();
+}
+```
+
+The application class creates the window and gives it its view model; this is the only place that knows both. It also has the real file storage:
+
+```csharp
+using Avalonia;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Markup.Xaml;
+
+namespace LevelEditor;
+
+public partial class App : Application
+{
+    public override void Initialize() => AvaloniaXamlLoader.Load(this);
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+            desktop.MainWindow = new MainWindow
+            {
+                DataContext = new LevelEditorViewModel(16, 12, new FileLevelStorage("levels"))
+            };
+        base.OnFrameworkInitializationCompleted();
+    }
+}
+
+public sealed class FileLevelStorage(string folder) : ILevelStorage
+{
+    public void Save(string name, string contents)
+    {
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, name + ".txt"), contents);
+    }
+}
+```
+
+```csharp
+using Avalonia;
+
+namespace LevelEditor;
+
+internal static class Program
+{
+    [STAThread]
+    public static void Main(string[] args) =>
+        AppBuilder.Configure<App>().UsePlatformDetect().StartWithClassicDesktopLifetime(args);
+}
+```
+
+With `App.axaml` holding `<FluentTheme />`, this builds with `dotnet build` (the XAML is compiled, so a misspelt binding is a build error) and runs with `dotnet run` on Windows, macOS or Linux. It was built here against Avalonia 11.3 without errors or warnings; it wasn't run on a desktop, so try it and adjust the tile size to taste. The saved files are plain text, one character per tile, which a Unity script can read with `File.ReadAllLines` to place prefabs: a level editor for your game in about 200 lines.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What must a view model do for a bound TextBlock to update when a property changes?", o:["Call the TextBlock directly","Raise PropertyChanged with that property's name","Recreate the window","Nothing; bindings poll"], a:1, w:"INotifyPropertyChanged is the contract bindings listen to."},
+{q:"Why use ObservableCollection<T> instead of List<T> for a bound list?", o:["It's faster","It raises CollectionChanged, so the list control can add or remove rows","List<T> can't hold objects","It sorts itself"], a:1, w:"A List<T> changes silently."},
+{q:"A Save button stays greyed out even after the user makes a change. What's the likely bug?", o:["The button is broken","The command's CanExecuteChanged wasn't raised when the condition changed","Save must be async","The XAML is missing"], a:1, w:"The button only re-checks CanExecute when told to."},
+{q:"Which framework runs the same XAML app on Windows, macOS and Linux?", o:["WPF","Avalonia","Windows Forms","WinUI 3"], a:1, w:"WPF, WinUI and Windows Forms are Windows-only; MAUI targets Windows, macOS and phones."},
+{q:"Why can a view model be unit-tested without a window?", o:["Tests open hidden windows","It has no reference to any control; the view binds to it, not the other way round","Test frameworks fake XAML","It can't be"], a:1, w:"That separation is the point of MVVM."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A tile counter
+
+Add a `string Summary` property to the level editor that reads like `"Road 8, Water 1, Empty 15"` (only kinds that are present), and make sure the screen would update whenever a tile changes. What has to raise `PropertyChanged("Summary")`?
+
+<details>
+<summary>Show the answer</summary>
+
+`Summary` is computed from all the tiles, so it changes whenever any tile's `Kind` changes. The simplest correct place is wherever the view model changes tiles: at the end of `Paint`, `Undo` and `Clear`, call `Raise(nameof(Summary))`. The property itself:
+
+```csharp
+public string Summary => string.Join(", ", Tiles.GroupBy(t => t.Kind)
+    .OrderBy(g => g.Key).Select(g => $"{g.Key} {g.Count()}"));
+```
+
+If tiles could also be changed from outside the view model, subscribe to each tile's `PropertyChanged` instead, and raise `Summary` from there.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Load a level
+
+Add a `Load(string name, string text)` method to the view model that reads the format `ToText` writes, sets every tile and the level name, clears the undo history, and leaves the editor marked as not dirty. Test it by saving in program 4, loading into a new editor and comparing `ToText()`.
+
+<details>
+<summary>Show a solution</summary>
+
+```csharp
+public void Load(string name, string text)
+{
+    var rows = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    for (int y = 0; y < Height; y++)
+        for (int x = 0; x < Width; x++)
+            Tiles[y * Width + x].Kind = (TileKind)" .=~#".IndexOf(rows[y].TrimEnd('\r')[x]);
+    LevelName = name;
+    undo.Clear();
+    UndoCommand.RaiseCanExecuteChanged();
+    IsDirty = false;                // set last: setting LevelName marked it dirty
+}
+```
+
+Then `var copy = new LevelEditorViewModel(8, 3, storage); copy.Load(storage.Name, storage.Contents); Console.WriteLine(copy.ToText() == editor.ToText());` prints `True`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Keep the UI responsive
+
+Saving a huge level takes two seconds and freezes the window. Make `Save` asynchronous without breaking the rule that only the UI thread touches the view model's bound state.
+
+<details>
+<summary>Show the answer</summary>
+
+Make storage asynchronous (`Task SaveAsync(string name, string contents)`) and the command an async one:
+
+```csharp
+private async Task SaveAsync()
+{
+    string text = ToText();                          // read the tiles on the UI thread
+    IsSaving = true;                                 // a bound property: show a spinner, disable Save
+    await storage.SaveAsync(LevelName, text);        // file I/O happens without blocking the UI thread
+    IsSaving = false;                                // back on the UI thread after the await
+    IsDirty = false;
+}
+```
+
+Because the UI framework's `SynchronizationContext` brings the method back to the UI thread after the `await` (Core 9), the property changes after it are safe. CommunityToolkit.Mvvm's `[RelayCommand]` on an `async Task` method generates an `IAsyncRelayCommand` that also disables itself while running.
+
+</details>
+</div>
