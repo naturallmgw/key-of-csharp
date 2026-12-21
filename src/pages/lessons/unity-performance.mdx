@@ -1,0 +1,452 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Unity performance and memory"
+track: u
+module: u2
+meta: about 50 minutes · 3 programs · 3 Unity scripts · 5-question quiz · 3 exercises
+lede: "A game has about 16 milliseconds to make each frame. Unity's garbage collector is simpler than .NET's, so garbage made every frame turns into stutters. This lesson shows where per-frame allocations hide, how to measure them, how pooling and caching remove them, and how to use Unity's Profiler, ObjectPool and NativeArray to keep frames steady."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Steady frames
+
+<Fig name="u2-frames" wide caption="Every bar is one frame. Allocating a little every frame looks harmless until the garbage collector runs and one frame takes several times longer than the 16.7 ms budget. Allocation-free code gives the collector nothing to do." />
+
+Three ideas carry this lesson:
+
+1. **The budget is per frame.** At 60 frames a second you have 16.7 ms for everything: scripts, physics, animation, rendering. A 10 ms pause is a visible hitch.
+2. **Unity's GC isn't .NET's GC.** It's the Boehm collector: not generational and not compacting (Core 5 explains both terms). Collecting looks at the whole managed heap, so it gets slower as the heap grows, and frequent small allocations add up to frequent collections.
+3. **Allocate when loading, not while playing.** Build lists, strings, buffers and objects up front, and reuse them every frame. The goal in the game loop is zero bytes allocated per frame.
+
+## <span class="sec-tag">The theory</span>Where garbage comes from in a game
+
+### The usual suspects
+
+Each of these allocates on the managed heap every time it runs, and in `Update` that means every frame:
+
+- **Strings**: `scoreText.text = "Score: " + score;` creates a new string each frame, even when the score hasn't changed.
+- **LINQ**: `enemies.Where(e => e.IsAlive).Count()` allocates an iterator and often a closure (Advanced 1).
+- **Closures**: a lambda that captures a local or `this` allocates its closure object each time it's created.
+- **Boxing**: passing a struct as `object` or an interface, or using a struct as a dictionary key without `IEquatable<T>` (Types 6).
+- **`new` in the loop**: `new List<Enemy>()`, `new Vector3[]`, `new WaitForSeconds(1)` inside a coroutine loop.
+- **Unity APIs that return arrays**: `GetComponents<T>()`, `Physics.RaycastAll`, `mesh.vertices`. Most have a non-allocating version that fills a list or array you pass in (`GetComponents(list)`, `Physics.RaycastNonAlloc`).
+- **`Instantiate` and `Destroy`** for things that come and go constantly, like bullets and hit effects.
+
+### The fixes
+
+- **Cache**: keep references and results in fields. Rebuild a string only when its value changes.
+- **Reuse**: clear and refill one `List<T>` instead of making a new one.
+- **Pool**: keep finished objects (bullets, particles, enemies) in a pool and reactivate them, instead of destroying and instantiating. Unity has `UnityEngine.Pool.ObjectPool<T>`.
+- **Go unmanaged**: `NativeArray<T>` holds data outside the managed heap, invisible to the GC. You must `Dispose` it yourself, and it's what the job system (Applied 4) uses.
+
+### Incremental GC
+
+Unity's **incremental** mode (on by default in new projects) splits a collection into slices of a millisecond or two, spread across frames. That turns one long hitch into a few slightly slower frames. It helps, but it isn't a licence to allocate: the work still has to be done, and objects still have to be found.
+
+### Measuring
+
+The **Profiler** window (Window → Analysis → Profiler) shows time per frame by category. In the CPU module's Hierarchy view, the **GC Alloc** column shows bytes allocated by each method in the selected frame. Sort by it and fix whatever allocates every frame. `ProfilerMarker` lets you name your own sections so they appear in the timeline. Profile a *development build* on the target device: the Editor itself allocates and is much faster or slower than a phone.
+
+<Callout kind="core">
+The Boehm collector is <em>conservative</em>: it scans the stacks and treats anything that looks like a pointer into the heap as one. It can't move objects, because it can't be sure which words really are pointers, so the heap can fragment, and it grows but rarely shrinks. That's another reason to allocate once at load time: the heap ends up as big as your largest peak, for the rest of the session. .NET's own GC (Core 5) is precise, generational and compacting, which is why the same allocation pattern hurts much more in Unity than in a .NET server.
+</Callout>
+
+## <span class="sec-tag">The code</span>Finding and removing per-frame garbage
+
+<Run title="1. How much each pattern allocates per frame" check="release">
+
+```csharp
+var enemies = Enumerable.Range(0, 50).Select(i => new Enemy(i, Alive: i % 3 != 0)).ToList();
+int score = 1250;
+var reusable = new List<Enemy>(64);
+string cachedText = "";
+int cachedScore = -1;
+
+Frame("score text built every frame", () => { string s = "Score: " + score; });
+Frame("score text cached", () =>
+{
+    if (score != cachedScore) { cachedText = "Score: " + score; cachedScore = score; }
+});
+Frame("LINQ count", () => { int n = enemies.Where(e => e.Alive).Count(); });
+Frame("for loop count", () => { int n = 0; for (int i = 0; i < enemies.Count; i++) if (enemies[i].Alive) n++; });
+Frame("new List every frame", () => { var near = new List<Enemy>(); foreach (var e in enemies) if (e.Id < 10) near.Add(e); });
+Frame("reused List", () => { reusable.Clear(); foreach (var e in enemies) if (e.Id < 10) reusable.Add(e); });
+Frame("struct boxed as object", () => { object o = new Hit(3, 4); Log(o); });
+
+static void Log(object o) { }
+
+static void Frame(string name, Action update)
+{
+    for (int i = 0; i < 10; i++) update();                        // warm up (JIT, first-use caches)
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    for (int frame = 0; frame < 600; frame++) update();           // ten seconds at 60 fps
+    long perFrame = (GC.GetAllocatedBytesForCurrentThread() - before) / 600;
+    Console.WriteLine($"{name,-30} {perFrame,5} bytes/frame  ({perFrame * 60 * 60 / 1024,6:N0} KB a minute)");
+}
+
+record class Enemy(int Id, bool Alive);
+readonly record struct Hit(int X, int Y);
+```
+
+```text
+score text built every frame      80 bytes/frame  (   281 KB a minute)
+score text cached                  0 bytes/frame  (     0 KB a minute)
+LINQ count                        72 bytes/frame  (   253 KB a minute)
+for loop count                     0 bytes/frame  (     0 KB a minute)
+new List every frame             328 bytes/frame  ( 1,153 KB a minute)
+reused List                        0 bytes/frame  (     0 KB a minute)
+struct boxed as object            24 bytes/frame  (    84 KB a minute)
+```
+
+</Run>
+
+The caching and reuse versions allocate nothing. The others look small per frame, but they're per *script*, and a scene with a hundred scripts doing a few of these each makes megabytes of garbage a minute. In Unity's Profiler these are the numbers in the GC Alloc column. (This program runs on .NET; Unity's own runtime allocates the same or a little more for each pattern.)
+
+<Run title="2. An object pool">
+
+```csharp
+var pool = new Pool<Bullet>(create: () => new Bullet(), onGet: b => b.Active = true, onRelease: b => b.Active = false);
+var flying = new List<Bullet>();
+var rng = new Random(1);
+
+for (int frame = 1; frame <= 600; frame++)
+{
+    if (rng.Next(3) == 0)                                   // fire about 20 bullets a second
+    {
+        var b = pool.Get();
+        b.Life = 1.0f;                                      // each lives for one second
+        flying.Add(b);
+    }
+    for (int i = flying.Count - 1; i >= 0; i--)
+    {
+        flying[i].Life -= 1f / 60;
+        if (flying[i].Life <= 0) { pool.Release(flying[i]); flying.RemoveAt(i); }
+    }
+    if (frame % 120 == 0)
+        Console.WriteLine($"second {frame / 60,2}: {flying.Count,2} flying, {pool.Created,2} ever created, {pool.Reused,4} reuses");
+}
+
+class Bullet { public bool Active; public float Life; }
+
+class Pool<T>(Func<T> create, Action<T> onGet, Action<T> onRelease)
+{
+    private readonly Stack<T> free = new();
+    public int Created { get; private set; }
+    public int Reused { get; private set; }
+
+    public T Get()
+    {
+        T item;
+        if (free.Count > 0) { item = free.Pop(); Reused++; }
+        else { item = create(); Created++; }
+        onGet(item);
+        return item;
+    }
+
+    public void Release(T item) { onRelease(item); free.Push(item); }
+}
+```
+
+```text
+second  2: 26 flying, 28 ever created,   16 reuses
+second  4: 20 flying, 31 ever created,   58 reuses
+second  6: 20 flying, 31 ever created,  106 reuses
+second  8: 18 flying, 31 ever created,  146 reuses
+second 10: 18 flying, 31 ever created,  181 reuses
+```
+
+</Run>
+
+Over ten seconds the game fired about two hundred bullets but only ever created 31: once the first bullets expired, almost every new shot reused one. In Unity, "create" is `Instantiate` (slow, and it allocates), "release" is `SetActive(false)` and "get" is `SetActive(true)` plus resetting its position.
+
+<Run title="3. Building text without garbage" check="release">
+
+```csharp
+using System.Text;
+
+int score = 0;
+var sb = new StringBuilder(32);
+char[] buffer = new char[32];
+
+long before = GC.GetAllocatedBytesForCurrentThread();
+for (int frame = 0; frame < 600; frame++)
+{
+    score += 7;
+    sb.Clear();
+    sb.Append("Score: ").Append(score);                     // appends the digits, no temporary string
+    int length = sb.Length;
+    sb.CopyTo(0, buffer, 0, length);                        // a TMP_Text can take the StringBuilder directly
+}
+long used = GC.GetAllocatedBytesForCurrentThread() - before;
+Console.WriteLine($"StringBuilder, 600 frames: {used} bytes allocated");
+Console.WriteLine($"final text: {new string(buffer, 0, sb.Length)}");
+
+before = GC.GetAllocatedBytesForCurrentThread();
+string text = "";
+for (int frame = 0; frame < 600; frame++) text = $"Score: {score + frame}";
+Console.WriteLine($"interpolated string, 600 frames: {GC.GetAllocatedBytesForCurrentThread() - before:N0} bytes allocated");
+```
+
+```text
+StringBuilder, 600 frames: 0 bytes allocated
+final text: Score: 4200
+interpolated string, 600 frames: 28,800 bytes allocated
+```
+
+</Run>
+
+A `StringBuilder` with enough capacity, cleared and refilled, allocates nothing once it's created; `Append(int)` writes the digits straight into its buffer. TextMeshPro's `SetText(StringBuilder)` and `SetText("Score: {0}", value)` take advantage of exactly this, so a score that changes every frame needn't make a string every frame.
+
+### Unity scripts
+
+A score display that only rebuilds its text when the score changes, and marks its work for the Profiler:
+
+```csharp unity
+using TMPro;
+using Unity.Profiling;
+using UnityEngine;
+
+public class ScoreHud : MonoBehaviour
+{
+    [SerializeField] private TMP_Text label;
+    static readonly ProfilerMarker UpdateMarker = new ProfilerMarker("ScoreHud.Refresh");
+
+    private int score, shownScore = -1;
+
+    public void Add(int points) => score += points;
+
+    void Update()
+    {
+        if (score == shownScore) return;                    // nothing changed: no work, no garbage
+        using (UpdateMarker.Auto())
+        {
+            label.SetText("Score: {0}", score);               // TextMeshPro formats without allocating
+            shownScore = score;
+        }
+    }
+}
+```
+
+## <span class="sec-tag">The project</span>Remove every per-frame allocation from a busy scene
+
+The scene: a turret fires bullets constantly, each bullet looks for enemies nearby, and a hit spawns a spark. The first version below is typical first-draft game code, and it allocates every frame in four places. The second version is the same behaviour with none.
+
+The "before" version (don't use this):
+
+```csharp unity
+using System.Linq;
+using UnityEngine;
+
+public class BulletSlow : MonoBehaviour
+{
+    [SerializeField] private float speed = 40f;
+    [SerializeField] private GameObject sparkPrefab;
+
+    void Start() => Destroy(gameObject, 2f);                                    // 1. Destroy, then Instantiate a new one
+
+    void Update()
+    {
+        transform.position += transform.forward * speed * Time.deltaTime;
+        var hits = Physics.OverlapSphere(transform.position, 0.3f);              // 2. a new array every frame
+        var enemy = hits.FirstOrDefault(h => h.CompareTag("Enemy"));             // 3. LINQ and a closure
+        if (enemy != null)
+        {
+            Instantiate(sparkPrefab, transform.position, Quaternion.identity);   // 4. a new spark object
+            Destroy(gameObject);
+        }
+    }
+}
+```
+
+The "after" version uses Unity's `ObjectPool<T>`, a non-allocating overlap query with a shared buffer, and a plain loop:
+
+```csharp unity
+using UnityEngine;
+using UnityEngine.Pool;
+
+public class Turret : MonoBehaviour
+{
+    [SerializeField] private Bullet bulletPrefab;
+    [SerializeField] private float shotsPerSecond = 20f;
+
+    private ObjectPool<Bullet> pool;
+    private float cooldown;
+
+    void Awake()
+    {
+        pool = new ObjectPool<Bullet>(
+            createFunc: () => { var b = Instantiate(bulletPrefab); b.Pool = pool; return b; },
+            actionOnGet: b => b.gameObject.SetActive(true),
+            actionOnRelease: b => b.gameObject.SetActive(false),
+            actionOnDestroy: b => Destroy(b.gameObject),
+            defaultCapacity: 64);
+    }
+
+    void Update()
+    {
+        cooldown -= Time.deltaTime;
+        if (cooldown > 0) return;
+        cooldown = 1f / shotsPerSecond;
+        Bullet bullet = pool.Get();
+        bullet.Launch(transform.position, transform.rotation);
+    }
+}
+```
+
+```csharp unity
+using UnityEngine;
+using UnityEngine.Pool;
+
+public class Bullet : MonoBehaviour
+{
+    [SerializeField] private float speed = 40f;
+    [SerializeField] private float lifetime = 2f;
+    [SerializeField] private LayerMask enemyLayers;
+
+    public ObjectPool<Bullet> Pool { get; set; }
+
+    static readonly Collider[] HitBuffer = new Collider[8];   // shared by every bullet, allocated once
+    private float timeLeft;
+
+    public void Launch(Vector3 position, Quaternion rotation)
+    {
+        transform.SetPositionAndRotation(position, rotation);
+        timeLeft = lifetime;
+    }
+
+    void Update()
+    {
+        transform.position += transform.forward * (speed * Time.deltaTime);
+        timeLeft -= Time.deltaTime;
+
+        int count = Physics.OverlapSphereNonAlloc(transform.position, 0.3f, HitBuffer, enemyLayers);
+        if (count > 0 || timeLeft <= 0)
+            Pool.Release(this);                              // back to the pool, not destroyed
+    }
+}
+```
+
+The changes, one per allocation: the pool replaces `Instantiate`/`Destroy`; `OverlapSphereNonAlloc` fills a shared array instead of returning a new one; a layer mask replaces the LINQ search by tag; and the spark, in the full game, comes from a second pool the same way. In the Profiler, the GC Alloc column for these scripts drops to 0 B per frame after the pool has warmed up. (These scripts were compiled against a model of the Unity API rather than run in Unity, so check the numbers in your own Profiler.)
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why do per-frame allocations hurt more in Unity than in a .NET server?", o:["Unity's C# is slower","Unity's Boehm GC is not generational, so each collection scans the whole heap and pauses the frame","Unity has no GC","Servers don't allocate"], a:1, w:"Frequent collections of a growing heap become visible hitches."},
+{q:"What does an object pool replace?", o:["The garbage collector","Instantiate and Destroy for objects that come and go often","The Update method","Physics"], a:1, w:"Released objects are deactivated and reused instead of destroyed."},
+{q:"Which line allocates every frame?", o:["for (int i = 0; i < list.Count; i++)","scoreText.text = \"Score: \" + score;","transform.position += velocity * Time.deltaTime;","if (score == shownScore) return;"], a:1, w:"String concatenation makes a new string each time."},
+{q:"Where in Unity do you see bytes allocated per method?", o:["The Console","The Profiler's GC Alloc column","The Inspector","The Build Settings"], a:1, w:"Sort by it in the CPU module's Hierarchy view."},
+{q:"What is special about NativeArray<T>?", o:["It's faster to type","Its memory is outside the managed heap, so the GC never scans it, but you must Dispose it","It can hold any class","It resizes automatically"], a:1, w:"It's also what jobs and Burst work on."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fix the coroutine
+
+This spawner allocates on every loop. Find both allocations and fix them.
+
+```csharp
+IEnumerator Spawn()
+{
+    while (true)
+    {
+        Instantiate(enemyPrefab, spawnPoints[Random.Range(0, spawnPoints.Length)].position, Quaternion.identity);
+        yield return new WaitForSeconds(2f);
+    }
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+`Instantiate` creates a new enemy each time (use a pool, as in the project), and `new WaitForSeconds(2f)` allocates a new object each loop. Create it once and reuse it:
+
+```csharp unity
+using System.Collections;
+using UnityEngine;
+using UnityEngine.Pool;
+
+public class Spawner : MonoBehaviour
+{
+    [SerializeField] private GameObject enemyPrefab;
+    [SerializeField] private Transform[] spawnPoints;
+    private ObjectPool<GameObject> pool;
+    private readonly WaitForSeconds wait = new WaitForSeconds(2f);   // made once
+
+    void Awake() => pool = new ObjectPool<GameObject>(() => Instantiate(enemyPrefab), g => g.SetActive(true), g => g.SetActive(false));
+
+    IEnumerator Start()
+    {
+        while (true)
+        {
+            GameObject enemy = pool.Get();
+            enemy.transform.position = spawnPoints[Random.Range(0, spawnPoints.Length)].position;
+            yield return wait;
+        }
+    }
+}
+```
+
+`Start` can itself be a coroutine, as here, by returning `IEnumerator`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A pool with a limit
+
+Extend program 2's `Pool<T>` so that it never keeps more than `maxFree` objects waiting; extra released objects are thrown away (in Unity: destroyed). Count how many were thrown away when 100 bullets are released at once into a pool with `maxFree: 20`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A bounded pool">
+
+```csharp
+var pool = new BoundedPool<object>(() => new object(), maxFree: 20);
+var items = Enumerable.Range(0, 100).Select(_ => pool.Get()).ToList();
+foreach (var item in items) pool.Release(item);
+Console.WriteLine($"created {pool.Created}, kept {pool.FreeCount}, discarded {pool.Discarded}");
+
+class BoundedPool<T>(Func<T> create, int maxFree)
+{
+    private readonly Stack<T> free = new();
+    public int Created, Discarded;
+    public int FreeCount => free.Count;
+    public T Get() { if (free.Count > 0) return free.Pop(); Created++; return create(); }
+    public void Release(T item) { if (free.Count < maxFree) free.Push(item); else Discarded++; }
+}
+```
+
+```text
+created 100, kept 20, discarded 80
+```
+
+</Run>
+
+Unity's `ObjectPool<T>` has the same `maxSize` parameter: it stops a single burst from keeping hundreds of idle objects in memory for the rest of the level.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Allocate once, read every frame
+
+You need the positions of 1,000 enemies every frame for a minimap. Sketch a version that allocates nothing per frame.
+
+<details>
+<summary>Show the answer</summary>
+
+Allocate one `Vector3[] positions = new Vector3[maxEnemies]` (or a `NativeArray<Vector3>` with `Allocator.Persistent`, disposed in `OnDestroy`) in `Awake`. Each frame, loop over the enemy list with a `for` loop and write `positions[i] = enemies[i].transform.position`, keeping a separate `count`. The minimap reads `positions` up to `count`. Nothing is created during play, so the GC has nothing to collect.
+
+</details>
+</div>

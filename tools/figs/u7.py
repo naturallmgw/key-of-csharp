@@ -1,0 +1,13 @@
+from svg import Fig
+f = Fig(880, 270)
+f.text(20, 28, 'MVVM: the view binds to a view model; neither knows the other\'s code', size=14, weight=700, mono=False)
+f.box(20, 60, 230, 120, 'View', col='o', sub='XAML: TextBox, Button', size=15)
+f.box(325, 60, 230, 120, 'ViewModel', col='a', sub='properties + commands', size=15)
+f.box(630, 60, 230, 120, 'Model', col='u', sub='Level, Tile, file I/O', size=15)
+f.arrow(252, 100, 322, 100); f.text(287, 92, 'binding', size=11, anchor='middle', fill='mute')
+f.arrow(322, 140, 252, 140); f.text(287, 158, 'PropertyChanged', size=11, anchor='middle', fill='mute')
+f.arrow(557, 120, 627, 120); f.text(592, 112, 'calls', size=11, anchor='middle', fill='mute')
+f.text(20, 214, 'Text="{Binding LevelName}"   keeps a text box and a property in sync both ways', size=12)
+f.text(20, 236, 'Command="{Binding SaveCommand}"   a button runs a method on the view model', size=12)
+f.text(20, 260, 'The view model is plain C#, so you can unit-test it with no window open.', size=12, fill='mute')
+f.save('u7-mvvm')

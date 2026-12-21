@@ -1,0 +1,20 @@
+from svg import Fig
+f = Fig(880, 300)
+f.text(20, 28, 'Objects scattered on the heap vs components packed in arrays', size=14, weight=700, mono=False)
+f.text(20, 60, 'GameObjects and MonoBehaviours', size=12, weight=700)
+import random
+random.seed(3)
+for i in range(10):
+    x, y = 20 + random.randint(0, 360), 76 + random.randint(0, 120)
+    f.rect(x, y, 46, 26, fill='o', stroke='o', op=.15, r=4)
+    f.text(x + 23, y + 17, f'pos{i}', size=10, anchor='middle')
+f.text(20, 236, 'each Update is a call, each object somewhere else in memory:', size=11, fill='mute')
+f.text(20, 252, 'the CPU waits for the cache over and over', size=11, fill='mute')
+f.text(470, 60, 'ECS chunk: same components side by side', size=12, weight=700)
+f.cells(470, 80, [f'p{i}' for i in range(8)], w=46, col='a')
+f.cells(470, 128, [f'v{i}' for i in range(8)], w=46, col='a')
+f.text(470, 186, 'Position[]  then  Velocity[]', size=12)
+f.text(470, 210, 'one Burst-compiled job loops over the arrays,', size=11, fill='mute')
+f.text(470, 226, 'reads memory in order, uses SIMD, on every core', size=11, fill='mute')
+f.text(20, 288, 'Same data, different layout: this is why value types and arrays (Advanced 10) matter for speed.', size=12)
+f.save('u4-layout')

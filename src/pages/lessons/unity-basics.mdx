@@ -1,0 +1,442 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "C# in Unity"
+track: u
+module: u1
+meta: about 50 minutes · 4 programs · 2 Unity scripts · 5-question quiz · 3 exercises
+lede: "Unity runs the same C# you've learned, but it owns the main loop: you write classes, and the engine decides when to call their methods. This lesson covers how Unity runs your code (Mono and IL2CPP), the MonoBehaviour lifecycle, frame time and fixed time, which fields Unity saves, ScriptableObjects, and the one place where Unity changes what == null means. The runnable programs model each idea in plain C#; the Unity scripts are for your own Unity project."
+next:
+  href: lessons/unity-performance/
+  label: "Next: Unity performance and memory"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>The engine calls you
+
+<Fig name="u1-lifecycle" wide caption="Unity creates your component, calls Awake, OnEnable and Start once, then calls FixedUpdate (zero or more times), Update and LateUpdate every frame until the object is disabled or destroyed. You never call these methods yourself." />
+
+Three ideas carry this lesson:
+
+1. **Unity owns `Main`.** Your scripts are classes that derive from `MonoBehaviour`. The engine finds methods with special names (`Update`, `OnTriggerEnter`, ...) and calls them at the right moment in its frame.
+2. **There are two clocks.** Frames happen as fast as the machine can draw, so `Time.deltaTime` varies. Physics runs at a fixed rate (50 times a second by default), so `FixedUpdate` may run zero, one or several times per frame.
+3. **The Inspector is a serializer.** Fields Unity can save appear in the Inspector, are stored in your scene or prefab, and are filled in before `Awake`. That's how designers tune numbers without touching code.
+
+## <span class="sec-tag">The theory</span>How Unity runs C#
+
+### Mono and IL2CPP
+
+Your scripts compile to IL (Core 2) like any C# project. In the Editor, and on desktop builds with the *Mono* backend, a JIT compiles that IL as it runs. With **IL2CPP**, Unity converts the IL into C++ at build time and compiles it to native code. That's required on iOS, consoles and WebGL, and is usually faster, but there's no JIT at run time, so code that generates code (Reflection.Emit, Core 11) doesn't work, and generics used only through reflection may need a hint to be compiled.
+
+Unity currently supports **C# 9** and the .NET Standard 2.1 API set, on its own runtime, not on .NET 10. Records, pattern matching, `init` and nullable annotations work; newer features (primary constructors, collection expressions, `field`) don't yet.
+
+### The lifecycle
+
+| Method | When | Use it for |
+|---|---|---|
+| `Awake` | once, when the object is loaded, even if the component is disabled | getting references to your own components |
+| `OnEnable` / `OnDisable` | each time the component is switched on or off | subscribing to and unsubscribing from events |
+| `Start` | once, before the first frame the component is enabled | anything that needs other objects' `Awake` to have run |
+| `FixedUpdate` | at a fixed rate, before physics steps | forces and Rigidbody movement |
+| `Update` | once per frame | input, timers, non-physics movement |
+| `LateUpdate` | once per frame, after every `Update` | cameras that follow something that moved in `Update` |
+| `OnDestroy` | once, when the object is destroyed | final clean-up |
+
+Unity calls these through its own lookup (they're not virtual methods), which is why a misspelt `update()` is silently never called.
+
+### What Unity serializes
+
+A field is saved and shown in the Inspector when it is **public** or has **`[SerializeField]`**, isn't `static`, `const` or `readonly`, and its type is serializable: primitives, strings, enums, Unity types (`Vector3`, `Color`, references to assets and components), arrays and `List<T>` of those, and your own classes or structs marked `[System.Serializable]`. **Properties, dictionaries and interfaces are not serialized.** The common style is `[SerializeField] private float speed = 5f;`: editable in the Inspector, private to code.
+
+### ScriptableObjects
+
+A `ScriptableObject` is a class whose instances are *assets* in your project, not objects in a scene. They're ideal for shared, designer-tuned data: car settings, weapon stats, enemy waves. Many objects can refer to one asset, and changing the asset changes them all.
+
+<Callout kind="core">
+A <code>UnityEngine.Object</code> (every GameObject, component and asset) is a thin C# object pointing at a native C++ object inside the engine. <code>Destroy</code> deletes the native side, but the C# object lives until the garbage collector finds no references to it. So Unity overloads <code>==</code> on <code>UnityEngine.Object</code>: a destroyed object compares equal to <code>null</code>, even though the reference isn't null. The operators <code>?.</code>, <code>??</code> and <code>is null</code> don't call that overload; they check the real reference, so they treat a destroyed object as alive. In Unity code, test Unity objects with <code>== null</code> or <code>if (obj)</code>, not with <code>?.</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Unity's ideas in plain C#
+
+These programs run here, without Unity, by modelling one engine idea at a time.
+
+<Run title="1. One frame loop, two clocks">
+
+```csharp
+// A tiny engine loop. Frames take a varying time; physics runs at a fixed 50 Hz.
+double[] frameTimes = [0.016, 0.016, 0.033, 0.008, 0.050, 0.016];   // seconds each frame took
+const double fixedDelta = 0.02;
+double accumulator = 0;
+var car = new Car();
+
+car.Awake();
+car.Start();
+for (int frame = 0; frame < frameTimes.Length; frame++)
+{
+    double dt = frameTimes[frame];
+    accumulator += dt;
+    int steps = 0;
+    while (accumulator >= fixedDelta)            // run as many fixed steps as time has passed
+    {
+        car.FixedUpdate(fixedDelta);
+        accumulator -= fixedDelta;
+        steps++;
+    }
+    car.Update(dt);
+    Console.WriteLine($"frame {frame + 1}: {dt * 1000,4:F0} ms, FixedUpdate x{steps}, position {car.Position,6:F3} m");
+}
+
+class Car
+{
+    public double Position, Speed;
+    public void Awake() => Console.WriteLine("Awake: get my own components");
+    public void Start() { Speed = 10; Console.WriteLine("Start: other objects are ready too"); }
+    public void FixedUpdate(double fixedDt) => Position += Speed * fixedDt;   // physics: fixed steps
+    public void Update(double dt) { }                                         // input, effects: once a frame
+}
+```
+
+```text
+Awake: get my own components
+Start: other objects are ready too
+frame 1:   16 ms, FixedUpdate x0, position  0.000 m
+frame 2:   16 ms, FixedUpdate x1, position  0.200 m
+frame 3:   33 ms, FixedUpdate x2, position  0.600 m
+frame 4:    8 ms, FixedUpdate x0, position  0.600 m
+frame 5:   50 ms, FixedUpdate x3, position  1.200 m
+frame 6:   16 ms, FixedUpdate x0, position  1.200 m
+```
+
+</Run>
+
+The 50 ms frame ran `FixedUpdate` three times (using up time left over from earlier frames too) and the 8 ms frame not at all. After 139 ms of frames the car had moved six fixed steps, 120 ms' worth, with 19 ms waiting for the next frame. That's why physics in Unity is stable whatever the frame rate: it always advances in equal steps. Unity's real loop is the same, with a cap on steps per frame so a very slow frame can't trigger endless catch-up.
+
+<Run title="2. Frame-rate independence with deltaTime">
+
+```csharp
+foreach (int fps in new[] { 30, 60, 144 })
+{
+    double withDelta = 0, withoutDelta = 0;
+    double deltaTime = 1.0 / fps;
+    for (int frame = 0; frame < fps * 2; frame++)            // two seconds of frames
+    {
+        withoutDelta += 0.1;                                  // "move 0.1 m per frame": wrong
+        withDelta += 5.0 * deltaTime;                         // "move 5 m per second": right
+    }
+    Console.WriteLine($"{fps,3} fps: per-frame step {withoutDelta,5:F1} m, speed * deltaTime {withDelta,4:F1} m");
+}
+```
+
+```text
+ 30 fps: per-frame step   6.0 m, speed * deltaTime 10.0 m
+ 60 fps: per-frame step  12.0 m, speed * deltaTime 10.0 m
+144 fps: per-frame step  28.8 m, speed * deltaTime 10.0 m
+```
+
+</Run>
+
+Moving a fixed amount per frame makes the game run faster on faster machines. Multiplying a speed by `Time.deltaTime` turns "per frame" into "per second", so every player moves 10 m in two seconds.
+
+<Run title="3. Which fields Unity would save" check="nowarn">
+
+```csharp
+using System.Reflection;
+
+// A model of Unity's rules, applied with reflection to an ordinary class.
+foreach (var f in typeof(PlayerSettings).GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                                        .Where(f => !f.Name.Contains('<')))
+    Console.WriteLine($"{f.Name,-14} {(WouldSerialize(f) ? "saved, shown in Inspector" : "ignored")}");
+Console.WriteLine($"{"Health",-14} ignored (a property)");
+
+static bool WouldSerialize(FieldInfo f) =>
+    !f.IsStatic && !f.IsInitOnly && !f.IsLiteral &&
+    (f.IsPublic || f.IsDefined(typeof(SerializeFieldAttribute))) &&
+    (f.FieldType.IsPrimitive || f.FieldType.IsEnum || f.FieldType == typeof(string) ||
+     f.FieldType.IsArray || (f.FieldType.IsGenericType && f.FieldType.GetGenericTypeDefinition() == typeof(List<>)) ||
+     (f.FieldType.IsDefined(typeof(SerializableAttribute)) && f.FieldType.Assembly == typeof(Loadout).Assembly));   // your own [Serializable] types
+
+class SerializeFieldAttribute : Attribute { }
+
+[Serializable] class Loadout { public string Weapon = "pistol"; }
+
+class PlayerSettings
+{
+    public float MoveSpeed = 5f;
+    [SerializeField] private float jumpHeight = 2f;
+    private int secretCounter;
+    public static int Instances;
+    public readonly float Gravity = -9.81f;
+    public const int MaxLives = 3;
+    public Loadout StartLoadout = new();
+    public Dictionary<string, int> Ammo = new();
+    public int Health { get; set; } = 100;
+}
+```
+
+```text
+MoveSpeed      saved, shown in Inspector
+jumpHeight     saved, shown in Inspector
+secretCounter  ignored
+Gravity        ignored
+StartLoadout   saved, shown in Inspector
+Ammo           ignored
+Instances      ignored
+MaxLives       ignored
+Health         ignored (a property)
+```
+
+</Run>
+
+Unity's own serializer works on the same lines: public or `[SerializeField]`, not static, not readonly, not const, and of a type it knows how to save. `Dictionary` and properties are the two that surprise people most; use two lists or a serializable key-value array for the first, and a `[SerializeField]` backing field for the second.
+
+<Run title="4. The destroyed object that equals null">
+
+```csharp
+// A model of UnityEngine.Object: a C# shell around a native engine object.
+var enemy = new EngineObject("Enemy");
+EngineObject.Destroy(enemy);
+
+Console.WriteLine($"enemy == null       : {enemy == null}");                 // overloaded: true
+Console.WriteLine($"enemy is null       : {enemy is null}");                 // real reference check: false
+Console.WriteLine($"enemy?.Name         : {enemy?.Name}");                   // ?. doesn't see the overload
+Console.WriteLine($"enemy ?? fallback   : {(enemy ?? new EngineObject("fallback")).Name}");
+Console.WriteLine($"if (enemy)          : {(enemy ? "alive" : "destroyed")}");
+
+class EngineObject(string name)
+{
+    private bool nativeAlive = true;
+    public string Name => name;
+    public static void Destroy(EngineObject o) => o.nativeAlive = false;     // frees the C++ side only
+
+    public static bool operator ==(EngineObject? a, EngineObject? b) =>
+        IsGone(a) && IsGone(b) || (!IsGone(a) && !IsGone(b) && ReferenceEquals(a, b));
+    public static bool operator !=(EngineObject? a, EngineObject? b) => !(a == b);
+    public static implicit operator bool(EngineObject? o) => !IsGone(o);       // Unity has this too
+    private static bool IsGone(EngineObject? o) => o is null || !o.nativeAlive;
+    public override bool Equals(object? obj) => obj is EngineObject e && this == e;
+    public override int GetHashCode() => name.GetHashCode();
+}
+```
+
+```text
+enemy == null       : True
+enemy is null       : False
+enemy?.Name         : Enemy
+enemy ?? fallback   : Enemy
+if (enemy)          : destroyed
+```
+
+</Run>
+
+Same object, two answers. `==` and the `bool` conversion ask the engine, so they say the enemy is gone. `is null`, `?.` and `??` only look at the C# reference, which still exists, so they carry on as if the enemy were alive, and in real Unity the next property access throws a `MissingReferenceException`. That's why Unity's own guidance is to test Unity objects with `if (target)` or `target == null`.
+
+### Unity scripts
+
+These go in your Unity project's `Assets` folder. Each class must be in a file with the same name (`LifecycleLogger.cs`), because that's how Unity links a script asset to its class.
+
+```csharp unity
+using UnityEngine;
+
+public class LifecycleLogger : MonoBehaviour
+{
+    [SerializeField] private bool logEveryFrame = false;
+    private int frames;
+
+    void Awake()     => Debug.Log($"{name}: Awake");
+    void OnEnable()  => Debug.Log($"{name}: OnEnable");
+    void Start()     => Debug.Log($"{name}: Start");
+
+    void FixedUpdate() { if (logEveryFrame) Debug.Log($"FixedUpdate at {Time.time:F3}"); }
+
+    void Update()
+    {
+        frames++;
+        if (logEveryFrame) Debug.Log($"Update, frame {Time.frameCount}, deltaTime {Time.deltaTime * 1000:F1} ms");
+    }
+
+    void OnDisable() => Debug.Log($"{name}: OnDisable after {frames} frames");
+    void OnDestroy() => Debug.Log($"{name}: OnDestroy");
+}
+```
+
+Put it on two objects, press Play and watch the Console: every `Awake` runs before any `Start`, and turning the component's checkbox off and on calls `OnDisable` and `OnEnable`.
+
+## <span class="sec-tag">The project</span>A car controller with tunable settings
+
+The car's numbers (engine force, top speed, steering) live in a `CarSettings` asset, so a designer can make "Rally car" and "Truck" assets and swap them without touching code. The controller reads input in `Update` (once a frame, so no key press is missed) and applies forces in `FixedUpdate` (in step with physics). It needs a `Rigidbody` on the same object.
+
+```csharp unity
+using UnityEngine;
+
+[CreateAssetMenu(fileName = "CarSettings", menuName = "Cars/Car Settings")]
+public class CarSettings : ScriptableObject
+{
+    [Header("Engine")]
+    [Min(0)] public float engineForce = 1500f;
+    [Min(0)] public float topSpeed = 30f;          // metres per second
+
+    [Header("Handling")]
+    [Range(0, 180)] public float turnSpeed = 90f;  // degrees per second at full speed
+    [Range(0, 1)] public float grip = 0.9f;        // how much sideways sliding is cancelled each step
+}
+```
+
+```csharp unity
+using UnityEngine;
+using UnityEngine.InputSystem;
+
+[RequireComponent(typeof(Rigidbody))]
+public class CarController : MonoBehaviour
+{
+    [SerializeField] private CarSettings settings;   // drag a CarSettings asset here in the Inspector
+
+    private Rigidbody body;
+    private float throttle, steer;                   // read in Update, used in FixedUpdate
+
+    void Awake() => body = GetComponent<Rigidbody>();
+
+    void Update()
+    {
+        var keys = Keyboard.current;
+        if (keys == null) return;
+        throttle = (keys.wKey.isPressed ? 1 : 0) - (keys.sKey.isPressed ? 1 : 0);
+        steer    = (keys.dKey.isPressed ? 1 : 0) - (keys.aKey.isPressed ? 1 : 0);
+    }
+
+    void FixedUpdate()
+    {
+        Vector3 velocity = body.linearVelocity;
+        float forwardSpeed = Vector3.Dot(velocity, transform.forward);
+
+        if (Mathf.Abs(forwardSpeed) < settings.topSpeed)
+            body.AddForce(transform.forward * (throttle * settings.engineForce));
+
+        // Turn more at speed, not at all when standing still.
+        float speedFactor = Mathf.Clamp01(Mathf.Abs(forwardSpeed) / settings.topSpeed);
+        float turn = steer * settings.turnSpeed * speedFactor * Time.fixedDeltaTime;
+        body.MoveRotation(body.rotation * Quaternion.Euler(0, turn, 0));
+
+        // Grip: remove part of the sideways velocity so the car doesn't slide like it's on ice.
+        Vector3 sideways = transform.right * Vector3.Dot(velocity, transform.right);
+        body.linearVelocity = velocity - sideways * settings.grip;
+    }
+
+    void OnValidate()
+    {
+        if (settings == null) Debug.LogWarning($"{name}: assign a CarSettings asset", this);
+    }
+}
+```
+
+In Unity: right-click in the Project window, choose **Create → Cars → Car Settings**, make two assets with different numbers, put `CarController` on a cube with a `Rigidbody`, and drag either asset into its **Settings** slot. You can change the asset's numbers during Play Mode and feel the difference immediately. The scripts here were compiled against a model of the Unity API, not run in Unity itself, so treat the handling numbers as a starting point to tune. Play Mode, the companion Unity site, builds a full car and character controller step by step.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Where should you apply forces to a Rigidbody?", o:["Update","FixedUpdate","LateUpdate","Awake"], a:1, w:"FixedUpdate runs in step with the physics engine, at a fixed rate."},
+{q:"Why multiply movement by Time.deltaTime in Update?", o:["It's required by the compiler","It turns a per-frame amount into a per-second amount, so speed doesn't depend on frame rate","It makes code faster","It's only for physics"], a:1, w:"Without it, faster machines move things faster."},
+{q:"Which of these fields does Unity show in the Inspector?", o:["private float speed;","[SerializeField] private float speed;","public static float speed;","public float Speed { get; set; }"], a:1, w:"Private fields need [SerializeField]; static fields and properties are never serialized."},
+{q:"After Destroy(enemy), what does enemy?.name do?", o:["Returns null safely","Skips Unity's null check, so it touches the destroyed object","Throws a compile error","Recreates the object"], a:1, w:"?. checks the C# reference only; use if (enemy) or enemy == null for Unity objects."},
+{q:"What does IL2CPP do?", o:["Interprets C# line by line","Converts your IL to C++ at build time and compiles it to native code","Adds a JIT to iOS","Converts C++ to IL"], a:1, w:"It's ahead-of-time compilation, so there's no JIT and no Reflection.Emit at run time."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Cap the catch-up
+
+In program 1, a 1-second hitch would run `FixedUpdate` 50 times in one frame, which makes the next frame slow too: the "spiral of death". Add a maximum of 3 fixed steps per frame (Unity's version of this is the **Maximum Allowed Timestep** setting) and drop the leftover time.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Capped fixed steps">
+
+```csharp
+double[] frameTimes = [0.016, 1.000, 0.016];
+const double fixedDelta = 0.02;
+const int maxSteps = 3;
+double accumulator = 0;
+
+foreach (double dt in frameTimes)
+{
+    accumulator += dt;
+    int steps = 0;
+    while (accumulator >= fixedDelta && steps < maxSteps)
+    {
+        steps++;                                    // FixedUpdate would run here
+        accumulator -= fixedDelta;
+    }
+    if (steps == maxSteps) accumulator = 0;          // give up on the rest: the game slows down instead
+    Console.WriteLine($"{dt * 1000,6:F0} ms frame: {steps} fixed steps");
+}
+```
+
+```text
+    16 ms frame: 0 fixed steps
+  1000 ms frame: 3 fixed steps
+    16 ms frame: 0 fixed steps
+```
+
+</Run>
+
+The game briefly runs slower than real time after a hitch, which players barely notice, instead of freezing for several frames.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Clamp settings in the Inspector
+
+Add an `OnValidate` method to `CarSettings` that keeps `topSpeed` between 5 and 80 and makes sure `engineForce` is at least 10 × `topSpeed`. `OnValidate` runs in the Editor whenever a value is changed in the Inspector.
+
+<details>
+<summary>Show a solution</summary>
+
+```csharp unity
+using UnityEngine;
+
+[CreateAssetMenu(fileName = "CarSettingsChecked", menuName = "Cars/Car Settings (checked)")]
+public class CarSettingsChecked : ScriptableObject
+{
+    public float engineForce = 1500f;
+    public float topSpeed = 30f;
+
+    void OnValidate()
+    {
+        topSpeed = Mathf.Clamp(topSpeed, 5f, 80f);
+        engineForce = Mathf.Max(engineForce, topSpeed * 10f);
+    }
+}
+```
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Find the bugs
+
+This script compiles but doesn't work. Find three problems.
+
+```csharp
+public class Spinner : MonoBehaviour
+{
+    public float Speed { get; set; } = 90f;
+    void update() { transform.Rotate(0, Speed, 0); }
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+1. `update` is lower-case, so Unity never calls it. It must be `Update`.
+2. `Speed` is a property, so it isn't serialized and won't appear in the Inspector. Use `[SerializeField] private float speed = 90f;`.
+3. It rotates 90 degrees *per frame*, so the speed depends on frame rate. Use `transform.Rotate(0, speed * Time.deltaTime, 0);` for 90 degrees per second.
+
+</details>
+</div>
