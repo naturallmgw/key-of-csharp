@@ -3,76 +3,131 @@ layout: ../../layouts/Lesson.astro
 title: "LINQ, and why your query hasn't run yet"
 track: a
 module: a4
-meta: about 35 minutes · take after Advanced 3
-lede: LINQ lets you filter, sort, group and reshape any collection in a few readable lines. The part that trips people up is timing, so this lesson shows exactly when each piece of a query runs.
+meta: about 60 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "LINQ lets you filter, sort, group, join and summarise any collection in a few readable lines. You'll learn both syntaxes, the dozen operators that do most of the work, and the part that trips everyone up: when the query actually runs. The project answers ten questions about a dataset of games."
 next:
   href: lessons/value-reference/
   label: "Next: Value types, reference types and boxing"
 ---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
 
-## A first query
+## <span class="sec-tag">The picture</span>Wrappers now, work later
 
-Say you have a list of games and want the best ones, highest rated first:
+<Fig name="a4-linq" wide caption="Each operator wraps the one before it. Building the query does no work. When something pulls items out, each item travels through the whole chain before the next one is read." />
+
+Three ideas carry this lesson:
+
+1. **LINQ is iterators plus lambdas.** `Where`, `Select` and friends are extension methods on `IEnumerable<T>` written with `yield return`, exactly like Advanced 3, taking the lambdas from Advanced 1.
+2. **Deferred operators return sequences; immediate ones return answers.** If an operator gives back `IEnumerable<T>`, nothing has run yet. `Count`, `Sum`, `First`, `Any`, `ToList` run the whole thing now.
+3. **A query is a recipe, not a result.** Enumerate it twice and it cooks twice. Keep the result with `ToList()` when you need it again.
+
+## <span class="sec-tag">The theory</span>Syntax, operators and timing
+
+### Two syntaxes, one meaning
+
+```csharp
+var best = games
+    .Where(g => g.Rating >= 9.0)
+    .OrderByDescending(g => g.Rating)
+    .Select(g => $"{g.Name} ({g.Year})");
+
+var best2 = from g in games
+            where g.Rating >= 9.0
+            orderby g.Rating descending
+            select $"{g.Name} ({g.Year})";
+```
+
+The compiler turns query syntax into the method calls. Query syntax reads well for joins and `let`; method syntax covers every operator (there's no query keyword for `Take`, `Distinct` or `Count`). Most C# code uses method syntax.
+
+### The operators you'll use most
+
+| Operator | What it does | Runs when |
+|---|---|---|
+| `Where` | keeps items that pass a test | deferred |
+| `Select` | turns each item into something else | deferred |
+| `SelectMany` | flattens a sequence of sequences | deferred |
+| `OrderBy`, `ThenBy` | sorts by keys | deferred, but reads everything once started |
+| `GroupBy` | groups items by a key | deferred, but reads everything once started |
+| `Join` | matches items from two sequences by key | deferred |
+| `Take`, `Skip`, `Distinct` | keeps or drops items | deferred |
+| `Any`, `All`, `Count`, `Contains` | answers a question | immediate |
+| `First`, `Single`, `MaxBy`, `MinBy` | picks one item | immediate |
+| `Sum`, `Average`, `Min`, `Max`, `Aggregate` | combines items into one value | immediate |
+| `ToList`, `ToArray`, `ToDictionary`, `ToLookup` | copies results into a collection | immediate |
+
+### Multiple enumeration
+
+Every `foreach`, `Count()`, `Sum()` or `First()` over a deferred query starts again from the source. Over a list, that's wasted time. Over a database, a file or anything random, it's wasted time *and* possibly a different answer. Analyzers warn about it (CA1851). Materialise once with `ToList()` when you'll read the results more than once.
+
+### Where LINQ isn't the right tool
+
+LINQ allocates a little (an iterator object per operator, a delegate per capturing lambda) and calls through delegates. In the inner loop of a game or a parser, a plain `for` loop is faster. Everywhere else, the readability is worth far more. .NET's own LINQ has fast paths: `Count()` on a `List<T>` reads its count, `Sum` on an array uses SIMD instructions.
+
+<Callout kind="core">
+<code>IEnumerable&lt;T&gt;</code> LINQ runs your lambdas in memory. <code>IQueryable&lt;T&gt;</code> LINQ, used by Entity Framework, takes the lambdas as <em>expression trees</em> instead: data structures describing the code, which a provider translates into SQL. The same query text can therefore mean "loop over a list" or "send this SQL to a server", depending only on the static type of the source. That's why calling a C# method the provider doesn't understand inside an EF query fails at run time, and why <code>AsEnumerable()</code> switches the rest of the query into memory. Applied 6 shows the SQL.
+</Callout>
+
+## <span class="sec-tag">The code</span>LINQ at work
+
+<Run title="1. A first query, both ways">
 
 ```csharp
 List<Game> games =
 [
-    new("Celeste",        2018, 9.1, "Platformer"),
-    new("Hades",          2020, 9.3, "Roguelike"),
-    new("Hollow Knight",  2017, 9.0, "Metroidvania"),
+    new("Celeste", 2018, 9.1, "Platformer"),
+    new("Hades", 2020, 9.3, "Roguelike"),
+    new("Hollow Knight", 2017, 9.0, "Metroidvania"),
     new("Stardew Valley", 2016, 8.9, "Farming"),
-    new("Dead Cells",     2018, 8.6, "Roguelike"),
-    new("Inside",         2016, 8.7, "Puzzle"),
+    new("Dead Cells", 2018, 8.6, "Roguelike"),
+    new("Inside", 2016, 8.7, "Puzzle"),
 ];
 
 var best = games
     .Where(g => g.Rating >= 9.0)
     .OrderByDescending(g => g.Rating)
     .Select(g => $"{g.Name} ({g.Year})");
+Console.WriteLine(string.Join(", ", best));
 
-foreach (var line in best)
-    Console.WriteLine(line);
+var best2 = from g in games
+            where g.Rating >= 9.0
+            orderby g.Rating descending
+            select $"{g.Name} ({g.Year})";
+Console.WriteLine(string.Join(", ", best2));
 
 record Game(string Name, int Year, double Rating, string Genre);
 ```
 
-It prints `Hades (2020)`, `Celeste (2018)` and `Hollow Knight (2017)`. Read the query top to bottom: keep the games rated 9 or more, sort them, turn each into a line of text. (The `record` goes at the bottom because type declarations come after top-level statements.)
-
-The same query in **query syntax**, which reads more like SQL. The compiler turns it into the method calls above, so pick whichever reads better:
-
-```csharp
-var best = from g in games
-           where g.Rating >= 9.0
-           orderby g.Rating descending
-           select $"{g.Name} ({g.Year})";
+```text
+Hades (2020), Celeste (2018), Hollow Knight (2017)
+Hades (2020), Celeste (2018), Hollow Knight (2017)
 ```
 
-## Watch the items flow
+</Run>
 
-The surprise is in **when** this work happens. Step through a smaller query and watch each item travel up the chain.
+## <span class="sec-tag">Timing</span>Watch the items flow
+
+Step through a smaller query and watch each item travel up the chain.
 
 <div class="flow" data-f="take"></div>
 
-LINQ operators like `Where`, `Select` and `Take` are **deferred**. Calling them only stacks up wrappers. The work happens when something pulls items out, one at a time, and each item goes all the way through before the next one is read. This is the iterator pattern from Advanced 3, chained.
-
-## Prove it to yourself
-
-Put a `Console.WriteLine` inside each lambda:
+<Run title="2. Prove when each piece runs">
 
 ```csharp
-string[] games = ["Celeste", "Doom", "Hades", "Inside", "Portal"];
+string[] names = ["Celeste", "Doom", "Hades", "Inside", "Portal"];
 
-var q = games
+var q = names
     .Where(g => { Console.WriteLine($"  Where checks {g}"); return g.Length > 5; })
     .Select(g => { Console.WriteLine($"  Select maps {g}"); return g.ToUpper(); })
     .Take(2);
 
 Console.WriteLine("Query built.");
-foreach (var name in q)
-    Console.WriteLine(name);
+foreach (var name in q) Console.WriteLine(name);
 ```
 
-```shell
+```text
 Query built.
   Where checks Celeste
   Select maps Celeste
@@ -84,113 +139,392 @@ CELESTE
 INSIDE
 ```
 
-"Query built." comes first, and Portal never appears.
+</Run>
 
-## The trap: running a query twice
+"Query built." comes first, Portal is never even looked at, and each name goes all the way through before the next is read.
 
-Deferred means **every enumeration starts again from the source**:
+<Run title="3. The double-enumeration trap">
 
 ```csharp
-var longNames = games.Where(g =>
+var rng = new Random(7);
+string[] players = ["Ana", "Ben", "Cy"];
+
+var bonuses = players.Select(p => (Name: p, Bonus: rng.Next(1, 100)));
+foreach (var b in bonuses) Console.WriteLine($"{b.Name} gets {b.Bonus}");
+Console.WriteLine($"total: {bonuses.Sum(b => b.Bonus)}   (doesn't match: the query ran again)");
+
+var kept = players.Select(p => (Name: p, Bonus: rng.Next(1, 100))).ToList();
+foreach (var b in kept) Console.WriteLine($"{b.Name} gets {b.Bonus}");
+Console.WriteLine($"total: {kept.Sum(b => b.Bonus)}   (matches)");
+
+var source = new List<int> { 1, 2, 3 };
+var doubled = source.Select(x => x * 2);
+source.Add(4);                                    // changed after the query was built
+Console.WriteLine($"doubled sees the new item: {string.Join(",", doubled)}");
+```
+
+```text
+Ana gets 38
+Ben gets 87
+Cy gets 66
+total: 110   (doesn't match: the query ran again)
+Ana gets 5
+Ben gets 95
+Cy gets 84
+total: 184   (matches)
+doubled sees the new item: 2,4,6,8
+```
+
+</Run>
+
+<Run title="4. Grouping">
+
+```csharp
+var games = Data.Games;
+
+foreach (var group in games.GroupBy(g => g.Genre).OrderByDescending(g => g.Count()).ThenBy(g => g.Key))
+    Console.WriteLine($"{group.Key,-12} games: {group.Count()}, best {group.MaxBy(g => g.Rating)!.Name}");
+
+var byDecade = games.ToLookup(g => g.Year / 10 * 10);
+Console.WriteLine($"2010s: {byDecade[2010].Count()}, 2020s: {byDecade[2020].Count()}, 1990s: {byDecade[1990].Count()}");
+
+var counts = games.CountBy(g => g.Genre).OrderBy(kv => kv.Key);
+Console.WriteLine(string.Join(", ", counts.Select(kv => $"{kv.Key}={kv.Value}")));
+
+record Game(string Name, int Year, double Rating, string Genre, string Studio);
+static class Data
 {
-    Console.WriteLine($"checking {g}");
-    return g.Length > 5;
-});
-
-Console.WriteLine(longNames.Count());  // runs the whole query
-Console.WriteLine(longNames.First());  // runs it again from the start
+    public static readonly Game[] Games =
+    [
+        new("Celeste", 2018, 9.1, "Platformer", "Maddy Makes Games"),
+        new("Hades", 2020, 9.3, "Roguelike", "Supergiant"),
+        new("Bastion", 2011, 8.6, "Action", "Supergiant"),
+        new("Hollow Knight", 2017, 9.0, "Metroidvania", "Team Cherry"),
+        new("Dead Cells", 2018, 8.6, "Roguelike", "Motion Twin"),
+        new("Inside", 2016, 8.7, "Puzzle", "Playdead"),
+        new("Limbo", 2010, 8.5, "Puzzle", "Playdead"),
+        new("Hades II", 2025, 9.2, "Roguelike", "Supergiant"),
+        new("Stardew Valley", 2016, 8.9, "Farming", "ConcernedApe"),
+    ];
+}
 ```
 
-With five strings that's harmless. With a query over a database, a file or a slow web call, you just did the slow part twice, and if the source changed in between, the two answers may not even agree. When you need the results more than once, run the query once and keep them:
+```text
+Roguelike    games: 3, best Hades
+Puzzle       games: 2, best Inside
+Action       games: 1, best Bastion
+Farming      games: 1, best Stardew Valley
+Metroidvania games: 1, best Hollow Knight
+Platformer   games: 1, best Celeste
+2010s: 7, 2020s: 2, 1990s: 0
+Action=1, Farming=1, Metroidvania=1, Platformer=1, Puzzle=2, Roguelike=3
+```
+
+</Run>
+
+`GroupBy` is deferred; `ToLookup` builds the groups now and lets you look one up by key, returning an empty group (not an error) for a missing key. `CountBy` (.NET 9) skips building the groups when all you want is the count.
+
+<Run title="5. Joins and SelectMany">
 
 ```csharp
-var longNames = games.Where(g => g.Length > 5).ToList();
+var studios = new[] { new Studio("Supergiant", "USA"), new Studio("Playdead", "Denmark"), new Studio("Team Cherry", "Australia") };
+var games = new[] { ("Hades", "Supergiant"), ("Inside", "Playdead"), ("Hollow Knight", "Team Cherry"), ("Celeste", "Maddy Makes Games") };
+
+var withCountry = games.Join(studios, g => g.Item2, s => s.Name, (g, s) => $"{g.Item1} ({s.Country})");
+Console.WriteLine(string.Join(", ", withCountry));
+
+var query = from g in games
+            join s in studios on g.Item2 equals s.Name into found
+            from s in found.DefaultIfEmpty()
+            select $"{g.Item1}: {s?.Country ?? "unknown"}";
+Console.WriteLine(string.Join(", ", query));
+
+var playlists = new Dictionary<string, string[]>
+{
+    ["Ana"] = ["Hades", "Celeste"],
+    ["Ben"] = ["Celeste", "Inside", "Limbo"],
+};
+var everyGame = playlists.SelectMany(p => p.Value).Distinct().Order();
+Console.WriteLine(string.Join(", ", everyGame));
+var pairs = playlists.SelectMany(p => p.Value, (p, game) => $"{p.Key}:{game}");
+Console.WriteLine(string.Join(" ", pairs));
+
+record Studio(string Name, string Country);
 ```
 
-## The operators you'll use most
+```text
+Hades (USA), Inside (Denmark), Hollow Knight (Australia)
+Hades: USA, Inside: Denmark, Hollow Knight: Australia, Celeste: unknown
+Celeste, Hades, Inside, Limbo
+Ana:Hades Ana:Celeste Ben:Celeste Ben:Inside Ben:Limbo
+```
 
-| Operator | What it does | Runs when |
-|---|---|---|
-| Where | Keeps items that pass a test | Deferred |
-| Select | Turns each item into something else | Deferred |
-| OrderBy, ThenBy | Sorts by a key | Deferred, but reads everything once you start |
-| GroupBy | Puts items into groups by a key | Deferred, but reads everything once you start |
-| Take, Skip | Keeps or skips the first n | Deferred |
-| Distinct | Drops repeats | Deferred |
-| Any, All, Count | Answers a yes/no or how many | Immediately |
-| First, FirstOrDefault | Gives the first match | Immediately |
-| Sum, Average, Min, Max | Adds up or compares | Immediately |
-| ToList, ToArray, ToDictionary | Copies the results into a collection | Immediately |
+</Run>
 
-A quick rule: if it returns `IEnumerable<T>`, it's deferred. If it returns a single value or a concrete collection, it runs right away.
+`Join` drops games with no matching studio (an inner join). The `into ... DefaultIfEmpty()` form keeps them (a left join). .NET 10 also has a `LeftJoin` method that does this directly.
 
-## Check yourself
+<Run title="6. Aggregate and friends">
 
-<div class="quiz" data-q="linq"></div>
+```csharp
+int[] scores = [72, 95, 41, 88, 60, 95];
+
+Console.WriteLine($"sum {scores.Sum()}, average {scores.Average():0.0}, max {scores.Max()}");
+Console.WriteLine($"any fails? {scores.Any(s => s < 50)}, all passes? {scores.All(s => s >= 50)}");
+Console.WriteLine($"distinct: {string.Join(",", scores.Distinct())}");
+Console.WriteLine($"running total: {string.Join(",", scores.Aggregate(new List<int>(), (acc, s) => { acc.Add(acc.LastOrDefault() + s); return acc; }))}");
+Console.WriteLine($"longest word: {"the quick brown fox".Split(' ').Aggregate((a, b) => b.Length > a.Length ? b : a)}");
+Console.WriteLine($"zip: {string.Join(" ", "abc".Zip(scores, (c, s) => $"{c}{s}"))}");
+Console.WriteLine($"index: {string.Join(" ", new[] { "x", "y" }.Index().Select(p => $"{p.Index}={p.Item}"))}");
+```
+
+```text
+sum 451, average 75.2, max 95
+any fails? True, all passes? False
+distinct: 72,95,41,88,60
+running total: 72,167,208,296,356,451
+longest word: quick
+zip: a72 b95 c41
+index: 0=x 1=y
+```
+
+</Run>
+
+<Run title="7. Single, First, and what happens with no match">
+
+```csharp
+int[] numbers = [3, 8, 15, 22];
+
+Console.WriteLine(numbers.First(n => n > 10));
+Console.WriteLine(numbers.FirstOrDefault(n => n > 100));          // 0: the default for int
+Console.WriteLine(numbers.FirstOrDefault(n => n > 100, -1));      // your own default
+Console.WriteLine(numbers.Single(n => n % 5 == 0));
+
+foreach (Func<int> attempt in new Func<int>[] { () => numbers.First(n => n > 100), () => numbers.Single(n => n > 5) })
+{
+    try { attempt(); }
+    catch (InvalidOperationException e) { Console.WriteLine($"error: {e.Message}"); }
+}
+```
+
+```text
+15
+0
+-1
+15
+error: Sequence contains no matching element
+error: Sequence contains more than one matching element
+```
+
+</Run>
+
+`First` means "I expect at least one"; `Single` means "I expect exactly one", and checks. Use the `OrDefault` versions only when no match is a normal outcome you handle.
+
+## <span class="sec-tag">The project</span>Ten questions about a game dataset
+
+A dataset of games and player sessions, and ten questions a game studio would actually ask. Each answer is one query.
+
+<Run title="8. Ten questions">
+
+```csharp
+var games = Data.Games;
+var sessions = Data.Sessions;
+
+Console.WriteLine($"1. Games rated 9 or more: {string.Join(", ", games.Where(g => g.Rating >= 9).Select(g => g.Name))}");
+Console.WriteLine($"2. Newest game: {games.MaxBy(g => g.Year)!.Name}");
+Console.WriteLine($"3. Average rating by studio: {string.Join(", ", games.GroupBy(g => g.Studio).Select(s => $"{s.Key} {s.Average(g => g.Rating):0.00}"))}");
+Console.WriteLine($"4. Total hours played: {sessions.Sum(s => s.Minutes) / 60.0:0.0}");
+
+var hoursByGame = sessions.GroupBy(s => s.Game).ToDictionary(g => g.Key, g => g.Sum(s => s.Minutes) / 60.0);
+Console.WriteLine($"5. Most played: {hoursByGame.MaxBy(kv => kv.Value).Key}");
+Console.WriteLine($"6. Never played: {string.Join(", ", games.Select(g => g.Name).Except(hoursByGame.Keys))}");
+
+var topPlayer = sessions.GroupBy(s => s.Player).Select(p => (p.Key, Games: p.Select(s => s.Game).Distinct().Count())).MaxBy(p => p.Games);
+Console.WriteLine($"7. Player who tried most games: {topPlayer.Key} ({topPlayer.Games})");
+
+var genreHours = sessions.Join(games, s => s.Game, g => g.Name, (s, g) => (g.Genre, s.Minutes))
+    .GroupBy(x => x.Genre).Select(g => (Genre: g.Key, Hours: g.Sum(x => x.Minutes) / 60.0)).OrderByDescending(x => x.Hours);
+Console.WriteLine($"8. Hours by genre: {string.Join(", ", genreHours.Select(x => $"{x.Genre} {x.Hours:0.#}"))}");
+
+var longest = sessions.OrderByDescending(s => s.Minutes).First();
+Console.WriteLine($"9. Longest session: {longest.Player} on {longest.Game}, {longest.Minutes} min");
+
+var loyal = sessions.GroupBy(s => s.Player).Where(p => p.Select(s => s.Game).Distinct().Count() == 1).Select(p => p.Key);
+Console.WriteLine($"10. Players who only play one game: {string.Join(", ", loyal)}");
+
+record Game(string Name, int Year, double Rating, string Genre, string Studio);
+record Session(string Player, string Game, int Minutes);
+static class Data
+{
+    public static readonly Game[] Games =
+    [
+        new("Celeste", 2018, 9.1, "Platformer", "Maddy Makes Games"),
+        new("Hades", 2020, 9.3, "Roguelike", "Supergiant"),
+        new("Bastion", 2011, 8.6, "Action", "Supergiant"),
+        new("Hollow Knight", 2017, 9.0, "Metroidvania", "Team Cherry"),
+        new("Inside", 2016, 8.7, "Puzzle", "Playdead"),
+        new("Limbo", 2010, 8.5, "Puzzle", "Playdead"),
+    ];
+    public static readonly Session[] Sessions =
+    [
+        new("ana", "Hades", 95), new("ana", "Celeste", 40), new("ben", "Hades", 30),
+        new("ben", "Inside", 120), new("ben", "Limbo", 45), new("cy", "Hollow Knight", 200),
+        new("cy", "Hollow Knight", 75), new("ana", "Hades", 60), new("dee", "Celeste", 25),
+    ];
+}
+```
+
+```text
+1. Games rated 9 or more: Celeste, Hades, Hollow Knight
+2. Newest game: Hades
+3. Average rating by studio: Maddy Makes Games 9.10, Supergiant 8.95, Team Cherry 9.00, Playdead 8.60
+4. Total hours played: 11.5
+5. Most played: Hollow Knight
+6. Never played: Bastion
+7. Player who tried most games: ben (3)
+8. Hours by genre: Metroidvania 4.6, Roguelike 3.1, Puzzle 2.8, Platformer 1.1
+9. Longest session: cy on Hollow Knight, 200 min
+10. Players who only play one game: cy, dee
+```
+
+</Run>
+
+Ten questions, ten short queries, no loops written by hand. Question 8 joins sessions to games to find the genre, then groups. That combination (join, group, aggregate) is the shape of most reporting code.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"You write var q = list.Where(x => x > 3); and nothing else. How many times has the lambda run?", o:["Once per item","Zero","Once","It depends on the list"], a:1, w:"Where is deferred. The lambda runs only when q is enumerated."},
+{q:"Which of these runs the query immediately?", o:["Select","OrderBy","Count","Where"], a:2, w:"Operators that return a single value or a concrete collection run the query at once."},
+{q:"You call Sum() and then Max() on the same deferred query. What happens?", o:["The second call uses cached results","The query runs twice","Max fails","Both run in parallel"], a:1, w:"Each enumeration starts over. Use ToList() to run it once and keep the results."},
+{q:"What's the difference between First and Single?", o:["None","First takes the first match; Single throws unless there's exactly one","Single is faster","First throws on duplicates"], a:1, w:"Single checks that there's exactly one match, which catches data errors First would hide."},
+{q:"Join between games and studios drops a game whose studio isn't in the list. Why?", o:["A bug","Join is an inner join: only matching pairs come out","Games must be sorted first","Join only works on records"], a:1, w:"Use GroupJoin with DefaultIfEmpty, or LeftJoin in .NET 10, to keep unmatched items."}
+]} />
 
 ## Exercises
 
-### 1. The best game in each genre
+<div class="ex">
 
-Using the `games` list from the first example, print each genre with its highest-rated game, like `Roguelike: Hades`.
+#### <span>Ex 1</span>The best game in each genre
+
+Print each genre with its highest-rated game, in alphabetical order of genre, like `Roguelike: Hades`.
 
 <details>
 <summary>Show a solution</summary>
 
+<Run title="Best per genre">
+
 ```csharp
-var bestPerGenre = games
+var bestPerGenre = Data.Games
     .GroupBy(g => g.Genre)
     .Select(grp => grp.MaxBy(g => g.Rating)!)
     .OrderBy(g => g.Genre);
 
-foreach (var g in bestPerGenre)
-    Console.WriteLine($"{g.Genre}: {g.Name}");
+foreach (var g in bestPerGenre) Console.WriteLine($"{g.Genre}: {g.Name}");
+
+record Game(string Name, int Year, double Rating, string Genre);
+static class Data
+{
+    public static readonly Game[] Games =
+    [
+        new("Celeste", 2018, 9.1, "Platformer"), new("Hades", 2020, 9.3, "Roguelike"),
+        new("Dead Cells", 2018, 8.6, "Roguelike"), new("Inside", 2016, 8.7, "Puzzle"),
+        new("Limbo", 2010, 8.5, "Puzzle"), new("Hollow Knight", 2017, 9.0, "Metroidvania"),
+    ];
+}
 ```
 
-`GroupBy` gives you groups, each with a `Key` and its items. `MaxBy` returns the item with the largest rating (not just the number). The `!` tells the compiler a group is never empty, which `GroupBy` guarantees.
-
-</details>
-
-### 2. Find the bug
-
-This should give each player one random bonus, but the totals printed don't match the bonuses. Why?
-
-```csharp
-var rng = new Random();
-string[] players = ["Ana", "Ben", "Cy"];
-
-var bonuses = players.Select(p => (Name: p, Bonus: rng.Next(1, 100)));
-
-foreach (var b in bonuses) Console.WriteLine($"{b.Name} gets {b.Bonus}");
-Console.WriteLine($"Total: {bonuses.Sum(b => b.Bonus)}");
+```text
+Metroidvania: Hollow Knight
+Platformer: Celeste
+Puzzle: Inside
+Roguelike: Hades
 ```
 
-<details>
-<summary>Show the answer</summary>
+</Run>
 
-`bonuses` is deferred, so it runs twice: once in the `foreach` and again in `Sum`. Each run calls `rng.Next` again and gets new numbers. Add `.ToList()` to the end of the `Select` line so the bonuses are drawn once and kept.
+`MaxBy` returns the item with the largest rating, not just the number. The `!` tells the compiler a group is never empty, which `GroupBy` guarantees.
 
 </details>
+</div>
 
-### 3. Write your own Where
+<div class="ex">
 
-Write `MyWhere`, which works like `Where`, using `yield return`. Then use the logging trick above to show it's deferred too.
+#### <span>Ex 2</span>Word frequencies
+
+Count how often each word appears in a paragraph, ignoring case and punctuation, and print the five most common with their counts.
 
 <details>
 <summary>Show a solution</summary>
 
+<Run title="Word frequencies">
+
 ```csharp
+string text = "The cat sat. The cat ran! A dog sat on the mat, and the dog ran too.";
+
+var top = text.ToLowerInvariant()
+    .Split([' ', '.', ',', '!'], StringSplitOptions.RemoveEmptyEntries)
+    .CountBy(w => w)
+    .OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key)
+    .Take(5);
+
+foreach (var (word, count) in top) Console.WriteLine($"{word,-4} {count}");
+```
+
+```text
+the  4
+cat  2
+dog  2
+ran  2
+sat  2
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Write your own Where and Select
+
+Write `MyWhere` and `MySelect` as extension methods with `yield return`, then show with logging that they're deferred and stream one item at a time, just like the real ones.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="MyWhere and MySelect">
+
+```csharp
+int[] numbers = [1, 2, 3, 4, 5, 6];
+var q = numbers
+    .MyWhere(n => { Console.Write($"w{n} "); return n % 2 == 0; })
+    .MySelect(n => { Console.Write($"s{n} "); return n * n; });
+Console.Write("built. ");
+foreach (var x in q) Console.Write($"[{x}] ");
+Console.WriteLine();
+
 static class MyLinq
 {
     public static IEnumerable<T> MyWhere<T>(this IEnumerable<T> source, Func<T, bool> test)
     {
         foreach (var item in source)
-            if (test(item))
-                yield return item;
+            if (test(item)) yield return item;
+    }
+
+    public static IEnumerable<R> MySelect<T, R>(this IEnumerable<T> source, Func<T, R> map)
+    {
+        foreach (var item in source) yield return map(item);
     }
 }
 ```
 
-Because of `yield return`, the compiler turns this method into a state machine that runs only when someone enumerates it. That's essentially how the real `Where` started out. Advanced 5 covers extension methods like this one, and Core 8 shows the state machine the compiler writes.
+```text
+built. w1 w2 s2 [4] w3 w4 s4 [16] w5 w6 s6 [36]
+```
+
+</Run>
+
+That's essentially how the real operators started. Advanced 5 covers extension methods properly.
 
 </details>
+</div>
