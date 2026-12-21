@@ -1,0 +1,1161 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Measuring performance"
+track: k
+module: k12
+meta: about 60 minutes · 5 programs · 5-question quiz · 3 exercises
+lede: "Everything in the Core track explains why code is fast or slow. This lesson is about finding out which, for real. You'll see why a single Stopwatch reading lies, build a small benchmark harness, count allocations, read the runtime's own counters from inside a program, meet BenchmarkDotNet and the profilers, and then find and fix the slow part of a program by measuring instead of guessing."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>The loop
+
+<Fig name="k12-perf" wide caption="Measure, find the hot spot, fix that one thing, measure again with the same benchmark. Every step that skips a measurement is a guess, and guesses about performance are wrong surprisingly often." />
+
+Three ideas carry this lesson:
+
+1. **Measure before you change anything.** You need a number to beat, and you need to know where the time goes. Intuition about hot spots is usually wrong, because the slow part is rarely the clever-looking code.
+2. **A good measurement is repeated, warmed up and in Release.** The first call pays for the JIT (Core 4); a Debug build has no optimisation; one reading includes noise from everything else on the machine.
+3. **Time and allocations are both costs.** Allocating is cheap, but the garbage collections it causes later aren't (Core 5). Measure bytes allocated alongside time.
+
+## <span class="sec-tag">The theory</span>Tools for each question
+
+| Question | Tool |
+|---|---|
+| Is A faster than B, and by how much? | **BenchmarkDotNet** (micro-benchmarks) |
+| Is the app healthy right now: CPU, GC, thread pool, exceptions? | **dotnet-counters** |
+| Where is the time going in this run? | **dotnet-trace** or **PerfView** (sampling profiler), viewed as a **flame graph** |
+| Where do the allocations come from? | allocation profiling in dotnet-trace, PerfView or Visual Studio |
+| Why is memory growing? | **dotnet-gcdump** or a full memory dump |
+
+### Micro-benchmarks
+
+BenchmarkDotNet runs your method in a separate Release process, warms it up until the JIT has finished tiering, runs it many times, removes outliers, and reports the mean, error and standard deviation. With `[MemoryDiagnoser]` it also reports bytes allocated per call and GCs per 1,000 calls. Hand-written loops with a Stopwatch get most of these wrong, as program 1 shows.
+
+### Counters and traces
+
+The runtime publishes **event counters**: CPU usage, GC heap size, allocation rate, GC counts per generation, thread-pool threads and queue length, exceptions per second, and more. `dotnet-counters monitor -p <pid>` shows them live from outside the process. A **trace** records events and stack samples. `dotnet-trace collect -p <pid>` writes a `.nettrace` file that PerfView, Visual Studio or speedscope can show as a **flame graph**: each bar is a method, its width is the share of samples it was on the stack, and methods it called sit on top of it. The widest bars near the top are where the time goes.
+
+### What to measure
+
+Measure the thing users notice: request latency (and its 99th percentile, not just the average), start-up time, frame time in a game, total run time of a batch job. A micro-benchmark that's 3× faster doesn't matter if that code is 1% of the run.
+
+<Callout kind="core">
+Sampling profilers stop each thread about a thousand times a second and record its call stack. They don't time anything: a method that shows up in 40% of the samples was running (or below something that was) about 40% of the time. That makes them cheap enough for production and honest about where time really goes, including in the runtime, the GC and the libraries you didn't write. It also means a method that runs for less than a millisecond, once, may never be sampled at all.
+</Callout>
+
+## <span class="sec-tag">The code</span>Measuring, carefully
+
+<Run title="1. Why one Stopwatch reading lies" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+for (int round = 1; round <= 6; round++)
+{
+    var sw = Stopwatch.StartNew();
+    long sum = SumOfSquares(1_000);
+    sw.Stop();
+    Console.WriteLine($"call {round}: {sw.Elapsed.TotalMicroseconds,8:F1} µs  (sum {sum})");
+    if (round == 3) Thread.Sleep(200);                 // give tiered compilation time to recompile
+    if (round >= 3) for (int i = 0; i < 100; i++) SumOfSquares(1_000);   // and make the method hot
+}
+
+static long SumOfSquares(int n)
+{
+    long total = 0;
+    for (int i = 0; i < n; i++) total += (long)i * i;
+    return total;
+}
+```
+
+```text
+call 1:    125.4 µs  (sum 332833500)
+call 2:     10.8 µs  (sum 332833500)
+call 3:      9.8 µs  (sum 332833500)
+call 4:      5.8 µs  (sum 332833500)
+call 5:      5.1 µs  (sum 332833500)
+call 6:      5.5 µs  (sum 332833500)
+```
+
+</Run>
+
+The first call includes compiling the method, so it's many times slower than the rest. The early calls then run quick Tier 0 code, and only after the method becomes hot does the optimised Tier 1 version take over (Core 4). Timing "one call" tells you about the JIT, not about your code. Any measurement needs a warm-up and many repetitions.
+
+<Run title="2. A small benchmark harness" check="skip release">
+
+```csharp
+using System.Diagnostics;
+using System.Text;
+
+string[] words = Enumerable.Range(0, 1_000).Select(i => $"word{i}").ToArray();
+
+Bench("string +=",     () => { string s = ""; foreach (var w in words) s += w + ","; return s; });
+Bench("StringBuilder", () => { var sb = new StringBuilder(); foreach (var w in words) sb.Append(w).Append(','); return sb.ToString(); });
+Bench("string.Join",   () => string.Join(',', words) + ",");
+
+static void Bench(string name, Func<string> work)
+{
+    for (int i = 0; i < 200; i++) work();                         // warm up: let the JIT finish tiering
+
+    var times = new List<double>();
+    long bytesBefore = GC.GetAllocatedBytesForCurrentThread();
+    const int runs = 50, perRun = 20;
+    for (int r = 0; r < runs; r++)
+    {
+        long start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < perRun; i++) work();
+        times.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds / perRun);
+    }
+    long bytes = (GC.GetAllocatedBytesForCurrentThread() - bytesBefore) / (runs * perRun);
+
+    times.Sort();
+    Console.WriteLine($"{name,-14} median {times[runs / 2],8:F1} µs   fastest {times[0],8:F1} µs   {bytes,9:N0} bytes/call");
+}
+```
+
+```text
+string +=      median   1003.2 µs   fastest    824.3 µs   7,825,705 bytes/call
+StringBuilder  median     18.6 µs   fastest     16.1 µs      32,913 bytes/call
+string.Join    median     13.4 µs   fastest      9.5 µs      31,609 bytes/call
+```
+
+</Run>
+
+Warm-up, many runs, the median rather than the mean (so one interrupted run doesn't skew it) and bytes per call: that's the core of what BenchmarkDotNet does, minus its statistics and its separate process. `+=` copies the whole string every time, so its cost grows with the square of the length; that shows up in both columns.
+
+<Run title="3. Counting allocations and collections" check="release">
+
+```csharp
+var data = Enumerable.Range(0, 10_000).ToArray();
+
+Measure("for loop",          () => { long t = 0; for (int i = 0; i < data.Length; i++) if (data[i] % 3 == 0) t += data[i]; return t; });
+Measure("LINQ Where/Sum",    () => data.Where(x => x % 3 == 0).Sum(x => (long)x));
+Measure("LINQ with boxing",  () => data.Cast<object>().Where(o => (int)o % 3 == 0).Sum(o => (long)(int)o));
+
+static void Measure(string name, Func<long> work)
+{
+    work();                                                        // first call: allocations from the JIT itself
+    int gen0Before = GC.CollectionCount(0);
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    long result = 0;
+    for (int i = 0; i < 1_000; i++) result = work();
+    long perCall = (GC.GetAllocatedBytesForCurrentThread() - before) / 1_000;
+    int gcs = GC.CollectionCount(0) - gen0Before;
+    Console.WriteLine($"{name,-17} {perCall,8:N0} bytes/call, {gcs} gen-0 GCs over 1,000 calls (result {result})");
+}
+```
+
+```text
+for loop                 0 bytes/call, 0 gen-0 GCs over 1,000 calls (result 16668333)
+LINQ Where/Sum          48 bytes/call, 0 gen-0 GCs over 1,000 calls (result 16668333)
+LINQ with boxing   240,136 bytes/call, 1 gen-0 GCs over 1,000 calls (result 16668333)
+```
+
+</Run>
+
+The loop allocates nothing. LINQ's `Where`/`Sum` allocates 48 bytes per call (an iterator object), a fixed cost that rarely matters. `Cast<object>()` boxes every element: ten thousand objects and about 240 KB per call, 240 MB over the loop. On the machine that produced this output the GC's gen-0 budget is large, so that cost only one collection; on a smaller machine or a busy server it's many more, and each one pauses your threads. When a profiler says the GC is busy, look for allocations per item like these, not per call.
+
+<Run title="4. Reading the runtime's counters from inside a program" check="skip release">
+
+```csharp
+using System.Diagnostics.Tracing;
+
+using var listener = new RuntimeCounters();
+var keep = new List<byte[]>();
+for (int second = 0; second < 3; second++)
+{
+    var until = DateTime.UtcNow.AddSeconds(1);
+    while (DateTime.UtcNow < until)
+    {
+        keep.Add(new byte[1024]);                              // allocate steadily
+        if (keep.Count > 20_000) keep.RemoveRange(0, 10_000);  // and let some of it die
+    }
+}
+
+// The same counters dotnet-counters shows, received by an EventListener in-process.
+sealed class RuntimeCounters : EventListener
+{
+    private static readonly HashSet<string> Wanted = ["alloc-rate", "gen-0-gc-count", "gc-heap-size", "threadpool-thread-count"];
+
+    protected override void OnEventSourceCreated(EventSource source)
+    {
+        if (source.Name == "System.Runtime")
+            EnableEvents(source, EventLevel.Informational, EventKeywords.All,
+                new Dictionary<string, string?> { ["EventCounterIntervalSec"] = "1" });
+    }
+
+    protected override void OnEventWritten(EventWrittenEventArgs e)
+    {
+        if (e.EventName != "EventCounters" || e.Payload?[0] is not IDictionary<string, object> p) return;
+        string name = (string)p["Name"];
+        if (!Wanted.Contains(name)) return;
+        object value = p.TryGetValue("Increment", out var inc) ? inc : p["Mean"];
+        Console.WriteLine($"  {name,-24} {Convert.ToDouble(value),14:N0} {p["DisplayUnits"]}");
+    }
+}
+```
+
+```text
+  gc-heap-size                         63 MB
+  gen-0-gc-count                       36 
+  threadpool-thread-count               0 
+  alloc-rate                4,824,012,480 B
+  gc-heap-size                         45 MB
+  gen-0-gc-count                       36 
+  threadpool-thread-count               0 
+  alloc-rate                4,851,402,776 B
+  gc-heap-size                        147 MB
+  gen-0-gc-count                       38 
+  threadpool-thread-count               0 
+  alloc-rate                5,271,526,936 B
+```
+
+</Run>
+
+Every second, the runtime's `System.Runtime` event source publishes its counters, and any `EventListener` (or `dotnet-counters`, from outside, over the diagnostics port) can read them. In production you'd export these to a dashboard with OpenTelemetry rather than print them, but they're the same numbers: allocation rate, GC counts, heap size, thread-pool threads.
+
+### BenchmarkDotNet
+
+For a real micro-benchmark, use BenchmarkDotNet in a console project (it can't run in the browser). This is program 2's comparison, written for it:
+
+```csharp
+using System.Text;
+using BenchmarkDotNet.Attributes;
+using BenchmarkDotNet.Running;
+
+BenchmarkRunner.Run<JoinBenchmarks>();      // dotnet run -c Release
+
+[MemoryDiagnoser]
+[ShortRunJob]                                // fewer iterations: quicker, less precise
+public class JoinBenchmarks
+{
+    private string[] words = [];
+
+    [Params(10, 1000)]
+    public int Count;
+
+    [GlobalSetup]
+    public void Setup() => words = Enumerable.Range(0, Count).Select(i => $"word{i}").ToArray();
+
+    [Benchmark(Baseline = true)]
+    public string Concat()
+    {
+        string s = "";
+        foreach (var w in words) s += w + ",";
+        return s;
+    }
+
+    [Benchmark]
+    public string Builder()
+    {
+        var sb = new StringBuilder();
+        foreach (var w in words) sb.Append(w).Append(',');
+        return sb.ToString();
+    }
+
+    [Benchmark]
+    public string Join() => string.Join(',', words) + ",";
+}
+```
+
+A real run on a 4-core cloud machine printed (trimmed to the table):
+
+```text
+BenchmarkDotNet v0.15.2
+// Runtime=.NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI
+// GC=Concurrent Workstation
+// HardwareIntrinsics=AVX-512F+CD+BW+DQ+VL+VBMI,AES,BMI1,BMI2,FMA,LZCNT,PCLMUL,POPCNT,AvxVnni,SERIALIZE VectorSize=256
+// Job: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3)
+
+OverheadJitting  1: 1 op, 275621.00 ns, 275.6210 us/op
+WorkloadJitting  1: 1 op, 456749.00 ns, 456.7490 us/op
+
+OverheadJitting  2: 16 op, 552320.00 ns, 34.5200 us/op
+WorkloadJitting  2: 16 op, 607564.00 ns, 37.9728 us/op
+
+WorkloadPilot    1: 16 op, 33661.00 ns, 2.1038 us/op
+WorkloadPilot    2: 32 op, 41592.00 ns, 1.2998 us/op
+WorkloadPilot    3: 64 op, 77138.00 ns, 1.2053 us/op
+WorkloadPilot    4: 128 op, 132623.00 ns, 1.0361 us/op
+WorkloadPilot    5: 256 op, 190054.00 ns, 742.3984 ns/op
+WorkloadPilot    6: 512 op, 331746.00 ns, 647.9414 ns/op
+WorkloadPilot    7: 1024 op, 711429.00 ns, 694.7549 ns/op
+WorkloadPilot    8: 2048 op, 1323426.00 ns, 646.2041 ns/op
+WorkloadPilot    9: 4096 op, 2632157.00 ns, 642.6165 ns/op
+WorkloadPilot   10: 8192 op, 5137579.00 ns, 627.1459 ns/op
+WorkloadPilot   11: 16384 op, 10417773.00 ns, 635.8504 ns/op
+WorkloadPilot   12: 32768 op, 20280645.00 ns, 618.9162 ns/op
+WorkloadPilot   13: 65536 op, 37146782.00 ns, 566.8149 ns/op
+WorkloadPilot   14: 131072 op, 75153018.00 ns, 573.3720 ns/op
+WorkloadPilot   15: 262144 op, 61316882.00 ns, 233.9053 ns/op
+WorkloadPilot   16: 524288 op, 95060748.00 ns, 181.3140 ns/op
+WorkloadPilot   17: 1048576 op, 206878038.00 ns, 197.2943 ns/op
+WorkloadPilot   18: 2097152 op, 367982178.00 ns, 175.4676 ns/op
+WorkloadPilot   19: 4194304 op, 738911927.00 ns, 176.1703 ns/op
+
+OverheadWarmup   1: 4194304 op, 16109785.00 ns, 3.8409 ns/op
+OverheadWarmup   2: 4194304 op, 15322029.00 ns, 3.6531 ns/op
+OverheadWarmup   3: 4194304 op, 15178585.00 ns, 3.6189 ns/op
+OverheadWarmup   4: 4194304 op, 15411091.00 ns, 3.6743 ns/op
+OverheadWarmup   5: 4194304 op, 15260793.00 ns, 3.6385 ns/op
+OverheadWarmup   6: 4194304 op, 15251485.00 ns, 3.6362 ns/op
+OverheadWarmup   7: 4194304 op, 15518357.00 ns, 3.6999 ns/op
+OverheadWarmup   8: 4194304 op, 16136380.00 ns, 3.8472 ns/op
+OverheadWarmup   9: 4194304 op, 15594721.00 ns, 3.7181 ns/op
+
+OverheadActual   1: 4194304 op, 15539929.00 ns, 3.7050 ns/op
+OverheadActual   2: 4194304 op, 15602016.00 ns, 3.7198 ns/op
+OverheadActual   3: 4194304 op, 15550844.00 ns, 3.7076 ns/op
+OverheadActual   4: 4194304 op, 15695886.00 ns, 3.7422 ns/op
+OverheadActual   5: 4194304 op, 17860760.00 ns, 4.2583 ns/op
+OverheadActual   6: 4194304 op, 15790379.00 ns, 3.7647 ns/op
+OverheadActual   7: 4194304 op, 15581123.00 ns, 3.7148 ns/op
+OverheadActual   8: 4194304 op, 15908105.00 ns, 3.7928 ns/op
+OverheadActual   9: 4194304 op, 15824933.00 ns, 3.7730 ns/op
+OverheadActual  10: 4194304 op, 15565160.00 ns, 3.7110 ns/op
+OverheadActual  11: 4194304 op, 15545523.00 ns, 3.7063 ns/op
+OverheadActual  12: 4194304 op, 18939949.00 ns, 4.5156 ns/op
+OverheadActual  13: 4194304 op, 16609831.00 ns, 3.9601 ns/op
+OverheadActual  14: 4194304 op, 16588319.00 ns, 3.9550 ns/op
+OverheadActual  15: 4194304 op, 13253109.00 ns, 3.1598 ns/op
+OverheadActual  16: 4194304 op, 12695663.00 ns, 3.0269 ns/op
+OverheadActual  17: 4194304 op, 11988247.00 ns, 2.8582 ns/op
+OverheadActual  18: 4194304 op, 13014596.00 ns, 3.1029 ns/op
+OverheadActual  19: 4194304 op, 12957076.00 ns, 3.0892 ns/op
+OverheadActual  20: 4194304 op, 12848184.00 ns, 3.0632 ns/op
+
+WorkloadWarmup   1: 4194304 op, 880983128.00 ns, 210.0427 ns/op
+WorkloadWarmup   2: 4194304 op, 823049703.00 ns, 196.2303 ns/op
+WorkloadWarmup   3: 4194304 op, 829650686.00 ns, 197.8041 ns/op
+
+// BeforeActualRun
+WorkloadActual   1: 4194304 op, 764848638.00 ns, 182.3541 ns/op
+WorkloadActual   2: 4194304 op, 767742676.00 ns, 183.0441 ns/op
+WorkloadActual   3: 4194304 op, 802174654.00 ns, 191.2533 ns/op
+
+// AfterActualRun
+WorkloadResult   1: 4194304 op, 749275496.50 ns, 178.6412 ns/op
+WorkloadResult   2: 4194304 op, 752169534.50 ns, 179.3312 ns/op
+WorkloadResult   3: 4194304 op, 786601512.50 ns, 187.5404 ns/op
+// GC:  28 0 0 3858759680 4194304
+// Threading:  0 0 4194304
+
+// AfterAll
+// Benchmark Process 11894 has exited with code 0.
+
+Mean = 181.838 ns, StdErr = 2.858 ns (1.57%), N = 3, StdDev = 4.951 ns
+Min = 178.641 ns, Q1 = 178.986 ns, Median = 179.331 ns, Q3 = 183.436 ns, Max = 187.540 ns
+IQR = 4.450 ns, LowerFence = 172.312 ns, UpperFence = 190.110 ns
+ConfidenceInterval = [91.516 ns; 272.159 ns] (CI 99.9%), Margin = 90.321 ns (49.67% of Mean)
+Skewness = 0.38, Kurtosis = 0.67, MValue = 2
+
+// ** Remained 5 (83.3 %) benchmark(s) to run. Estimated finish 2026-12-21 17:07 (0h 0m from now) **
+// **************************
+// Benchmark: JoinBenchmarks.Builder: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=10]
+// *** Execute ***
+// Launch: 1 / 1
+// Execute: dotnet Bench-ShortRun-1.dll --anonymousPipes 121 122 --benchmarkName "JoinBenchmarks.Builder(Count: 10)" --job ShortRun --benchmarkId 1 in /tmp/bdn/proj/bin/Release/net10.0/Bench-ShortRun-1/bin/Release/net10.0
+// BeforeAnythingElse
+
+// Benchmark Process Environment Information:
+// BenchmarkDotNet v0.15.2
+// Runtime=.NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI
+// GC=Concurrent Workstation
+// HardwareIntrinsics=AVX-512F+CD+BW+DQ+VL+VBMI,AES,BMI1,BMI2,FMA,LZCNT,PCLMUL,POPCNT,AvxVnni,SERIALIZE VectorSize=256
+// Job: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3)
+
+OverheadJitting  1: 1 op, 354297.00 ns, 354.2970 us/op
+WorkloadJitting  1: 1 op, 921856.00 ns, 921.8560 us/op
+
+OverheadJitting  2: 16 op, 620397.00 ns, 38.7748 us/op
+WorkloadJitting  2: 16 op, 522923.00 ns, 32.6827 us/op
+
+WorkloadPilot    1: 16 op, 38449.00 ns, 2.4031 us/op
+WorkloadPilot    2: 32 op, 56434.00 ns, 1.7636 us/op
+WorkloadPilot    3: 64 op, 46176.00 ns, 721.5000 ns/op
+WorkloadPilot    4: 128 op, 66580.00 ns, 520.1563 ns/op
+WorkloadPilot    5: 256 op, 180361.00 ns, 704.5352 ns/op
+WorkloadPilot    6: 512 op, 336456.00 ns, 657.1406 ns/op
+WorkloadPilot    7: 1024 op, 489582.00 ns, 478.1074 ns/op
+WorkloadPilot    8: 2048 op, 1075572.00 ns, 525.1816 ns/op
+WorkloadPilot    9: 4096 op, 2072607.00 ns, 506.0076 ns/op
+WorkloadPilot   10: 8192 op, 3945247.00 ns, 481.5975 ns/op
+WorkloadPilot   11: 16384 op, 7137915.00 ns, 435.6638 ns/op
+WorkloadPilot   12: 32768 op, 14686561.00 ns, 448.1983 ns/op
+WorkloadPilot   13: 65536 op, 20892133.00 ns, 318.7887 ns/op
+WorkloadPilot   14: 131072 op, 50494552.00 ns, 385.2429 ns/op
+WorkloadPilot   15: 262144 op, 89427673.00 ns, 341.1395 ns/op
+WorkloadPilot   16: 524288 op, 79568716.00 ns, 151.7653 ns/op
+WorkloadPilot   17: 1048576 op, 170595326.00 ns, 162.6924 ns/op
+WorkloadPilot   18: 2097152 op, 336999608.00 ns, 160.6939 ns/op
+WorkloadPilot   19: 4194304 op, 639612559.00 ns, 152.4955 ns/op
+
+OverheadWarmup   1: 4194304 op, 14367757.00 ns, 3.4255 ns/op
+OverheadWarmup   2: 4194304 op, 13906943.00 ns, 3.3157 ns/op
+OverheadWarmup   3: 4194304 op, 13104228.00 ns, 3.1243 ns/op
+OverheadWarmup   4: 4194304 op, 13002052.00 ns, 3.0999 ns/op
+OverheadWarmup   5: 4194304 op, 13030667.00 ns, 3.1068 ns/op
+OverheadWarmup   6: 4194304 op, 13023453.00 ns, 3.1050 ns/op
+OverheadWarmup   7: 4194304 op, 13086068.00 ns, 3.1200 ns/op
+OverheadWarmup   8: 4194304 op, 13063356.00 ns, 3.1145 ns/op
+
+OverheadActual   1: 4194304 op, 13153278.00 ns, 3.1360 ns/op
+OverheadActual   2: 4194304 op, 13084934.00 ns, 3.1197 ns/op
+OverheadActual   3: 4194304 op, 13012127.00 ns, 3.1023 ns/op
+OverheadActual   4: 4194304 op, 13154572.00 ns, 3.1363 ns/op
+OverheadActual   5: 4194304 op, 13334629.00 ns, 3.1792 ns/op
+OverheadActual   6: 4194304 op, 13009703.00 ns, 3.1018 ns/op
+OverheadActual   7: 4194304 op, 12914793.00 ns, 3.0791 ns/op
+OverheadActual   8: 4194304 op, 13367820.00 ns, 3.1871 ns/op
+OverheadActual   9: 4194304 op, 13801824.00 ns, 3.2906 ns/op
+OverheadActual  10: 4194304 op, 14504265.00 ns, 3.4581 ns/op
+OverheadActual  11: 4194304 op, 13477258.00 ns, 3.2132 ns/op
+OverheadActual  12: 4194304 op, 13627478.00 ns, 3.2490 ns/op
+OverheadActual  13: 4194304 op, 12819227.00 ns, 3.0563 ns/op
+OverheadActual  14: 4194304 op, 10554588.00 ns, 2.5164 ns/op
+OverheadActual  15: 4194304 op, 10415398.00 ns, 2.4832 ns/op
+OverheadActual  16: 4194304 op, 17321021.00 ns, 4.1297 ns/op
+OverheadActual  17: 4194304 op, 13088944.00 ns, 3.1206 ns/op
+OverheadActual  18: 4194304 op, 12892139.00 ns, 3.0737 ns/op
+OverheadActual  19: 4194304 op, 13204374.00 ns, 3.1482 ns/op
+OverheadActual  20: 4194304 op, 12987061.00 ns, 3.0964 ns/op
+
+WorkloadWarmup   1: 4194304 op, 619213744.00 ns, 147.6321 ns/op
+WorkloadWarmup   2: 4194304 op, 603223687.00 ns, 143.8197 ns/op
+WorkloadWarmup   3: 4194304 op, 662585336.00 ns, 157.9727 ns/op
+
+// BeforeActualRun
+WorkloadActual   1: 4194304 op, 643191030.00 ns, 153.3487 ns/op
+WorkloadActual   2: 4194304 op, 635733083.00 ns, 151.5706 ns/op
+WorkloadActual   3: 4194304 op, 643096458.00 ns, 153.3261 ns/op
+
+// AfterActualRun
+WorkloadResult   1: 4194304 op, 630069919.00 ns, 150.2204 ns/op
+WorkloadResult   2: 4194304 op, 622611972.00 ns, 148.4423 ns/op
+WorkloadResult   3: 4194304 op, 629975347.00 ns, 150.1978 ns/op
+// GC:  15 0 0 2046820352 4194304
+// Threading:  0 0 4194304
+
+// AfterAll
+// Benchmark Process 11904 has exited with code 0.
+
+Mean = 149.620 ns, StdErr = 0.589 ns (0.39%), N = 3, StdDev = 1.020 ns
+Min = 148.442 ns, Q1 = 149.320 ns, Median = 150.198 ns, Q3 = 150.209 ns, Max = 150.220 ns
+IQR = 0.889 ns, LowerFence = 147.986 ns, UpperFence = 151.543 ns
+ConfidenceInterval = [131.009 ns; 168.231 ns] (CI 99.9%), Margin = 18.611 ns (12.44% of Mean)
+Skewness = -0.38, Kurtosis = 0.67, MValue = 2
+
+// ** Remained 4 (66.7 %) benchmark(s) to run. Estimated finish 2026-12-21 17:07 (0h 0m from now) **
+// **************************
+// Benchmark: JoinBenchmarks.Join: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=10]
+// *** Execute ***
+// Launch: 1 / 1
+// Execute: dotnet Bench-ShortRun-1.dll --anonymousPipes 121 122 --benchmarkName "JoinBenchmarks.Join(Count: 10)" --job ShortRun --benchmarkId 2 in /tmp/bdn/proj/bin/Release/net10.0/Bench-ShortRun-1/bin/Release/net10.0
+// BeforeAnythingElse
+
+// Benchmark Process Environment Information:
+// BenchmarkDotNet v0.15.2
+// Runtime=.NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI
+// GC=Concurrent Workstation
+// HardwareIntrinsics=AVX-512F+CD+BW+DQ+VL+VBMI,AES,BMI1,BMI2,FMA,LZCNT,PCLMUL,POPCNT,AvxVnni,SERIALIZE VectorSize=256
+// Job: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3)
+
+OverheadJitting  1: 1 op, 526286.00 ns, 526.2860 us/op
+WorkloadJitting  1: 1 op, 552876.00 ns, 552.8760 us/op
+
+OverheadJitting  2: 16 op, 607134.00 ns, 37.9459 us/op
+WorkloadJitting  2: 16 op, 610170.00 ns, 38.1356 us/op
+
+WorkloadPilot    1: 16 op, 27142.00 ns, 1.6964 us/op
+WorkloadPilot    2: 32 op, 28937.00 ns, 904.2813 ns/op
+WorkloadPilot    3: 64 op, 25061.00 ns, 391.5781 ns/op
+WorkloadPilot    4: 128 op, 39774.00 ns, 310.7344 ns/op
+WorkloadPilot    5: 256 op, 93750.00 ns, 366.2109 ns/op
+WorkloadPilot    6: 512 op, 105052.00 ns, 205.1797 ns/op
+WorkloadPilot    7: 1024 op, 214073.00 ns, 209.0557 ns/op
+WorkloadPilot    8: 2048 op, 401399.00 ns, 195.9956 ns/op
+WorkloadPilot    9: 4096 op, 783119.00 ns, 191.1912 ns/op
+WorkloadPilot   10: 8192 op, 1392174.00 ns, 169.9431 ns/op
+WorkloadPilot   11: 16384 op, 2804389.00 ns, 171.1663 ns/op
+WorkloadPilot   12: 32768 op, 5535439.00 ns, 168.9282 ns/op
+WorkloadPilot   13: 65536 op, 10611523.00 ns, 161.9190 ns/op
+WorkloadPilot   14: 131072 op, 19250926.00 ns, 146.8729 ns/op
+WorkloadPilot   15: 262144 op, 45279441.00 ns, 172.7274 ns/op
+WorkloadPilot   16: 524288 op, 78021579.00 ns, 148.8144 ns/op
+WorkloadPilot   17: 1048576 op, 88913989.00 ns, 84.7950 ns/op
+WorkloadPilot   18: 2097152 op, 165069861.00 ns, 78.7114 ns/op
+WorkloadPilot   19: 4194304 op, 338172128.00 ns, 80.6265 ns/op
+WorkloadPilot   20: 8388608 op, 690197597.00 ns, 82.2780 ns/op
+
+OverheadWarmup   1: 8388608 op, 34019266.00 ns, 4.0554 ns/op
+OverheadWarmup   2: 8388608 op, 34278630.00 ns, 4.0863 ns/op
+OverheadWarmup   3: 8388608 op, 34242471.00 ns, 4.0820 ns/op
+OverheadWarmup   4: 8388608 op, 33912851.00 ns, 4.0427 ns/op
+OverheadWarmup   5: 8388608 op, 34315160.00 ns, 4.0907 ns/op
+OverheadWarmup   6: 8388608 op, 33951148.00 ns, 4.0473 ns/op
+
+OverheadActual   1: 8388608 op, 34376570.00 ns, 4.0980 ns/op
+OverheadActual   2: 8388608 op, 34021530.00 ns, 4.0557 ns/op
+OverheadActual   3: 8388608 op, 33770808.00 ns, 4.0258 ns/op
+OverheadActual   4: 8388608 op, 34211948.00 ns, 4.0784 ns/op
+OverheadActual   5: 8388608 op, 32671684.00 ns, 3.8948 ns/op
+OverheadActual   6: 8388608 op, 33063008.00 ns, 3.9414 ns/op
+OverheadActual   7: 8388608 op, 33439067.00 ns, 3.9862 ns/op
+OverheadActual   8: 8388608 op, 35233581.00 ns, 4.2002 ns/op
+OverheadActual   9: 8388608 op, 30564817.00 ns, 3.6436 ns/op
+OverheadActual  10: 8388608 op, 28777154.00 ns, 3.4305 ns/op
+OverheadActual  11: 8388608 op, 29032082.00 ns, 3.4609 ns/op
+OverheadActual  12: 8388608 op, 28669712.00 ns, 3.4177 ns/op
+OverheadActual  13: 8388608 op, 28521463.00 ns, 3.4000 ns/op
+OverheadActual  14: 8388608 op, 26033410.00 ns, 3.1034 ns/op
+OverheadActual  15: 8388608 op, 26432719.00 ns, 3.1510 ns/op
+OverheadActual  16: 8388608 op, 26255485.00 ns, 3.1299 ns/op
+OverheadActual  17: 8388608 op, 27114936.00 ns, 3.2324 ns/op
+OverheadActual  18: 8388608 op, 25793711.00 ns, 3.0748 ns/op
+OverheadActual  19: 8388608 op, 25234589.00 ns, 3.0082 ns/op
+OverheadActual  20: 8388608 op, 26004967.00 ns, 3.1000 ns/op
+
+WorkloadWarmup   1: 8388608 op, 775188796.00 ns, 92.4097 ns/op
+WorkloadWarmup   2: 8388608 op, 703722381.00 ns, 83.8902 ns/op
+WorkloadWarmup   3: 8388608 op, 686715284.00 ns, 81.8628 ns/op
+
+// BeforeActualRun
+WorkloadActual   1: 8388608 op, 587630442.00 ns, 70.0510 ns/op
+WorkloadActual   2: 8388608 op, 679197508.00 ns, 80.9667 ns/op
+WorkloadActual   3: 8388608 op, 645786585.00 ns, 76.9838 ns/op
+
+// AfterActualRun
+WorkloadResult   1: 8388608 op, 558725824.00 ns, 66.6053 ns/op
+WorkloadResult   2: 8388608 op, 650292890.00 ns, 77.5210 ns/op
+WorkloadResult   3: 8388608 op, 616881967.00 ns, 73.5381 ns/op
+// GC:  17 0 0 2415919104 8388608
+// Threading:  0 0 8388608
+
+// AfterAll
+// Benchmark Process 11916 has exited with code 0.
+
+Mean = 72.555 ns, StdErr = 3.189 ns (4.40%), N = 3, StdDev = 5.524 ns
+Min = 66.605 ns, Q1 = 70.072 ns, Median = 73.538 ns, Q3 = 75.530 ns, Max = 77.521 ns
+IQR = 5.458 ns, LowerFence = 61.885 ns, UpperFence = 83.716 ns
+ConfidenceInterval = [-28.221 ns; 173.330 ns] (CI 99.9%), Margin = 100.776 ns (138.90% of Mean)
+Skewness = -0.17, Kurtosis = 0.67, MValue = 2
+
+// ** Remained 3 (50.0 %) benchmark(s) to run. Estimated finish 2026-12-21 17:07 (0h 0m from now) **
+// **************************
+// Benchmark: JoinBenchmarks.Concat: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=1000]
+// *** Execute ***
+// Launch: 1 / 1
+// Execute: dotnet Bench-ShortRun-1.dll --anonymousPipes 121 122 --benchmarkName "JoinBenchmarks.Concat(Count: 1000)" --job ShortRun --benchmarkId 3 in /tmp/bdn/proj/bin/Release/net10.0/Bench-ShortRun-1/bin/Release/net10.0
+// BeforeAnythingElse
+
+// Benchmark Process Environment Information:
+// BenchmarkDotNet v0.15.2
+// Runtime=.NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI
+// GC=Concurrent Workstation
+// HardwareIntrinsics=AVX-512F+CD+BW+DQ+VL+VBMI,AES,BMI1,BMI2,FMA,LZCNT,PCLMUL,POPCNT,AvxVnni,SERIALIZE VectorSize=256
+// Job: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3)
+
+OverheadJitting  1: 1 op, 254591.00 ns, 254.5910 us/op
+WorkloadJitting  1: 1 op, 4076819.00 ns, 4.0768 ms/op
+
+OverheadJitting  2: 16 op, 564908.00 ns, 35.3068 us/op
+WorkloadJitting  2: 16 op, 61581029.00 ns, 3.8488 ms/op
+
+WorkloadPilot    1: 16 op, 18465698.00 ns, 1.1541 ms/op
+WorkloadPilot    2: 32 op, 36342601.00 ns, 1.1357 ms/op
+WorkloadPilot    3: 64 op, 63378387.00 ns, 990.2873 us/op
+WorkloadPilot    4: 128 op, 119019042.00 ns, 929.8363 us/op
+WorkloadPilot    5: 256 op, 231305371.00 ns, 903.5366 us/op
+WorkloadPilot    6: 512 op, 453114393.00 ns, 884.9890 us/op
+WorkloadPilot    7: 1024 op, 974410834.00 ns, 951.5731 us/op
+
+OverheadWarmup   1: 1024 op, 7089.00 ns, 6.9229 ns/op
+OverheadWarmup   2: 1024 op, 4371.00 ns, 4.2686 ns/op
+OverheadWarmup   3: 1024 op, 4400.00 ns, 4.2969 ns/op
+OverheadWarmup   4: 1024 op, 4471.00 ns, 4.3662 ns/op
+OverheadWarmup   5: 1024 op, 4503.00 ns, 4.3975 ns/op
+OverheadWarmup   6: 1024 op, 4538.00 ns, 4.4316 ns/op
+OverheadWarmup   7: 1024 op, 4453.00 ns, 4.3486 ns/op
+OverheadWarmup   8: 1024 op, 5229.00 ns, 5.1064 ns/op
+OverheadWarmup   9: 1024 op, 4565.00 ns, 4.4580 ns/op
+
+OverheadActual   1: 1024 op, 4572.00 ns, 4.4648 ns/op
+OverheadActual   2: 1024 op, 4843.00 ns, 4.7295 ns/op
+OverheadActual   3: 1024 op, 4760.00 ns, 4.6484 ns/op
+OverheadActual   4: 1024 op, 4547.00 ns, 4.4404 ns/op
+OverheadActual   5: 1024 op, 4644.00 ns, 4.5352 ns/op
+OverheadActual   6: 1024 op, 4278.00 ns, 4.1777 ns/op
+OverheadActual   7: 1024 op, 5105.00 ns, 4.9854 ns/op
+OverheadActual   8: 1024 op, 4613.00 ns, 4.5049 ns/op
+OverheadActual   9: 1024 op, 4335.00 ns, 4.2334 ns/op
+OverheadActual  10: 1024 op, 4489.00 ns, 4.3838 ns/op
+OverheadActual  11: 1024 op, 13183.00 ns, 12.8740 ns/op
+OverheadActual  12: 1024 op, 4616.00 ns, 4.5078 ns/op
+OverheadActual  13: 1024 op, 4606.00 ns, 4.4980 ns/op
+OverheadActual  14: 1024 op, 4400.00 ns, 4.2969 ns/op
+OverheadActual  15: 1024 op, 4598.00 ns, 4.4902 ns/op
+
+WorkloadWarmup   1: 1024 op, 907909762.00 ns, 886.6306 us/op
+WorkloadWarmup   2: 1024 op, 881045212.00 ns, 860.3957 us/op
+WorkloadWarmup   3: 1024 op, 1028292709.00 ns, 1.0042 ms/op
+
+// BeforeActualRun
+WorkloadActual   1: 1024 op, 897455050.00 ns, 876.4209 us/op
+WorkloadActual   2: 1024 op, 767089370.00 ns, 749.1107 us/op
+WorkloadActual   3: 1024 op, 611866937.00 ns, 597.5263 us/op
+
+// AfterActualRun
+WorkloadResult   1: 1024 op, 897450444.00 ns, 876.4164 us/op
+WorkloadResult   2: 1024 op, 767084764.00 ns, 749.1062 us/op
+WorkloadResult   3: 1024 op, 611862331.00 ns, 597.5218 us/op
+// GC:  58 2 0 8013520896 1024
+// Threading:  0 0 1024
+
+// AfterAll
+// Benchmark Process 11928 has exited with code 0.
+
+Mean = 741.015 us, StdErr = 80.612 us (10.88%), N = 3, StdDev = 139.623 us
+Min = 597.522 us, Q1 = 673.314 us, Median = 749.106 us, Q3 = 812.761 us, Max = 876.416 us
+IQR = 139.447 us, LowerFence = 464.143 us, UpperFence = 1,021.932 us
+ConfidenceInterval = [-1,806.233 us; 3,288.263 us] (CI 99.9%), Margin = 2,547.248 us (343.75% of Mean)
+Skewness = -0.06, Kurtosis = 0.67, MValue = 2
+
+// ** Remained 2 (33.3 %) benchmark(s) to run. Estimated finish 2026-12-21 17:07 (0h 0m from now) **
+// **************************
+// Benchmark: JoinBenchmarks.Builder: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=1000]
+// *** Execute ***
+// Launch: 1 / 1
+// Execute: dotnet Bench-ShortRun-1.dll --anonymousPipes 121 122 --benchmarkName "JoinBenchmarks.Builder(Count: 1000)" --job ShortRun --benchmarkId 4 in /tmp/bdn/proj/bin/Release/net10.0/Bench-ShortRun-1/bin/Release/net10.0
+// BeforeAnythingElse
+
+// Benchmark Process Environment Information:
+// BenchmarkDotNet v0.15.2
+// Runtime=.NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI
+// GC=Concurrent Workstation
+// HardwareIntrinsics=AVX-512F+CD+BW+DQ+VL+VBMI,AES,BMI1,BMI2,FMA,LZCNT,PCLMUL,POPCNT,AvxVnni,SERIALIZE VectorSize=256
+// Job: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3)
+
+OverheadJitting  1: 1 op, 423169.00 ns, 423.1690 us/op
+WorkloadJitting  1: 1 op, 819484.00 ns, 819.4840 us/op
+
+OverheadJitting  2: 16 op, 571199.00 ns, 35.6999 us/op
+WorkloadJitting  2: 16 op, 2172695.00 ns, 135.7934 us/op
+
+WorkloadPilot    1: 16 op, 946699.00 ns, 59.1687 us/op
+WorkloadPilot    2: 32 op, 1884223.00 ns, 58.8820 us/op
+WorkloadPilot    3: 64 op, 1930225.00 ns, 30.1598 us/op
+WorkloadPilot    4: 128 op, 3747441.00 ns, 29.2769 us/op
+WorkloadPilot    5: 256 op, 7750517.00 ns, 30.2755 us/op
+WorkloadPilot    6: 512 op, 16355697.00 ns, 31.9447 us/op
+WorkloadPilot    7: 1024 op, 26940508.00 ns, 26.3091 us/op
+WorkloadPilot    8: 2048 op, 54689735.00 ns, 26.7040 us/op
+WorkloadPilot    9: 4096 op, 85018746.00 ns, 20.7565 us/op
+WorkloadPilot   10: 8192 op, 65719218.00 ns, 8.0224 us/op
+WorkloadPilot   11: 16384 op, 135981452.00 ns, 8.2996 us/op
+WorkloadPilot   12: 32768 op, 247298644.00 ns, 7.5470 us/op
+WorkloadPilot   13: 65536 op, 500993725.00 ns, 7.6446 us/op
+
+OverheadWarmup   1: 65536 op, 197963.00 ns, 3.0207 ns/op
+OverheadWarmup   2: 65536 op, 196851.00 ns, 3.0037 ns/op
+OverheadWarmup   3: 65536 op, 201887.00 ns, 3.0806 ns/op
+OverheadWarmup   4: 65536 op, 199268.00 ns, 3.0406 ns/op
+OverheadWarmup   5: 65536 op, 198110.00 ns, 3.0229 ns/op
+OverheadWarmup   6: 65536 op, 194551.00 ns, 2.9686 ns/op
+OverheadWarmup   7: 65536 op, 214773.00 ns, 3.2772 ns/op
+OverheadWarmup   8: 65536 op, 195942.00 ns, 2.9898 ns/op
+
+OverheadActual   1: 65536 op, 213458.00 ns, 3.2571 ns/op
+OverheadActual   2: 65536 op, 200268.00 ns, 3.0558 ns/op
+OverheadActual   3: 65536 op, 225880.00 ns, 3.4467 ns/op
+OverheadActual   4: 65536 op, 198154.00 ns, 3.0236 ns/op
+OverheadActual   5: 65536 op, 196782.00 ns, 3.0027 ns/op
+OverheadActual   6: 65536 op, 201730.00 ns, 3.0782 ns/op
+OverheadActual   7: 65536 op, 222483.00 ns, 3.3948 ns/op
+OverheadActual   8: 65536 op, 214753.00 ns, 3.2769 ns/op
+OverheadActual   9: 65536 op, 237550.00 ns, 3.6247 ns/op
+OverheadActual  10: 65536 op, 217082.00 ns, 3.3124 ns/op
+OverheadActual  11: 65536 op, 215089.00 ns, 3.2820 ns/op
+OverheadActual  12: 65536 op, 220337.00 ns, 3.3621 ns/op
+OverheadActual  13: 65536 op, 243200.00 ns, 3.7109 ns/op
+OverheadActual  14: 65536 op, 260591.00 ns, 3.9763 ns/op
+OverheadActual  15: 65536 op, 225958.00 ns, 3.4478 ns/op
+OverheadActual  16: 65536 op, 225175.00 ns, 3.4359 ns/op
+OverheadActual  17: 65536 op, 222913.00 ns, 3.4014 ns/op
+OverheadActual  18: 65536 op, 229808.00 ns, 3.5066 ns/op
+OverheadActual  19: 65536 op, 223270.00 ns, 3.4068 ns/op
+OverheadActual  20: 65536 op, 422521.00 ns, 6.4472 ns/op
+
+WorkloadWarmup   1: 65536 op, 517804723.00 ns, 7.9011 us/op
+WorkloadWarmup   2: 65536 op, 528355541.00 ns, 8.0621 us/op
+WorkloadWarmup   3: 65536 op, 523284745.00 ns, 7.9847 us/op
+
+// BeforeActualRun
+WorkloadActual   1: 65536 op, 480149175.00 ns, 7.3265 us/op
+WorkloadActual   2: 65536 op, 483209818.00 ns, 7.3732 us/op
+WorkloadActual   3: 65536 op, 458400850.00 ns, 6.9946 us/op
+
+// AfterActualRun
+WorkloadResult   1: 65536 op, 479926477.00 ns, 7.3231 us/op
+WorkloadResult   2: 65536 op, 482987120.00 ns, 7.3698 us/op
+WorkloadResult   3: 65536 op, 458178152.00 ns, 6.9912 us/op
+// GC:  15 0 0 2156920832 65536
+// Threading:  0 0 65536
+
+// AfterAll
+// Benchmark Process 11938 has exited with code 0.
+
+Mean = 7.228 us, StdErr = 0.119 us (1.65%), N = 3, StdDev = 0.206 us
+Min = 6.991 us, Q1 = 7.157 us, Median = 7.323 us, Q3 = 7.346 us, Max = 7.370 us
+IQR = 0.189 us, LowerFence = 6.873 us, UpperFence = 7.630 us
+ConfidenceInterval = [3.463 us; 10.994 us] (CI 99.9%), Margin = 3.766 us (52.10% of Mean)
+Skewness = -0.36, Kurtosis = 0.67, MValue = 2
+
+// ** Remained 1 (16.7 %) benchmark(s) to run. Estimated finish 2026-12-21 17:07 (0h 0m from now) **
+// **************************
+// Benchmark: JoinBenchmarks.Join: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=1000]
+// *** Execute ***
+// Launch: 1 / 1
+// Execute: dotnet Bench-ShortRun-1.dll --anonymousPipes 121 122 --benchmarkName "JoinBenchmarks.Join(Count: 1000)" --job ShortRun --benchmarkId 5 in /tmp/bdn/proj/bin/Release/net10.0/Bench-ShortRun-1/bin/Release/net10.0
+// BeforeAnythingElse
+
+// Benchmark Process Environment Information:
+// BenchmarkDotNet v0.15.2
+// Runtime=.NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI
+// GC=Concurrent Workstation
+// HardwareIntrinsics=AVX-512F+CD+BW+DQ+VL+VBMI,AES,BMI1,BMI2,FMA,LZCNT,PCLMUL,POPCNT,AvxVnni,SERIALIZE VectorSize=256
+// Job: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3)
+
+OverheadJitting  1: 1 op, 325726.00 ns, 325.7260 us/op
+WorkloadJitting  1: 1 op, 319023.00 ns, 319.0230 us/op
+
+OverheadJitting  2: 16 op, 632358.00 ns, 39.5224 us/op
+WorkloadJitting  2: 16 op, 791563.00 ns, 49.4727 us/op
+
+WorkloadPilot    1: 16 op, 192772.00 ns, 12.0483 us/op
+WorkloadPilot    2: 32 op, 465240.00 ns, 14.5388 us/op
+WorkloadPilot    3: 64 op, 991153.00 ns, 15.4868 us/op
+WorkloadPilot    4: 128 op, 1857609.00 ns, 14.5126 us/op
+WorkloadPilot    5: 256 op, 3904014.00 ns, 15.2501 us/op
+WorkloadPilot    6: 512 op, 7735980.00 ns, 15.1093 us/op
+WorkloadPilot    7: 1024 op, 12819977.00 ns, 12.5195 us/op
+WorkloadPilot    8: 2048 op, 24773317.00 ns, 12.0963 us/op
+WorkloadPilot    9: 4096 op, 51781429.00 ns, 12.6420 us/op
+WorkloadPilot   10: 8192 op, 68424401.00 ns, 8.3526 us/op
+WorkloadPilot   11: 16384 op, 120184808.00 ns, 7.3355 us/op
+WorkloadPilot   12: 32768 op, 239674648.00 ns, 7.3143 us/op
+WorkloadPilot   13: 65536 op, 488427063.00 ns, 7.4528 us/op
+WorkloadPilot   14: 131072 op, 1050402855.00 ns, 8.0139 us/op
+
+OverheadWarmup   1: 131072 op, 518196.00 ns, 3.9535 ns/op
+OverheadWarmup   2: 131072 op, 553726.00 ns, 4.2246 ns/op
+OverheadWarmup   3: 131072 op, 500733.00 ns, 3.8203 ns/op
+OverheadWarmup   4: 131072 op, 513418.00 ns, 3.9171 ns/op
+OverheadWarmup   5: 131072 op, 487971.00 ns, 3.7229 ns/op
+
+OverheadActual   1: 131072 op, 477028.00 ns, 3.6394 ns/op
+OverheadActual   2: 131072 op, 497412.00 ns, 3.7950 ns/op
+OverheadActual   3: 131072 op, 371193.00 ns, 2.8320 ns/op
+OverheadActual   4: 131072 op, 407664.00 ns, 3.1102 ns/op
+OverheadActual   5: 131072 op, 379314.00 ns, 2.8939 ns/op
+OverheadActual   6: 131072 op, 430647.00 ns, 3.2856 ns/op
+OverheadActual   7: 131072 op, 366095.00 ns, 2.7931 ns/op
+OverheadActual   8: 131072 op, 369127.00 ns, 2.8162 ns/op
+OverheadActual   9: 131072 op, 375433.00 ns, 2.8643 ns/op
+OverheadActual  10: 131072 op, 369308.00 ns, 2.8176 ns/op
+OverheadActual  11: 131072 op, 385211.00 ns, 2.9389 ns/op
+OverheadActual  12: 131072 op, 387849.00 ns, 2.9591 ns/op
+OverheadActual  13: 131072 op, 378624.00 ns, 2.8887 ns/op
+OverheadActual  14: 131072 op, 417279.00 ns, 3.1836 ns/op
+OverheadActual  15: 131072 op, 414127.00 ns, 3.1595 ns/op
+OverheadActual  16: 131072 op, 400108.00 ns, 3.0526 ns/op
+OverheadActual  17: 131072 op, 392203.00 ns, 2.9923 ns/op
+OverheadActual  18: 131072 op, 462405.00 ns, 3.5279 ns/op
+OverheadActual  19: 131072 op, 386700.00 ns, 2.9503 ns/op
+OverheadActual  20: 131072 op, 372439.00 ns, 2.8415 ns/op
+
+WorkloadWarmup   1: 131072 op, 1019469363.00 ns, 7.7779 us/op
+WorkloadWarmup   2: 131072 op, 972901998.00 ns, 7.4227 us/op
+WorkloadWarmup   3: 131072 op, 957812954.00 ns, 7.3075 us/op
+
+// BeforeActualRun
+WorkloadActual   1: 131072 op, 960530102.00 ns, 7.3283 us/op
+WorkloadActual   2: 131072 op, 1021331760.00 ns, 7.7921 us/op
+WorkloadActual   3: 131072 op, 972808873.00 ns, 7.4219 us/op
+
+// AfterActualRun
+WorkloadResult   1: 131072 op, 960142827.50 ns, 7.3253 us/op
+WorkloadResult   2: 131072 op, 1020944485.50 ns, 7.7892 us/op
+WorkloadResult   3: 131072 op, 972421598.50 ns, 7.4190 us/op
+// GC:  30 0 0 4142923776 131072
+// Threading:  0 0 131072
+
+// AfterAll
+// Benchmark Process 11948 has exited with code 0.
+
+Mean = 7.511 us, StdErr = 0.142 us (1.89%), N = 3, StdDev = 0.245 us
+Min = 7.325 us, Q1 = 7.372 us, Median = 7.419 us, Q3 = 7.604 us, Max = 7.789 us
+IQR = 0.232 us, LowerFence = 7.024 us, UpperFence = 7.952 us
+ConfidenceInterval = [3.036 us; 11.986 us] (CI 99.9%), Margin = 4.475 us (59.58% of Mean)
+Skewness = 0.32, Kurtosis = 0.67, MValue = 2
+
+// ** Remained 0 (0.0 %) benchmark(s) to run. Estimated finish 2026-12-21 17:07 (0h 0m from now) **
+// ***** BenchmarkRunner: Finish  *****
+
+// * Export *
+  BenchmarkDotNet.Artifacts/results/JoinBenchmarks-report.csv
+  BenchmarkDotNet.Artifacts/results/JoinBenchmarks-report-github.md
+  BenchmarkDotNet.Artifacts/results/JoinBenchmarks-report.html
+
+// * Detailed results *
+JoinBenchmarks.Concat: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=10]
+Runtime = .NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI; GC = Concurrent Workstation
+Mean = 181.838 ns, StdErr = 2.858 ns (1.57%), N = 3, StdDev = 4.951 ns
+Min = 178.641 ns, Q1 = 178.986 ns, Median = 179.331 ns, Q3 = 183.436 ns, Max = 187.540 ns
+IQR = 4.450 ns, LowerFence = 172.312 ns, UpperFence = 190.110 ns
+ConfidenceInterval = [91.516 ns; 272.159 ns] (CI 99.9%), Margin = 90.321 ns (49.67% of Mean)
+Skewness = 0.38, Kurtosis = 0.67, MValue = 2
+-------------------- Histogram --------------------
+[178.585 ns ; 187.596 ns) | @@@
+---------------------------------------------------
+
+JoinBenchmarks.Builder: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=10]
+Runtime = .NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI; GC = Concurrent Workstation
+Mean = 149.620 ns, StdErr = 0.589 ns (0.39%), N = 3, StdDev = 1.020 ns
+Min = 148.442 ns, Q1 = 149.320 ns, Median = 150.198 ns, Q3 = 150.209 ns, Max = 150.220 ns
+IQR = 0.889 ns, LowerFence = 147.986 ns, UpperFence = 151.543 ns
+ConfidenceInterval = [131.009 ns; 168.231 ns] (CI 99.9%), Margin = 18.611 ns (12.44% of Mean)
+Skewness = -0.38, Kurtosis = 0.67, MValue = 2
+-------------------- Histogram --------------------
+[148.403 ns ; 150.260 ns) | @@@
+---------------------------------------------------
+
+JoinBenchmarks.Join: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=10]
+Runtime = .NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI; GC = Concurrent Workstation
+Mean = 72.555 ns, StdErr = 3.189 ns (4.40%), N = 3, StdDev = 5.524 ns
+Min = 66.605 ns, Q1 = 70.072 ns, Median = 73.538 ns, Q3 = 75.530 ns, Max = 77.521 ns
+IQR = 5.458 ns, LowerFence = 61.885 ns, UpperFence = 83.716 ns
+ConfidenceInterval = [-28.221 ns; 173.330 ns] (CI 99.9%), Margin = 100.776 ns (138.90% of Mean)
+Skewness = -0.17, Kurtosis = 0.67, MValue = 2
+-------------------- Histogram --------------------
+[61.578 ns ; 70.502 ns) | @
+[70.502 ns ; 82.548 ns) | @@
+---------------------------------------------------
+
+JoinBenchmarks.Concat: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=1000]
+Runtime = .NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI; GC = Concurrent Workstation
+Mean = 741.015 us, StdErr = 80.612 us (10.88%), N = 3, StdDev = 139.623 us
+Min = 597.522 us, Q1 = 673.314 us, Median = 749.106 us, Q3 = 812.761 us, Max = 876.416 us
+IQR = 139.447 us, LowerFence = 464.143 us, UpperFence = 1,021.932 us
+ConfidenceInterval = [-1,806.233 us; 3,288.263 us] (CI 99.9%), Margin = 2,547.248 us (343.75% of Mean)
+Skewness = -0.06, Kurtosis = 0.67, MValue = 2
+-------------------- Histogram --------------------
+[470.460 us ; 685.699 us) | @
+[685.699 us ; 939.824 us) | @@
+---------------------------------------------------
+
+JoinBenchmarks.Builder: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=1000]
+Runtime = .NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI; GC = Concurrent Workstation
+Mean = 7.228 us, StdErr = 0.119 us (1.65%), N = 3, StdDev = 0.206 us
+Min = 6.991 us, Q1 = 7.157 us, Median = 7.323 us, Q3 = 7.346 us, Max = 7.370 us
+IQR = 0.189 us, LowerFence = 6.873 us, UpperFence = 7.630 us
+ConfidenceInterval = [3.463 us; 10.994 us] (CI 99.9%), Margin = 3.766 us (52.10% of Mean)
+Skewness = -0.36, Kurtosis = 0.67, MValue = 2
+-------------------- Histogram --------------------
+[6.803 us ; 7.159 us) | @
+[7.159 us ; 7.558 us) | @@
+---------------------------------------------------
+
+JoinBenchmarks.Join: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=1000]
+Runtime = .NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI; GC = Concurrent Workstation
+Mean = 7.511 us, StdErr = 0.142 us (1.89%), N = 3, StdDev = 0.245 us
+Min = 7.325 us, Q1 = 7.372 us, Median = 7.419 us, Q3 = 7.604 us, Max = 7.789 us
+IQR = 0.232 us, LowerFence = 7.024 us, UpperFence = 7.952 us
+ConfidenceInterval = [3.036 us; 11.986 us] (CI 99.9%), Margin = 4.475 us (59.58% of Mean)
+Skewness = 0.32, Kurtosis = 0.67, MValue = 2
+-------------------- Histogram --------------------
+[7.149 us ; 7.595 us) | @@
+[7.595 us ; 8.012 us) | @
+---------------------------------------------------
+
+// * Summary *
+
+BenchmarkDotNet v0.15.2, Linux Ubuntu 24.04.5 LTS (Noble Numbat)
+Intel Xeon Processor 2.10GHz, 1 CPU, 4 logical and 4 physical cores
+.NET SDK 10.0.116
+  [Host]   : .NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI
+  ShortRun : .NET 10.0.16 (10.0.1626.57010), X64 RyuJIT AVX-512F+CD+BW+DQ+VL+VBMI
+
+Job=ShortRun  IterationCount=3  LaunchCount=1  
+WarmupCount=3  
+
+| Method  | Count | Mean          | Error           | StdDev         | Ratio | RatioSD | Gen0    | Gen1   | Allocated | Alloc Ratio |
+|-------- |------ |--------------:|----------------:|---------------:|------:|--------:|--------:|-------:|----------:|------------:|
+| Concat  | 10    |     181.84 ns |        90.32 ns |       4.951 ns |  1.00 |    0.03 |  0.0067 |      - |     920 B |        1.00 |
+| Builder | 10    |     149.62 ns |        18.61 ns |       1.020 ns |  0.82 |    0.02 |  0.0036 |      - |     488 B |        0.53 |
+| Join    | 10    |      72.55 ns |       100.78 ns |       5.524 ns |  0.40 |    0.03 |  0.0020 |      - |     288 B |        0.31 |
+|         |       |               |                 |                |       |         |         |        |           |             |
+| Concat  | 1000  | 741,014.82 ns | 2,547,248.25 ns | 139,623.273 ns | 1.025 |    0.24 | 56.6406 | 1.9531 | 7825704 B |       1.000 |
+| Builder | 1000  |   7,228.05 ns |     3,765.54 ns |     206.402 ns | 0.010 |    0.00 |  0.2289 |      - |   32912 B |       0.004 |
+| Join    | 1000  |   7,511.16 ns |     4,475.04 ns |     245.292 ns | 0.010 |    0.00 |  0.2289 |      - |   31608 B |       0.004 |
+```
+
+`Ratio` compares each method with the baseline, and `Allocated` is per call. The `Error` column is wide here because `ShortRun` takes only three measurements; drop that attribute for numbers you'd publish. At 10 words the three are within a small factor of each other and it hardly matters which you use; at 1,000 words `+=` is far slower and allocates megabytes per call. The answer depends on the size, which is why benchmarks should use realistic inputs.
+
+### Profiling a running app
+
+```text
+dotnet tool install -g dotnet-counters
+dotnet tool install -g dotnet-trace
+
+dotnet-counters monitor -n MyApp                 # live CPU, GC, thread pool, exceptions
+dotnet-trace collect -n MyApp --duration 00:00:00:30   # 30 seconds of samples to MyApp_<date>.nettrace
+```
+
+Open the `.nettrace` in PerfView or Visual Studio, or convert it with `dotnet-trace convert --format Speedscope` and drop it on speedscope.app to get a flame graph. Look for the widest bars that belong to *your* code.
+
+## <span class="sec-tag">The project</span>Find and fix the slow part of a real program
+
+The program below imports 100,000 orders: it parses lines, drops duplicate order ids, validates each customer's email, and builds a summary. It's correct, and it's slow. Instead of guessing, it times each phase with a tiny section profiler, the poor man's flame graph, and only then fixes the phase that dominates.
+
+<Run title="5. Measure, fix, measure again" check="skip release">
+
+```csharp
+using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
+
+SlowImport(MakeInput(500), new Profiler());          // warm up both versions first, so the JIT
+FastImport(MakeInput(500), new Profiler());          // isn't part of what we measure
+
+var lines = MakeInput(100_000);
+
+Console.WriteLine("before:");
+var slow = new Profiler();
+Report(SlowImport(lines, slow)); slow.Print();
+
+Console.WriteLine("after fixing the hot phase:");
+var fast = new Profiler();
+Report(FastImport(lines, fast)); fast.Print();
+
+static void Report(string summary) => Console.WriteLine($"  result: {summary}");
+
+static string SlowImport(string[] lines, Profiler p)
+{
+    List<(int Id, string Email, decimal Total)> orders;
+    using (p.Section("parse"))
+        orders = lines.Select(Parse).ToList();
+
+    var unique = new List<(int Id, string Email, decimal Total)>();
+    using (p.Section("dedupe"))
+    {
+        var seenIds = new List<int>();
+        foreach (var o in orders)
+            if (!seenIds.Contains(o.Id)) { seenIds.Add(o.Id); unique.Add(o); }    // List.Contains: a scan every time
+    }
+
+    int valid = 0;
+    using (p.Section("validate"))
+        foreach (var o in unique)
+            if (Regex.IsMatch(o.Email, @"^[^@\s]+@[^@\s]+\.[a-z]+$")) valid++;
+
+    using (p.Section("summary"))
+        return $"{unique.Count} unique orders, {valid} valid emails, total {unique.Sum(o => o.Total):N2}";
+}
+
+static string FastImport(string[] lines, Profiler p)
+{
+    List<(int Id, string Email, decimal Total)> orders;
+    using (p.Section("parse"))
+        orders = lines.Select(Parse).ToList();
+
+    var unique = new List<(int Id, string Email, decimal Total)>();
+    using (p.Section("dedupe"))
+    {
+        var seenIds = new HashSet<int>();                                        // the one change
+        foreach (var o in orders)
+            if (seenIds.Add(o.Id)) unique.Add(o);
+    }
+
+    int valid = 0;
+    using (p.Section("validate"))
+        foreach (var o in unique)
+            if (Regex.IsMatch(o.Email, @"^[^@\s]+@[^@\s]+\.[a-z]+$")) valid++;
+
+    using (p.Section("summary"))
+        return $"{unique.Count} unique orders, {valid} valid emails, total {unique.Sum(o => o.Total):N2}";
+}
+
+static (int, string, decimal) Parse(string line)
+{
+    var parts = line.Split(',');
+    return (int.Parse(parts[0]), parts[1], decimal.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture));
+}
+
+static string[] MakeInput(int n)
+{
+    var rng = new Random(7);
+    return Enumerable.Range(0, n).Select(i =>
+    {
+        int id = rng.Next(n);                                                  // some ids repeat
+        string email = i % 50 == 0 ? $"broken{i}.example.com" : $"user{i}@example.com";
+        return $"{id},{email},{rng.Next(100, 10_000) / 100m}";
+    }).ToArray();
+}
+
+sealed class Profiler
+{
+    private readonly List<(string Name, TimeSpan Time)> sections = new();
+
+    public Scope Section(string name) => new(this, name, Stopwatch.GetTimestamp());
+
+    public void Print()
+    {
+        var total = sections.Aggregate(TimeSpan.Zero, (t, s) => t + s.Time);
+        foreach (var (name, time) in sections)
+        {
+            double share = time / total;
+            Console.WriteLine($"  {name,-9} {time.TotalMilliseconds,8:F1} ms  {new string('#', (int)Math.Round(share * 40)),-40} {share,4:P0}");
+        }
+        Console.WriteLine($"  {"total",-9} {total.TotalMilliseconds,8:F1} ms");
+    }
+
+    public readonly struct Scope(Profiler owner, string name, long start) : IDisposable
+    {
+        public void Dispose() => owner.sections.Add((name, Stopwatch.GetElapsedTime(start)));
+    }
+}
+```
+
+```text
+before:
+  result: 63121 unique orders, 61904 valid emails, total 3,174,597.30
+  parse         28.9 ms  ###                                       8 %
+  dedupe       307.0 ms  ##################################       86 %
+  validate      18.2 ms  ##                                        5 %
+  summary        2.6 ms                                            1 %
+  total        356.7 ms
+after fixing the hot phase:
+  result: 63121 unique orders, 61904 valid emails, total 3,174,597.30
+  parse         24.7 ms  ###############                          38 %
+  dedupe        18.6 ms  ###########                              28 %
+  validate      21.3 ms  #############                            33 %
+  summary        0.8 ms                                            1 %
+  total         65.5 ms
+```
+
+</Run>
+
+Before the fix, `dedupe` took 86% of the time. `List<int>.Contains` scans the whole list, and it runs once per order, so the work grows with the square of the input: with 100,000 orders that's billions of comparisons. Parsing and the regex, the parts that look expensive, were small. Swapping the list for a `HashSet<int>` (one hash lookup per order) took that phase from about 300 ms to under 20, and the whole import from about 357 ms to 66, with an identical result line. Now the three phases are roughly equal, so there's no single hot spot left: further work would buy far less, which is a good place to stop.
+
+That's the whole loop from the figure: measure, find the one phase that dominates, change only that, and measure again with the same input to prove it worked and that the result didn't change. A real profiler gives you the same bars without editing the code, and it would have pointed straight at `List<int>.Contains`.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why is timing the first call of a method misleading?", o:["Stopwatch is inaccurate","The first call includes JIT compilation and runs unoptimised Tier 0 code","The CPU is cold","It isn't misleading"], a:1, w:"Warm up first, then measure many calls."},
+{q:"Why report the median of many runs rather than one run or the mean?", o:["It's always smaller","One interrupted run can't drag it far, unlike a single reading or the mean","Benchmarks require it","The mean is not defined for times"], a:1, w:"Noise from other processes, GCs and interrupts mostly makes some runs slower; the median ignores a few of those."},
+{q:"In a flame graph, what does a bar's width show?", o:["How long one call takes","The share of samples in which that method was on the stack","How many times it was called","Its memory use"], a:1, w:"Wide bars near the top are the methods doing the work."},
+{q:"Which tool answers 'is my running server's GC busy right now?'", o:["BenchmarkDotNet","dotnet-counters","The C# compiler","ildasm"], a:1, w:"It shows GC counts, heap size and allocation rate live."},
+{q:"A micro-benchmark shows your new parser is 5× faster, but the app is no faster. What's the most likely reason?", o:["The benchmark is wrong","Parsing was a small part of the total time; the real hot spot is elsewhere","The JIT undid it","Release builds ignore it"], a:1, w:"Profile the whole app first to find what dominates."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Benchmark it yourself
+
+Use program 2's `Bench` method to compare three ways of checking whether a 1,000-element `int[]` contains a value: a `for` loop, `Array.IndexOf`, and LINQ's `Any(x => x == value)`. Predict the order first.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Three ways to search" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+int[] data = Enumerable.Range(0, 1_000).ToArray();
+int target = 999;                                     // worst case: the last element
+
+Bench("for loop",      () => { for (int i = 0; i < data.Length; i++) if (data[i] == target) return true; return false; });
+Bench("Array.IndexOf", () => Array.IndexOf(data, target) >= 0);
+Bench("LINQ Any",      () => data.Any(x => x == target));
+
+static void Bench(string name, Func<bool> work)
+{
+    for (int i = 0; i < 2_000; i++) work();
+    var times = new List<double>();
+    for (int r = 0; r < 51; r++)
+    {
+        long start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < 1_000; i++) work();
+        times.Add(Stopwatch.GetElapsedTime(start).TotalNanoseconds / 1_000);
+    }
+    times.Sort();
+    Console.WriteLine($"{name,-14} median {times[25],8:F0} ns");
+}
+```
+
+```text
+for loop       median      525 ns
+Array.IndexOf  median      123 ns
+LINQ Any       median      358 ns
+```
+
+</Run>
+
+`Array.IndexOf` uses vectorised (SIMD) code that compares several ints per instruction, and it wins clearly. The other two were close, and on the cloud machine that ran this they swapped places between runs: a hand-made harness can show a 4× difference reliably, but not a 30% one. For that, use BenchmarkDotNet, which runs in a separate process and tells you its margin of error.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Read a flame graph
+
+A trace of a slow web endpoint shows, from the bottom: `Main` (100%), the request pipeline (96%), `OrdersController.Get` (90%), and on top of that `Serialize` (12%) and `LoadCustomer` (74%), and on top of `LoadCustomer`, `SqlCommand.ExecuteReader` (71%). Where do you start?
+
+<details>
+<summary>Show the answer</summary>
+
+`LoadCustomer` takes three quarters of the time, and nearly all of that is waiting on the database. Start there: look for a query per order (the "N+1" pattern from Applied 6), a missing index, or a call that could be cached. Speeding up `Serialize` could save at most 12%, and the code inside `ExecuteReader` isn't yours to optimise, but how many times you call it is.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Spot the allocations
+
+This method runs once per request and the profiler says it allocates heavily. Find three allocations that don't need to happen.
+
+```csharp
+string Key(int userId, string[] tags)
+{
+    var list = tags.ToList();
+    list.Sort();
+    string key = "user:" + userId.ToString();
+    foreach (var t in list) key += ":" + t;
+    return key.ToLower();
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+1. `tags.ToList()` copies the array just to sort it; sort a copy only if the caller's array must stay unchanged, or use `Array.Sort` on a pooled array or a `stackalloc`'d span for small inputs.
+2. `key += ":" + t` creates two new strings per tag, and the whole key is copied each time. Use a `StringBuilder`, `string.Join`, or a `string.Create` with a span.
+3. `ToLower()` makes one more copy of the finished key; lower-case the tags once when they're stored, or use `ToLowerInvariant` while building.
+
+Measure before and after with program 3's `Measure` to see the bytes per call drop.
+
+</details>
+</div>
