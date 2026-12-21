@@ -78,7 +78,7 @@ A property with only a `get` can calculate its value: `public bool IsAlive => He
 `class Player(string name, int maxHealth)` puts constructor parameters on the class itself. The parameters are in scope everywhere in the class body, so you can use them to initialise properties: `public string Name { get; } = name;`. If a method uses a parameter directly, the compiler quietly stores it in a hidden field.
 
 <Callout kind="core">
-A property is really two methods. <code>public int Health { get; set; }</code> compiles to a private field plus methods named <code>get_Health</code> and <code>set_Health</code>, and <code>p.Health = 5</code> becomes a call to <code>set_Health(5)</code>. The JIT almost always inlines these tiny methods, so a simple property costs nothing compared with a field. Changing a field into a property later does break code compiled against the old version, though, which is why public members are properties from the start. Core 8 shows the generated members.
+A property is really two methods. <code>public int Health &#123; get; set; &#125;</code> compiles to a private field plus methods named <code>get_Health</code> and <code>set_Health</code>, and <code>p.Health = 5</code> becomes a call to <code>set_Health(5)</code>. The JIT almost always inlines these tiny methods, so a simple property costs nothing compared with a field. Changing a field into a property later does break code compiled against the old version, though, which is why public members are properties from the start. Core 8 shows the generated members.
 </Callout>
 
 ## <span class="sec-tag">The code</span>Properties at work

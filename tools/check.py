@@ -67,6 +67,10 @@ def check_file(path):
             print(f'--- {title} (exit {rc})\n{got}')
         elif got != want.rstrip():
             errs.append(f'{title}: output differs (exit {rc})\n--- shown\n{want.rstrip()}\n--- got\n{got}')
+    for block in re.findall(r'<Callout[^>]*>(.*?)</Callout>', src, re.S):
+        if re.search(r'[{}]', block): errs.append('a Callout contains { or }: write &#123; and &#125; instead')
+    for cap in re.findall(r'caption="([^"]*)"', src):
+        if re.search(r'[{}]', cap): errs.append('a Fig caption contains { or }')
     for name in re.findall(r'<Fig name="([^"]+)"', src):
         if not (FIGS / f'{name}.svg').exists(): errs.append(f'missing figure {name}')
     nq = 0
