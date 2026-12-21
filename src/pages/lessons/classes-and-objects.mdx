@@ -1,0 +1,587 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Classes and objects"
+track: o
+module: o1
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A class bundles data with the code that works on it, and an object is one instance of that class. This is how C# programs model the world: players, accounts, enemies, orders. You'll write fields and methods, constructors, use this and object initializers, and learn the most important fact about classes: two variables can point at the same object. The project is a bank account class with deposits, withdrawals and a history."
+next:
+  href: lessons/properties-and-encapsulation/
+  label: "Next: Properties and encapsulation"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Blueprint, objects, references
+
+<Fig name="o1-objects" wide caption="The <b>class</b> describes what every account has and can do. Each <code>new Account(...)</code> makes a separate <b>object</b> on the managed heap. Variables don't contain objects; they hold <b>references</b> to them, so two variables can refer to the same object." />
+
+Three ideas carry this lesson:
+
+1. **A class is a type you design.** It lists *fields* (the data each object carries) and *methods* (what objects can do). Once declared, `Account` is a type just like `int` or `string`: you can make variables, lists and parameters of it.
+2. **`new` creates an object and runs a constructor.** The constructor's job is to put the object into a valid starting state, so no `Account` ever exists without an owner.
+3. **Class variables hold references.** `var c = a;` doesn't copy the account; it makes a second name for the same one. Passing an object to a method passes the reference too, so the method can change the caller's object. This is the opposite of the copying you saw with `int` in Foundations 5.
+
+## <span class="sec-tag">The theory</span>Fields, methods and constructors
+
+### Declaring a class
+
+```csharp
+class Account
+{
+    // fields: data each object carries
+    public string Owner;
+    public decimal Balance;
+
+    // constructor: runs when you write new Account(...)
+    public Account(string owner, decimal opening)
+    {
+        Owner = owner;
+        Balance = opening;
+    }
+
+    // methods: what each object can do
+    public void Deposit(decimal amount)
+    {
+        Balance += amount;
+    }
+}
+```
+
+`public` means code outside the class can use that member. Without it, members are `private` by default, visible only inside the class. Types 2 shows why most fields *should* be private, and how properties give controlled access.
+
+### Making and using objects
+
+```csharp
+var mine = new Account("Ana", 100m);
+mine.Deposit(50m);
+Console.WriteLine(mine.Balance);   // 150
+```
+
+The dot reaches into one particular object: `mine.Balance` is Ana's balance, not anyone else's. Every object has its own copy of every field.
+
+### this
+
+Inside a method, `this` means "the object this method was called on". You rarely need to write it, but it settles name clashes (`this.owner = owner;`) and lets an object pass itself to other code (`bank.Register(this);`).
+
+### Constructors
+
+- A class can have several constructors with different parameters (overloading), and one can call another with `: this(...)`.
+- If you write no constructor, C# gives you an empty one with no parameters. If you write any constructor, that free one disappears.
+- Fields you don't set start at their default: 0, `false` or `null`.
+- A **primary constructor** puts the parameters right after the class name, `class Account(string owner, decimal opening)`, and they're usable throughout the class. It's a short form for simple classes; Types 2 covers it with properties.
+
+### Object initializers
+
+`new Point { X = 3, Y = 4 }` creates an object with its parameterless constructor, then sets the listed fields or properties. It reads well for objects with many optional settings.
+
+### null and references
+
+A class variable that points at nothing holds `null`. Calling a method on it throws `NullReferenceException`. When nothing refers to an object any more, the garbage collector reclaims its memory; you never delete objects yourself. Core 5 shows how it decides.
+
+<Callout kind="core">
+An object on the heap starts with a 16-byte header on 64-bit .NET: a sync block word and a pointer to its type's <em>method table</em>. Your fields follow. A method isn't copied into every object; there's one copy of each method's code, and calling <code>mine.Deposit(50m)</code> passes <code>mine</code> as a hidden first argument, which is exactly what <code>this</code> is. Core 3 shows the object layout and Core 7 the method table.
+</Callout>
+
+## <span class="sec-tag">The code</span>Objects at work
+
+<Run title="1. A first class">
+
+```csharp
+var ana = new Player("Ana", 100);
+var bo = new Player("Bo", 80);
+
+ana.TakeDamage(30);
+bo.TakeDamage(100);
+ana.Heal(10);
+
+ana.Describe();
+bo.Describe();
+Console.WriteLine($"Ana's health is {ana.Health}, Bo is alive: {bo.IsAlive()}");
+
+class Player
+{
+    public string Name;
+    public int Health;
+    public int MaxHealth;
+
+    public Player(string name, int maxHealth)
+    {
+        Name = name;
+        MaxHealth = maxHealth;
+        Health = maxHealth;
+    }
+
+    public void TakeDamage(int amount)
+    {
+        Health -= amount;
+        if (Health < 0) Health = 0;
+    }
+
+    public void Heal(int amount) => Health = Math.Min(MaxHealth, Health + amount);
+
+    public bool IsAlive() => Health > 0;
+
+    public void Describe() =>
+        Console.WriteLine($"{Name}: {Health}/{MaxHealth} {(IsAlive() ? "" : "(down)")}");
+}
+```
+
+```text
+Ana: 80/100 
+Bo: 0/80 (down)
+Ana's health is 80, Bo is alive: False
+```
+
+</Run>
+
+<Run title="2. Two variables, one object">
+
+```csharp
+var a = new Box { Value = 1 };
+var b = new Box { Value = 2 };
+var c = a;                          // c refers to the same object as a
+
+c.Value = 99;
+Console.WriteLine($"a {a.Value}, b {b.Value}, c {c.Value}");
+Console.WriteLine($"a and c same object? {ReferenceEquals(a, c)}");
+Console.WriteLine($"a and b same object? {ReferenceEquals(a, b)}");
+
+Bump(b);                            // the method gets a reference to b's object
+Console.WriteLine($"after Bump(b): {b.Value}");
+
+Replace(b);                         // reassigning the parameter doesn't affect b
+Console.WriteLine($"after Replace(b): {b.Value}");
+
+static void Bump(Box box) => box.Value += 10;
+static void Replace(Box box) { box = new Box { Value = -1 }; }
+
+class Box { public int Value; }
+```
+
+```text
+a 99, b 2, c 99
+a and c same object? True
+a and b same object? False
+after Bump(b): 12
+after Replace(b): 12
+```
+
+</Run>
+
+`Bump` changes the object the reference points at, so the caller sees it. `Replace` points its own parameter at a new object, which the caller never sees: the reference itself was copied in. That distinction is the whole of "passing a reference by value".
+
+<Run title="3. Constructors: several, chained, and the default">
+
+```csharp
+var a = new Rectangle(3, 4);
+var b = new Rectangle(5);           // a square
+var c = new Rectangle();            // 1 by 1
+Console.WriteLine($"{a.Describe()}\n{b.Describe()}\n{c.Describe()}");
+
+var d = new Rectangle(2, 3) { Label = "door" };
+Console.WriteLine(d.Describe());
+
+class Rectangle
+{
+    public double Width, Height;
+    public string Label = "box";            // field with a starting value
+
+    public Rectangle(double width, double height)
+    {
+        if (width <= 0 || height <= 0) throw new ArgumentException("Sizes must be positive");
+        Width = width;
+        Height = height;
+    }
+
+    public Rectangle(double side) : this(side, side) { }
+    public Rectangle() : this(1) { }
+
+    public double Area() => Width * Height;
+    public string Describe() => $"{Label} {Width} x {Height}, area {Area()}";
+}
+```
+
+```text
+box 3 x 4, area 12
+box 5 x 5, area 25
+box 1 x 1, area 1
+door 2 x 3, area 6
+```
+
+</Run>
+
+Chaining with `: this(...)` keeps the checking in one place: every constructor ends up in the two-parameter one, so no `Rectangle` can ever have a negative side.
+
+<Run title="4. this, and objects that know about each other">
+
+```csharp
+var team = new Team("Hawks");
+var ana = new Member("Ana");
+var bo = new Member("Bo");
+team.Add(ana);
+team.Add(bo);
+Console.WriteLine($"{ana.Name} plays for {ana.Team?.Name}");
+team.Roster();
+
+class Team(string name)
+{
+    public string Name = name;
+    private readonly List<Member> members = new();
+
+    public void Add(Member m)
+    {
+        members.Add(m);
+        m.Join(this);                // pass this team to the member
+    }
+
+    public void Roster() => Console.WriteLine($"{Name}: {string.Join(", ", members.Select(m => m.Name))}");
+}
+
+class Member(string name)
+{
+    public string Name = name;
+    public Team? Team;
+    public void Join(Team team) => this.Team = team;
+}
+```
+
+```text
+Ana plays for Hawks
+Hawks: Ana, Bo
+```
+
+</Run>
+
+`Team` and `Member` use primary constructors: the parameters `name` sit after the class name and initialise the fields. The `Team?` field starts as `null` until the member joins.
+
+<Run title="5. null references">
+
+```csharp
+Player? found = Find("Zed");
+Console.WriteLine(found is null ? "Zed isn't here" : found.Name);
+
+try
+{
+    Console.WriteLine(found!.Name);       // ! silences the warning, not the crash
+}
+catch (NullReferenceException)
+{
+    Console.WriteLine("NullReferenceException: there was no object to read from");
+}
+
+Console.WriteLine(found?.Name ?? "nobody");
+
+static Player? Find(string name) => name == "Ana" ? new Player { Name = "Ana" } : null;
+
+class Player { public string Name = ""; }
+```
+
+```text
+Zed isn't here
+NullReferenceException: there was no object to read from
+nobody
+```
+
+</Run>
+
+<Run title="6. A list of objects">
+
+```csharp
+var shelf = new List<Book>
+{
+    new("Dune", "Herbert", 412),
+    new("Emma", "Austen", 474),
+    new("Kindred", "Butler", 264),
+};
+shelf.Add(new Book("Beloved", "Morrison", 324));
+
+int pages = 0;
+Book longest = shelf[0];
+foreach (Book b in shelf)
+{
+    pages += b.Pages;
+    if (b.Pages > longest.Pages) longest = b;
+}
+Console.WriteLine($"{shelf.Count} books, {pages} pages, longest: {longest.Title}");
+
+shelf[2].Read(100);
+shelf[2].Read(500);
+foreach (Book b in shelf) Console.WriteLine(b.Status());
+
+class Book(string title, string author, int pages)
+{
+    public string Title = title, Author = author;
+    public int Pages = pages, PagesRead;
+
+    public void Read(int n) => PagesRead = Math.Min(Pages, PagesRead + n);
+    public string Status() => $"{Title,-8} by {Author,-9} {100 * PagesRead / Pages,3}% read";
+}
+```
+
+```text
+4 books, 1474 pages, longest: Emma
+Dune     by Herbert     0% read
+Emma     by Austen      0% read
+Kindred  by Butler    100% read
+Beloved  by Morrison    0% read
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A bank account with a history
+
+The account keeps its balance and a list of every transaction. It refuses invalid amounts and overdrafts, and the bank gives each new account a number from a shared counter.
+
+<Run title="7. Bank accounts">
+
+```csharp
+var ana = new BankAccount("Ana", 100m);
+var bo = new BankAccount("Bo");
+
+ana.Deposit(250m);
+ana.Withdraw(75.50m);
+Console.WriteLine(ana.TryWithdraw(1000m) ? "withdrew 1000" : "1000 refused: not enough money");
+ana.TransferTo(bo, 60m);
+bo.Withdraw(10m);
+
+ana.PrintStatement();
+bo.PrintStatement();
+
+try { ana.Deposit(-5m); }
+catch (ArgumentOutOfRangeException e) { Console.WriteLine($"Error: {e.Message.Split('.')[0]}"); }
+
+class BankAccount
+{
+    private static int nextNumber = 1001;            // shared by all accounts
+
+    public readonly int Number;
+    public readonly string Owner;
+    public decimal Balance { get; private set; }
+    private readonly List<string> history = new();
+
+    public BankAccount(string owner, decimal opening = 0m)
+    {
+        Number = nextNumber++;
+        Owner = owner;
+        if (opening > 0) Deposit(opening);
+    }
+
+    public void Deposit(decimal amount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(amount);
+        Balance += amount;
+        history.Add($"+{amount,8:F2}  balance {Balance,8:F2}");
+    }
+
+    public bool TryWithdraw(decimal amount)
+    {
+        if (amount <= 0 || amount > Balance) return false;
+        Balance -= amount;
+        history.Add($"-{amount,8:F2}  balance {Balance,8:F2}");
+        return true;
+    }
+
+    public void Withdraw(decimal amount)
+    {
+        if (!TryWithdraw(amount)) throw new InvalidOperationException("Insufficient funds");
+    }
+
+    public void TransferTo(BankAccount other, decimal amount)
+    {
+        Withdraw(amount);
+        other.Deposit(amount);
+        history.Add($"   (transfer to {other.Number})");
+    }
+
+    public void PrintStatement()
+    {
+        Console.WriteLine($"Account {Number}, {Owner}");
+        foreach (string line in history) Console.WriteLine($"  {line}");
+    }
+}
+```
+
+```text
+1000 refused: not enough money
+Account 1001, Ana
+  +  100.00  balance   100.00
+  +  250.00  balance   350.00
+  -   75.50  balance   274.50
+  -   60.00  balance   214.50
+     (transfer to 1002)
+Account 1002, Bo
+  +   60.00  balance    60.00
+  -   10.00  balance    50.00
+Error: amount ('-5') must be a non-negative and non-zero value
+```
+
+</Run>
+
+Three details from upcoming lessons appear here. `static int nextNumber` is one field shared by the whole class rather than one per object (Types 3). `readonly` fields can only be set in the constructor. And `Balance { get; private set; }` is a *property*: anyone can read the balance, but only the account's own methods can change it (Types 2). Advanced 14 writes a proper test suite for this class.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"var a = new Account(); var b = a; b.Balance = 50; What is a.Balance?", o:["0","50","It doesn't compile","null"], a:1, w:"Account is a class, so a and b refer to the same object. Changing it through b is visible through a."},
+{q:"What does a constructor do?", o:["Deletes the object","Runs when the object is created, to give it a valid starting state","Copies the object","Runs every time a method is called"], a:1, w:"new allocates the object and then runs the matching constructor."},
+{q:"You write class Point { public Point(int x, int y) { ... } }. Does new Point() compile?", o:["Yes, there's always a parameterless constructor","No: writing any constructor removes the free parameterless one","Yes, with x and y set to 0","Only in C# 14"], a:1, w:"C# only supplies the empty constructor when you write none yourself."},
+{q:"What happens when you call a method on a variable that holds null?", o:["Nothing","It returns null","NullReferenceException","The compiler always stops you"], a:2, w:"There's no object to call the method on. Nullable warnings help catch this at compile time (Types 9)."},
+{q:"Inside a method, what does this refer to?", o:["The class itself","The object the method was called on","The method","The previous object created"], a:1, w:"this is the current instance, passed to every instance method as a hidden argument."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A Counter class
+
+Write a `Counter` with a `Count` field, methods `Increment()`, `Decrement()` (never below zero) and `Reset()`, and a constructor that takes a starting value. Make two counters, use them independently, then show that a third variable assigned from the first one shares its count.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Counters">
+
+```csharp
+var clicks = new Counter(0);
+var lives = new Counter(3);
+for (int i = 0; i < 5; i++) clicks.Increment();
+lives.Decrement(); lives.Decrement(); lives.Decrement(); lives.Decrement();
+Console.WriteLine($"clicks {clicks.Count}, lives {lives.Count}");
+
+var same = clicks;
+same.Increment();
+Console.WriteLine($"clicks {clicks.Count} (changed through 'same')");
+clicks.Reset();
+Console.WriteLine($"same {same.Count} after reset");
+
+class Counter(int start)
+{
+    public int Count = start;
+    public void Increment() => Count++;
+    public void Decrement() { if (Count > 0) Count--; }
+    public void Reset() => Count = 0;
+}
+```
+
+```text
+clicks 5, lives 0
+clicks 6 (changed through 'same')
+same 0 after reset
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A linked list by hand
+
+A `Node` holds a value and a reference to the next node (or `null`). Build the chain 3 → 1 → 4 → 1 → 5, print it by following the references, then insert 9 after the first node and print again.
+
+<details>
+<summary>Show a solution</summary>
+
+Objects that refer to objects of their own type are how linked lists, trees and graphs are built.
+
+<Run title="Linked nodes">
+
+```csharp
+Node? head = null;
+foreach (int v in new[] { 5, 1, 4, 1, 3 }) head = new Node(v, head);   // build backwards
+Print(head);
+
+head!.Next = new Node(9, head.Next);      // insert after the first node
+Print(head);
+
+static void Print(Node? n)
+{
+    var parts = new List<string>();
+    for (; n != null; n = n.Next) parts.Add(n.Value.ToString());
+    Console.WriteLine(string.Join(" -> ", parts));
+}
+
+class Node(int value, Node? next)
+{
+    public int Value = value;
+    public Node? Next = next;
+}
+```
+
+```text
+3 -> 1 -> 4 -> 1 -> 5
+3 -> 9 -> 1 -> 4 -> 1 -> 5
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A shopping cart
+
+Write `Item` (name, price) and `Cart` with `Add(Item, int quantity)`, `Remove(string name)` and `Total()`. Adding an item that's already in the cart should increase its quantity rather than add a second line.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Cart">
+
+```csharp
+var cart = new Cart();
+var apple = new Item("Apple", 0.40m);
+cart.Add(apple, 3);
+cart.Add(new Item("Bread", 2.10m), 1);
+cart.Add(apple, 2);
+cart.Print();
+cart.Remove("Bread");
+cart.Print();
+
+class Item(string name, decimal price)
+{
+    public string Name = name;
+    public decimal Price = price;
+}
+
+class Cart
+{
+    private readonly List<(Item Item, int Qty)> lines = new();
+
+    public void Add(Item item, int qty)
+    {
+        int i = lines.FindIndex(l => l.Item.Name == item.Name);
+        if (i >= 0) lines[i] = (lines[i].Item, lines[i].Qty + qty);
+        else lines.Add((item, qty));
+    }
+
+    public void Remove(string name) => lines.RemoveAll(l => l.Item.Name == name);
+
+    public decimal Total() => lines.Sum(l => l.Item.Price * l.Qty);
+
+    public void Print()
+    {
+        foreach (var (item, qty) in lines) Console.WriteLine($"  {item.Name,-6} x{qty}  {item.Price * qty,6:F2}");
+        Console.WriteLine($"  total     {Total(),6:F2}");
+    }
+}
+```
+
+```text
+  Apple  x5    2.00
+  Bread  x1    2.10
+  total       4.10
+  Apple  x5    2.00
+  total       2.00
+```
+
+</Run>
+
+</details>
+</div>

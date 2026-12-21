@@ -1,0 +1,557 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Inheritance"
+track: o
+module: o4
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Inheritance lets one class build on another: a Circle is a Shape, so it gets everything a Shape has and adds its own details. You'll learn base classes and base(), protected members, virtual, override and sealed, abstract classes, and the three methods every object inherits: ToString, Equals and GetHashCode. You'll also learn when not to use inheritance. The project is a shape hierarchy that computes areas and draws itself."
+next:
+  href: lessons/interfaces-and-polymorphism/
+  label: "Next: Interfaces and polymorphism"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>An "is a" family tree
+
+<Fig name="o4-inheritance" wide caption="Each arrow reads &ldquo;is a&rdquo;: a <code>Circle</code> is a <code>Shape</code>, and a <code>Shape</code> is an <code>object</code>. A derived class inherits every member of its base and can <b>override</b> the virtual ones, so code that only knows about <code>Shape</code> still gets the right behaviour for each kind." />
+
+Three ideas carry this lesson:
+
+1. **A derived class can be used wherever its base is expected.** A method that takes a `Shape` accepts a `Circle`. A `List<Shape>` holds circles, rectangles and triangles together. This is *polymorphism*: one call, `shape.Area()`, many behaviours.
+2. **Only `virtual` and `abstract` members can be overridden.** The base class decides which parts derived classes may change. Everything else is fixed, which keeps the base class's promises intact.
+3. **Inheritance is a strong commitment; prefer composition when in doubt.** Use it for a genuine "is a" relationship with shared behaviour. If one class merely *uses* another, give it a field of that type instead. C# allows only one base class, so spend it wisely.
+
+## <span class="sec-tag">The theory</span>Base classes, overriding and abstract classes
+
+### Deriving a class
+
+```csharp
+class Animal
+{
+    public string Name { get; }
+    public Animal(string name) => Name = name;
+    public virtual string Speak() => "...";
+}
+
+class Dog : Animal
+{
+    public Dog(string name) : base(name) { }          // run Animal's constructor first
+    public override string Speak() => "Woof";
+}
+```
+
+`: Animal` makes `Dog` derive from `Animal`. A derived constructor must run a base constructor, chosen with `: base(...)`; the base part of the object is always built first.
+
+### protected
+
+`protected` members are visible inside the class and its derived classes, but not to outside code. Use it for helpers that derived classes need, without making them part of the public surface.
+
+### virtual, override, sealed and new
+
+- `virtual` in the base says "derived classes may replace this".
+- `override` in the derived class replaces it. A call through a base-typed variable still reaches the override, because the object's real type decides.
+- `base.Method()` inside an override calls the base version, to extend it rather than replace it.
+- `sealed override` stops further overriding; a `sealed class` can't be derived from at all.
+- `new` *hides* a base member instead of overriding it. A call through a base-typed variable then reaches the base version, which is almost never what you want; the compiler warns you when hiding happens by accident.
+
+### Abstract classes
+
+An `abstract class` can't be instantiated; it exists to be derived from. An `abstract` method has no body, and every non-abstract derived class *must* override it. Abstract classes can still have fields, constructors and ordinary methods, which is what separates them from interfaces (Types 5).
+
+### What every object inherits
+
+Every class derives from `object` (`System.Object`), so every object has:
+
+- `ToString()`: by default the type's full name. Override it to describe the object.
+- `Equals(object?)`: by default, "is it the same object?" Override it, together with `GetHashCode`, when two different objects should count as equal. Types 7 shows how records do this for you.
+- `GetHashCode()`: a number used by dictionaries and hash sets. Equal objects must return equal hash codes.
+- `GetType()`: the object's real type, at run time.
+
+### Type tests and casts
+
+`if (shape is Circle c)` tests the real type and gives you a typed variable in one step. `(Circle)shape` casts and throws `InvalidCastException` if the shape isn't a circle; `shape as Circle` gives `null` instead.
+
+<Callout kind="core">
+A virtual call can't be a plain jump to a fixed address, because the method depends on the object's real type. Each type has a <em>method table</em> with a slot for every virtual method; a derived class's table copies its base's slots and replaces the ones it overrides. Calling <code>shape.Area()</code> reads the object's method-table pointer, loads the slot for <code>Area</code>, and jumps there. That extra indirection is small, and the JIT can often remove it when it can prove the real type, for example for a <code>sealed</code> class. Core 7 measures it.
+</Callout>
+
+## <span class="sec-tag">The code</span>Inheritance at work
+
+<Run title="1. A base class, a derived class and base()">
+
+```csharp
+var rex = new Dog("Rex", "terrier");
+Console.WriteLine($"{rex.Name} the {rex.Breed} says {rex.Speak()}");
+Console.WriteLine(rex.Describe());
+
+Animal a = rex;                         // a Dog is an Animal
+Console.WriteLine($"through an Animal variable: {a.Speak()}");
+Console.WriteLine($"real type: {a.GetType().Name}");
+
+class Animal
+{
+    public string Name { get; }
+    public Animal(string name)
+    {
+        Name = name;
+        Console.WriteLine($"  Animal constructor for {name}");
+    }
+    public virtual string Speak() => "...";
+    public string Describe() => $"{Name} is a {GetType().Name.ToLower()}";
+}
+
+class Dog : Animal
+{
+    public string Breed { get; }
+    public Dog(string name, string breed) : base(name)
+    {
+        Breed = breed;
+        Console.WriteLine($"  Dog constructor for {name}");
+    }
+    public override string Speak() => "Woof";
+}
+```
+
+```text
+  Animal constructor for Rex
+  Dog constructor for Rex
+Rex the terrier says Woof
+Rex is a dog
+through an Animal variable: Woof
+real type: Dog
+```
+
+</Run>
+
+The `Animal` constructor ran before the `Dog` constructor: the base part is always built first. Calling `Speak()` through an `Animal` variable still reached `Dog`'s override.
+
+<Run title="2. Polymorphism: one list, many kinds">
+
+```csharp
+List<Animal> zoo = [new Dog("Rex"), new Cat("Tom"), new Cow("Daisy"), new Animal("Mystery")];
+foreach (Animal animal in zoo)
+    Console.WriteLine($"{animal.Name,-8} {animal.Speak()}");
+
+class Animal(string name)
+{
+    public string Name { get; } = name;
+    public virtual string Speak() => "...";
+}
+class Dog(string name) : Animal(name) { public override string Speak() => "Woof"; }
+class Cat(string name) : Animal(name) { public override string Speak() => "Meow"; }
+class Cow(string name) : Animal(name)
+{
+    public override string Speak() => base.Speak() + " Moo";   // extend the base version
+}
+```
+
+```text
+Rex      Woof
+Tom      Meow
+Daisy    ... Moo
+Mystery  ...
+```
+
+</Run>
+
+With primary constructors, `: Animal(name)` passes the derived class's parameter straight to the base constructor.
+
+<Run title="3. protected members and sealed">
+
+```csharp
+var gun = new Shotgun();
+gun.Fire(); gun.Fire(); gun.Fire();
+gun.Reload();
+gun.Fire();
+// gun.ammo = 99;     // error CS0122: 'Weapon.ammo' is inaccessible due to its protection level
+
+abstract class Weapon(int capacity)
+{
+    protected int ammo = capacity;                 // derived classes can use it
+    protected readonly int capacity = capacity;
+
+    public void Fire()
+    {
+        if (ammo == 0) { Console.WriteLine($"{GetType().Name}: click, empty"); return; }
+        ammo--;
+        Console.WriteLine($"{GetType().Name}: {Sound()} ({ammo} left)");
+    }
+
+    public virtual void Reload() => ammo = capacity;
+    protected abstract string Sound();
+}
+
+sealed class Shotgun() : Weapon(2)
+{
+    protected override string Sound() => "BOOM";
+    public override void Reload()
+    {
+        Console.WriteLine("Shotgun: loading shells one at a time");
+        base.Reload();
+    }
+}
+```
+
+```text
+Shotgun: BOOM (1 left)
+Shotgun: BOOM (0 left)
+Shotgun: click, empty
+Shotgun: loading shells one at a time
+Shotgun: BOOM (1 left)
+```
+
+</Run>
+
+<Run title="4. override versus new">
+
+```csharp
+Base b = new Derived();
+Derived d = (Derived)b;
+
+Console.WriteLine($"overridden, via Base:    {b.Overridden()}");
+Console.WriteLine($"overridden, via Derived: {d.Overridden()}");
+Console.WriteLine($"hidden, via Base:        {b.Hidden()}");
+Console.WriteLine($"hidden, via Derived:     {d.Hidden()}");
+
+class Base
+{
+    public virtual string Overridden() => "Base";
+    public string Hidden() => "Base";
+}
+
+class Derived : Base
+{
+    public override string Overridden() => "Derived";
+    public new string Hidden() => "Derived";      // hides, doesn't override
+}
+```
+
+```text
+overridden, via Base:    Derived
+overridden, via Derived: Derived
+hidden, via Base:        Base
+hidden, via Derived:     Derived
+```
+
+</Run>
+
+An override follows the object: both calls reach `Derived`. A hidden method follows the *variable's* type, so the same object answers differently depending on how you hold it. That inconsistency is why hiding is rare and the compiler warns about it unless you write `new`.
+
+<Run title="5. ToString, Equals and GetHashCode">
+
+```csharp
+var p1 = new Point(3, 4);
+var p2 = new Point(3, 4);
+var plain1 = new PlainPoint(3, 4);
+var plain2 = new PlainPoint(3, 4);
+
+Console.WriteLine(p1);
+Console.WriteLine(plain1);
+Console.WriteLine($"Point equal: {p1.Equals(p2)}, PlainPoint equal: {plain1.Equals(plain2)}");
+Console.WriteLine($"same hash: {p1.GetHashCode() == p2.GetHashCode()}");
+
+var set = new HashSet<Point> { p1, p2 };
+Console.WriteLine($"set of two equal points has {set.Count} item");
+
+class PlainPoint(int x, int y) { public int X = x, Y = y; }
+
+class Point(int x, int y)
+{
+    public int X { get; } = x;
+    public int Y { get; } = y;
+
+    public override string ToString() => $"({X}, {Y})";
+    public override bool Equals(object? obj) => obj is Point p && p.X == X && p.Y == Y;
+    public override int GetHashCode() => HashCode.Combine(X, Y);
+}
+```
+
+```text
+(3, 4)
+PlainPoint
+Point equal: True, PlainPoint equal: False
+same hash: True
+set of two equal points has 1 item
+```
+
+</Run>
+
+`PlainPoint` prints its type name and compares by identity, the defaults from `object`. `Point` overrides all three, so equal points print nicely, compare equal and collapse to one entry in a `HashSet`. Forgetting `GetHashCode` would break that last line: the set looks up by hash code first.
+
+<Run title="6. Testing and casting types">
+
+```csharp
+List<object> things = [new Dog("Rex"), new Cat("Tom"), "not an animal", 42];
+
+foreach (object thing in things)
+{
+    if (thing is Dog dog) Console.WriteLine($"{dog.Name}: a dog, fetches {dog.Fetch()}");
+    else if (thing is Animal animal) Console.WriteLine($"{animal.Name}: some other animal");
+    else Console.WriteLine($"{thing}: a {thing.GetType().Name}");
+}
+
+object maybe = new Cat("Tom");
+Dog? asDog = maybe as Dog;
+Console.WriteLine($"as Dog: {(asDog is null ? "null" : asDog.Name)}");
+try { Dog forced = (Dog)maybe; }
+catch (InvalidCastException) { Console.WriteLine("(Dog) cast: InvalidCastException"); }
+
+class Animal(string name) { public string Name { get; } = name; }
+class Dog(string name) : Animal(name) { public string Fetch() => "the stick"; }
+class Cat(string name) : Animal(name) { }
+```
+
+```text
+Rex: a dog, fetches the stick
+Tom: some other animal
+not an animal: a String
+42: a Int32
+as Dog: null
+(Dog) cast: InvalidCastException
+```
+
+</Run>
+
+The order of the `is` tests matters: test the most specific type first, or the `Animal` branch would catch the dog too.
+
+## <span class="sec-tag">The project</span>Shapes that measure and draw themselves
+
+An abstract `Shape` defines what every shape can do. Each derived class supplies its own area and its own test for whether a point is inside it, and the base class uses that test to draw any shape as text.
+
+<Run title="7. The shape hierarchy">
+
+```csharp
+List<Shape> shapes =
+[
+    new Circle(4),
+    new Rectangle(9, 5),
+    new Triangle(9, 6),
+];
+
+foreach (Shape s in shapes)
+{
+    Console.WriteLine($"{s.Name}: area {s.Area():F1}, perimeter {s.Perimeter():F1}");
+    s.Draw();
+}
+Console.WriteLine($"total area {shapes.Sum(s => s.Area()):F1}");
+Shape biggest = shapes.MaxBy(s => s.Area())!;
+Console.WriteLine($"biggest: {biggest.Name}");
+
+abstract class Shape
+{
+    public string Name => GetType().Name;
+    public abstract double Area();
+    public abstract double Perimeter();
+    protected abstract bool Contains(double x, double y);   // x, y measured from the shape's corner
+    protected abstract (int W, int H) Size { get; }
+
+    public void Draw()
+    {
+        for (int row = 0; row < Size.H; row++)
+        {
+            var line = new char[Size.W * 2];
+            for (int col = 0; col < Size.W * 2; col++)
+                line[col] = Contains(col / 2.0 + 0.25, row + 0.5) ? '#' : ' ';
+            Console.WriteLine("  " + new string(line).TrimEnd());
+        }
+    }
+}
+
+class Circle(double r) : Shape
+{
+    public override double Area() => Math.PI * r * r;
+    public override double Perimeter() => 2 * Math.PI * r;
+    protected override (int W, int H) Size => ((int)(2 * r), (int)(2 * r));
+    protected override bool Contains(double x, double y) => (x - r) * (x - r) + (y - r) * (y - r) <= r * r;
+}
+
+class Rectangle(double w, double h) : Shape
+{
+    public override double Area() => w * h;
+    public override double Perimeter() => 2 * (w + h);
+    protected override (int W, int H) Size => ((int)w, (int)h);
+    protected override bool Contains(double x, double y) => x <= w && y <= h;
+}
+
+class Triangle(double b, double h) : Shape
+{
+    public override double Area() => b * h / 2;
+    public override double Perimeter() => b + 2 * Math.Sqrt(b * b / 4 + h * h);
+    protected override (int W, int H) Size => ((int)b, (int)h);
+    protected override bool Contains(double x, double y) => Math.Abs(x - b / 2) <= b / 2 * y / h;
+}
+```
+
+```text
+Circle: area 50.3, perimeter 25.1
+      ########
+    ############
+   ##############
+  ################
+  ################
+   ##############
+    ############
+      ########
+Rectangle: area 45.0, perimeter 28.0
+  ##################
+  ##################
+  ##################
+  ##################
+  ##################
+Triangle: area 27.0, perimeter 24.0
+          ##
+         ####
+       ########
+      ##########
+    ##############
+   ################
+total area 122.3
+biggest: Circle
+```
+
+</Run>
+
+`Draw` is written once, in the base class, and works for every shape because it only calls the abstract `Contains` and `Size`. Adding a new shape means writing one small class; nothing else changes. This pattern, where a base method calls abstract steps that derived classes fill in, is called the *template method*.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Animal a = new Dog(); a.Speak(); where Speak is virtual and Dog overrides it. Which version runs?", o:["Animal's","Dog's","Both","It doesn't compile"], a:1, w:"A virtual call uses the object's real type, not the variable's type."},
+{q:"What does an abstract method require?", o:["Nothing","Every non-abstract derived class must override it","It must be static","It must be private"], a:1, w:"An abstract method has no body, so concrete derived classes must provide one."},
+{q:"In a derived class's constructor, what does : base(name) do?", o:["Calls a static method","Runs the base class's constructor with name, before the derived constructor's body","Copies the base object","Nothing"], a:1, w:"The base part of an object is built first, using the constructor you choose with base(...)."},
+{q:"You override Equals on a class but not GetHashCode. What breaks?", o:["Nothing","ToString","HashSet and Dictionary may treat equal objects as different","The constructor"], a:2, w:"Hash-based collections compare hash codes first. Equal objects must have equal hash codes."},
+{q:"How many base classes can a C# class have?", o:["Any number","Exactly one (object, if you don't name one)","Two","None"], a:1, w:"C# has single inheritance for classes. A class can implement many interfaces, though (Types 5)."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Employees and pay
+
+Write an abstract `Employee` with `Name` and an abstract `MonthlyPay()`. Derive `Salaried` (yearly salary / 12) and `Hourly` (rate × hours, with time and a half over 160 hours). Print a payroll for three people and the total.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Payroll">
+
+```csharp
+List<Employee> staff = [new Salaried("Ana", 60_000m), new Hourly("Bo", 20m, 150), new Hourly("Cy", 18m, 180)];
+foreach (var e in staff) Console.WriteLine($"{e.Name,-4} {e.GetType().Name,-9} {e.MonthlyPay(),9:F2}");
+Console.WriteLine($"total          {staff.Sum(e => e.MonthlyPay()),9:F2}");
+
+abstract class Employee(string name)
+{
+    public string Name { get; } = name;
+    public abstract decimal MonthlyPay();
+}
+class Salaried(string name, decimal yearly) : Employee(name)
+{
+    public override decimal MonthlyPay() => Math.Round(yearly / 12, 2);
+}
+class Hourly(string name, decimal rate, int hours) : Employee(name)
+{
+    public override decimal MonthlyPay() =>
+        hours <= 160 ? rate * hours : rate * 160 + rate * 1.5m * (hours - 160);
+}
+```
+
+```text
+Ana  Salaried    5000.00
+Bo   Hourly      3000.00
+Cy   Hourly      3420.00
+total           11420.00
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Logging without changing a class
+
+Given a `FileSaver` class with a virtual `Save(string text)`, write a derived `TimedSaver` that prints "saving N chars" before calling the base method and "saved" after. Show that code that only knows about `FileSaver` gets the new behaviour.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Extending with base">
+
+```csharp
+FileSaver saver = new TimedSaver();
+Use(saver);
+
+static void Use(FileSaver s) => s.Save("hello world");
+
+class FileSaver
+{
+    public virtual void Save(string text) => Console.WriteLine($"  (writing {text})");
+}
+class TimedSaver : FileSaver
+{
+    public override void Save(string text)
+    {
+        Console.WriteLine($"saving {text.Length} chars");
+        base.Save(text);
+        Console.WriteLine("saved");
+    }
+}
+```
+
+```text
+saving 11 chars
+  (writing hello world)
+saved
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Inheritance or composition?
+
+A `Car` needs an engine. One design is `class Car : Engine`; another is `class Car { Engine engine; }`. Which is right, and why? Then write the composition version where a car can swap a `PetrolEngine` for an `ElectricEngine` at run time.
+
+<details>
+<summary>Show a solution</summary>
+
+A car *has* an engine; it *isn't* one. With inheritance a car would expose every engine method as its own and could never change engines. With composition the engine is a replaceable part.
+
+<Run title="Composition">
+
+```csharp
+var car = new Car(new PetrolEngine());
+car.Drive();
+car.Swap(new ElectricEngine());
+car.Drive();
+
+abstract class Engine { public abstract string Start(); }
+class PetrolEngine : Engine { public override string Start() => "vroom"; }
+class ElectricEngine : Engine { public override string Start() => "hum"; }
+
+class Car(Engine engine)
+{
+    private Engine engine = engine;
+    public void Swap(Engine newEngine) => engine = newEngine;
+    public void Drive() => Console.WriteLine($"The car goes {engine.Start()}");
+}
+```
+
+```text
+The car goes vroom
+The car goes hum
+```
+
+</Run>
+
+</details>
+</div>

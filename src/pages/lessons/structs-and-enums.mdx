@@ -1,0 +1,499 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Structs, enums and value types"
+track: o
+module: o6
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Not every type should be a class. A struct is a value type: it's copied whole when assigned and stored inline, which makes small types like points, colours and vectors cheap and safe. An enum gives names to a fixed set of numbers. You'll learn struct and readonly struct, enum and [Flags], default values, and when a struct beats a class and when it hurts. The project is a Vector2 type like the one in Unity."
+next:
+  href: lessons/linq/
+  label: "Next: LINQ"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Values inline, objects by reference
+
+<Fig name="o6-structs" wide caption="An array of structs holds the values themselves, side by side in one block. An array of class objects holds references to objects scattered around the heap. An <b>enum</b> is a set of named integer constants; with <code>[Flags]</code>, its values can be combined." />
+
+Three ideas carry this lesson:
+
+1. **Assigning a struct copies all of it.** `var b = a;` gives `b` its own copy, so changing `b` never affects `a`. That's the same behaviour you've had with `int` all along; `int` *is* a struct.
+2. **Structs are for small values that act like numbers.** A point, a colour, a money amount, a time span. If the type is small (roughly 16 bytes or less), represents one value, and doesn't need inheritance, a `readonly struct` or `record struct` is a good fit. Otherwise use a class.
+3. **Enums replace magic numbers.** `if (state == 2)` says nothing; `if (state == GameState.Paused)` says everything, and the compiler checks the spelling.
+
+## <span class="sec-tag">The theory</span>Structs, readonly structs and enums
+
+### Declaring a struct
+
+```csharp
+struct Point
+{
+    public double X, Y;
+    public Point(double x, double y) { X = x; Y = y; }
+    public double Length => Math.Sqrt(X * X + Y * Y);
+}
+```
+
+A struct can have fields, properties, methods, constructors and can implement interfaces. It can't inherit from another struct or class (every struct derives from `System.ValueType`), and nothing can inherit from it.
+
+### Default values
+
+Every struct has a default value with all fields zeroed: `default(Point)` is (0, 0), and so is every element of a new `Point[]`. You can't stop that from existing, so design structs whose all-zero value makes sense. Since C# 10 you can write a parameterless constructor, but `default` and new arrays still skip it.
+
+### readonly struct
+
+`readonly struct Point` makes every field read-only. Instances can't change after construction, so there's no difference between "the copy" and "the original" that could surprise anyone, and the compiler can skip defensive copies. Prefer `readonly struct` for value types. `with` expressions and `record struct` (Types 7) make "change one field" easy by creating a new value.
+
+### Why mutable structs surprise people
+
+Because structs are copied, changing a *copy* does nothing to the original. `list[0].X = 5` doesn't compile for a `List<Point>`, because the indexer returns a copy; and calling a method that changes a struct through a `readonly` field silently changes a copy. Making structs `readonly` avoids the whole category.
+
+### Enums
+
+```csharp
+enum GameState { Menu, Playing, Paused, GameOver }      // 0, 1, 2, 3
+enum HttpStatus { Ok = 200, NotFound = 404 }             // choose the values
+```
+
+An enum is an `int` underneath (you can pick another integer type: `enum Small : byte`). `ToString()` gives the name, `Enum.Parse<GameState>("Paused")` goes the other way, and `Enum.GetValues<GameState>()` lists them. Casting any `int` to an enum compiles, even if no name has that value, so validate with `Enum.IsDefined` when the number comes from outside.
+
+### [Flags]
+
+When options combine, give each one its own bit and mark the enum `[Flags]`: `Read = 1, Write = 2, Execute = 4`. Then `Read | Write` means both, `HasFlag` tests one, and `ToString()` prints `Read, Write`.
+
+### Choosing struct or class
+
+| Choose a struct when... | Choose a class when... |
+|---|---|
+| it represents a single small value | it has identity: two with the same data are still different things |
+| copying it is cheap (about 16 bytes or less) | it's large or grows |
+| it doesn't need inheritance | it's part of a hierarchy |
+| you'll have many of them, for example in arrays | it's shared and changed from several places |
+
+<Callout kind="core">
+A struct local lives in the method's stack frame or a CPU register; a struct field lives inside its containing object; a struct array is one contiguous block. No separate heap allocation means no garbage collection work, which is why Unity's <code>Vector3</code>, <code>Quaternion</code> and <code>Color</code> are structs. The catch is <em>boxing</em>: treat a struct as an <code>object</code> or a non-generic interface and the runtime copies it into a new heap object. Core 3 shows boxing in IL and how to avoid it.
+</Callout>
+
+## <span class="sec-tag">The code</span>Value types at work
+
+<Run title="1. Copy semantics: struct versus class">
+
+```csharp
+var s1 = new PointS(1, 2);
+var s2 = s1;            // copies the values
+s2.X = 99;
+Console.WriteLine($"struct: s1.X = {s1.X}, s2.X = {s2.X}");
+
+var c1 = new PointC(1, 2);
+var c2 = c1;            // copies the reference
+c2.X = 99;
+Console.WriteLine($"class:  c1.X = {c1.X}, c2.X = {c2.X}");
+
+Nudge(s1);
+Console.WriteLine($"after Nudge(s1): {s1.X}");
+NudgeRef(ref s1);
+Console.WriteLine($"after NudgeRef(ref s1): {s1.X}");
+
+static void Nudge(PointS p) => p.X += 10;            // changes a copy
+static void NudgeRef(ref PointS p) => p.X += 10;     // changes the original
+
+struct PointS(double x, double y) { public double X = x, Y = y; }
+class PointC(double x, double y) { public double X = x, Y = y; }
+```
+
+```text
+struct: s1.X = 1, s2.X = 99
+class:  c1.X = 99, c2.X = 99
+after Nudge(s1): 1
+after NudgeRef(ref s1): 11
+```
+
+</Run>
+
+<Run title="2. Default values and arrays of structs">
+
+```csharp
+PointS p = default;
+Console.WriteLine($"default struct: ({p.X}, {p.Y})");
+
+var grid = new PointS[3];                 // three (0, 0) points, no constructor runs
+grid[1].X = 5;                            // array elements are real storage: this works
+Console.WriteLine(string.Join(" ", grid.Select(g => $"({g.X},{g.Y})")));
+
+var list = new List<PointS> { new(1, 1) };
+// list[0].X = 5;                         // error CS1612: the indexer returns a copy
+var first = list[0];
+first.X = 5;
+list[0] = first;                          // read, change, write back
+Console.WriteLine($"list[0].X = {list[0].X}");
+
+PointC[] refs = new PointC[3];
+Console.WriteLine($"class array starts with nulls: {refs[0] is null}");
+
+struct PointS(double x, double y) { public double X = x, Y = y; }
+class PointC { }
+```
+
+```text
+default struct: (0, 0)
+(0,0) (5,0) (0,0)
+list[0].X = 5
+class array starts with nulls: True
+```
+
+</Run>
+
+<Run title="3. readonly struct and with">
+
+```csharp
+var c = new Color(255, 128, 0);
+var dimmer = c.Scale(0.5);
+var noRed = c with { R = 0 };
+Console.WriteLine($"{c}  {dimmer}  {noRed}");
+Console.WriteLine($"equal values are equal: {new Color(1, 2, 3).Equals(new Color(1, 2, 3))}");
+// c.R = 10;                                  // error CS8332: readonly
+
+readonly record struct Color(byte R, byte G, byte B)
+{
+    public Color Scale(double f) => new((byte)(R * f), (byte)(G * f), (byte)(B * f));
+    public override string ToString() => $"#{R:X2}{G:X2}{B:X2}";
+}
+```
+
+```text
+#FF8000  #7F4000  #008000
+equal values are equal: True
+```
+
+</Run>
+
+A `readonly record struct` gives you a constructor, read-only properties, value equality, `with` and a sensible `ToString` (overridden here to show hex). Types 7 covers records in full.
+
+<Run title="4. Enums: names for numbers">
+
+```csharp
+GameState state = GameState.Menu;
+Console.WriteLine($"{state} = {(int)state}");
+state = GameState.Paused;
+Console.WriteLine(state switch
+{
+    GameState.Menu => "showing the menu",
+    GameState.Playing => "in game",
+    GameState.Paused => "paused: press P",
+    GameState.GameOver => "game over",
+    _ => "unknown state",
+});
+
+foreach (GameState s in Enum.GetValues<GameState>()) Console.Write($"{s} ");
+Console.WriteLine();
+
+GameState parsed = Enum.Parse<GameState>("GameOver");
+Console.WriteLine($"parsed: {parsed}, try 'Dancing': {Enum.TryParse<GameState>("Dancing", out _)}");
+
+GameState weird = (GameState)42;                 // compiles!
+Console.WriteLine($"(GameState)42 = {weird}, defined? {Enum.IsDefined(weird)}");
+
+Console.WriteLine($"{HttpStatus.NotFound} is {(int)HttpStatus.NotFound}");
+
+enum GameState { Menu, Playing, Paused, GameOver }
+enum HttpStatus { Ok = 200, NotFound = 404, ServerError = 500 }
+```
+
+```text
+Menu = 0
+paused: press P
+Menu Playing Paused GameOver 
+parsed: GameOver, try 'Dancing': False
+(GameState)42 = 42, defined? False
+NotFound is 404
+```
+
+</Run>
+
+The `_` arm in the switch isn't decoration: because any `int` can be cast to an enum, the compiler insists on handling values without a name.
+
+<Run title="5. [Flags] enums">
+
+```csharp
+Permission mine = Permission.Read | Permission.Write;
+Console.WriteLine($"{mine} = {(int)mine}");
+Console.WriteLine($"can write? {mine.HasFlag(Permission.Write)}, can run? {(mine & Permission.Execute) != 0}");
+
+mine |= Permission.Execute;
+mine &= ~Permission.Write;
+Console.WriteLine($"now: {mine}");
+Console.WriteLine($"all: {Permission.All}, none: {Permission.None}");
+
+foreach (Permission p in new[] { Permission.Read, Permission.Write, Permission.Execute })
+    Console.Write($"{p}:{(Permission.All.HasFlag(p) ? "yes" : "no")} ");
+Console.WriteLine();
+
+[Flags]
+enum Permission
+{
+    None = 0,
+    Read = 1,
+    Write = 2,
+    Execute = 4,
+    All = Read | Write | Execute,
+}
+```
+
+```text
+Read, Write = 3
+can write? True, can run? False
+now: Read, Execute
+all: All, none: None
+Read:yes Write:yes Execute:yes
+```
+
+</Run>
+
+<Run title="6. Struct size and memory" check="nowarn">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+Console.WriteLine($"Small: {Unsafe.SizeOf<Small>()} bytes, Big: {Unsafe.SizeOf<Big>()} bytes, a reference: {IntPtr.Size} bytes");
+
+long before = GC.GetAllocatedBytesForCurrentThread();
+var smalls = new Small[1_000_000];
+long afterSmall = GC.GetAllocatedBytesForCurrentThread();
+var bigs = new Big[1_000_000];
+long afterBig = GC.GetAllocatedBytesForCurrentThread();
+var objects = new SmallClass[1_000_000];
+for (int i = 0; i < objects.Length; i++) objects[i] = new SmallClass();
+long afterObjects = GC.GetAllocatedBytesForCurrentThread();
+
+Console.WriteLine($"a million Small structs: {(afterSmall - before) / 1_000_000.0:F0} MB, in one allocation");
+Console.WriteLine($"a million Big structs:   {(afterBig - afterSmall) / 1_000_000.0:F0} MB, in one allocation");
+Console.WriteLine($"a million small objects: {(afterObjects - afterBig) / 1_000_000.0:F0} MB, in a million and one allocations");
+GC.KeepAlive(smalls); GC.KeepAlive(bigs);
+
+struct Small { public int A, B; }
+struct Big { public long A, B, C, D, E, F, G, H; }
+class SmallClass { public int A, B; }
+```
+
+```text
+Small: 8 bytes, Big: 64 bytes, a reference: 8 bytes
+a million Small structs: 8 MB, in one allocation
+a million Big structs:   64 MB, in one allocation
+a million small objects: 32 MB, in a million and one allocations
+```
+
+</Run>
+
+The array of 8-byte structs takes 8 MB in a single block. The same data as objects takes four times as much: each object is 24 bytes (a 16-byte header plus its 8 bytes of fields), the array adds an 8-byte reference to each one, and that's a million separate allocations for the garbage collector to track. Big structs cost what they weigh, and every assignment, parameter and `foreach` copies all 64 bytes. That's why structs should be small, and why big ones are passed with `ref` or `in` (Foundations 5).
+
+## <span class="sec-tag">The project</span>A Vector2 like Unity's
+
+Games use 2D and 3D vectors constantly: positions, velocities, directions. They're small, numeric and created in huge numbers every frame, so Unity makes them structs. This `Vector2` has the operations games need, using operator overloading, which Types 11 covers in depth.
+
+<Run title="7. Vector2">
+
+```csharp
+var position = new Vector2(0, 0);
+var target = new Vector2(6, 8);
+var velocity = Vector2.Zero;
+const float speed = 2.5f, dt = 1f;
+
+Console.WriteLine($"distance to target {Vector2.Distance(position, target)}");
+for (int frame = 1; frame <= 5 && position != target; frame++)
+{
+    Vector2 toTarget = target - position;
+    velocity = toTarget.Magnitude <= speed * dt ? toTarget : toTarget.Normalized * speed;
+    position += velocity * dt;
+    Console.WriteLine($"frame {frame}: at {position}, moving {velocity}");
+}
+Console.WriteLine($"arrived: {position == target}");
+Console.WriteLine($"dot(right, up) = {Vector2.Dot(Vector2.Right, Vector2.Up)}, lerp halfway = {Vector2.Lerp(position, Vector2.Zero, 0.5f)}");
+
+readonly struct Vector2(float x, float y) : IEquatable<Vector2>
+{
+    public float X { get; } = x;
+    public float Y { get; } = y;
+
+    public static Vector2 Zero => new(0, 0);
+    public static Vector2 Right => new(1, 0);
+    public static Vector2 Up => new(0, 1);
+
+    public float Magnitude => MathF.Sqrt(X * X + Y * Y);
+    public Vector2 Normalized => Magnitude == 0 ? Zero : this / Magnitude;
+
+    public static Vector2 operator +(Vector2 a, Vector2 b) => new(a.X + b.X, a.Y + b.Y);
+    public static Vector2 operator -(Vector2 a, Vector2 b) => new(a.X - b.X, a.Y - b.Y);
+    public static Vector2 operator *(Vector2 v, float k) => new(v.X * k, v.Y * k);
+    public static Vector2 operator /(Vector2 v, float k) => new(v.X / k, v.Y / k);
+    public static bool operator ==(Vector2 a, Vector2 b) => a.Equals(b);
+    public static bool operator !=(Vector2 a, Vector2 b) => !a.Equals(b);
+
+    public static float Dot(Vector2 a, Vector2 b) => a.X * b.X + a.Y * b.Y;
+    public static float Distance(Vector2 a, Vector2 b) => (a - b).Magnitude;
+    public static Vector2 Lerp(Vector2 a, Vector2 b, float t) => a + (b - a) * Math.Clamp(t, 0, 1);
+
+    public bool Equals(Vector2 o) => MathF.Abs(X - o.X) < 1e-5f && MathF.Abs(Y - o.Y) < 1e-5f;
+    public override bool Equals(object? obj) => obj is Vector2 v && Equals(v);
+    public override int GetHashCode() => HashCode.Combine(MathF.Round(X, 4), MathF.Round(Y, 4));
+    public override string ToString() => $"({X:0.##}, {Y:0.##})";
+}
+```
+
+```text
+distance to target 10
+frame 1: at (1.5, 2), moving (1.5, 2)
+frame 2: at (3, 4), moving (1.5, 2)
+frame 3: at (4.5, 6), moving (1.5, 2)
+frame 4: at (6, 8), moving (1.5, 2)
+arrived: True
+dot(right, up) = 0, lerp halfway = (3, 4)
+```
+
+</Run>
+
+Every operation returns a *new* vector; nothing is ever changed in place, so vectors can be passed around and stored freely. Equality allows a tiny tolerance because float arithmetic isn't exact (Foundations 2). Unity's real `Vector2` uses the same idea, though it has public mutable fields for speed, and .NET has its own `System.Numerics.Vector2`, which uses the CPU's vector instructions.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"struct P { public int X; } var a = new P(); var b = a; b.X = 5; What is a.X?", o:["5","0","It doesn't compile","null"], a:1, w:"Assigning a struct copies it. a and b are independent."},
+{q:"What's the default value of a struct?", o:["null","All its fields set to their defaults (zeros, false, nulls)","Whatever its parameterless constructor sets","It has none"], a:1, w:"default(T) and new arrays zero every field without running constructors."},
+{q:"Why doesn't list[0].X = 5 compile for a List<Point> where Point is a struct?", o:["Lists are read-only","The indexer returns a copy, and changing a temporary copy would do nothing","X is private","Structs can't be in lists"], a:1, w:"The compiler refuses because the change would be lost. Arrays are different: arr[0].X = 5 changes the element in place."},
+{q:"What does (GameState)42 do when no member has the value 42?", o:["Throws","Compiles and holds 42; Enum.IsDefined returns false","Picks the closest member","Returns null"], a:1, w:"Enum casts aren't checked. Validate numbers that come from outside."},
+{q:"Which is the best fit for a struct?", o:["A Player with inventory and health that changes","A 2D point with two floats","A database connection","A base class for enemies"], a:1, w:"Small, single-value, copy-friendly types like points, colours and money are ideal structs."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A Money struct
+
+Write `readonly record struct Money(decimal Amount, string Currency)` with an `Add` method that throws if the currencies differ, and a `ToString` like `12.50 EUR`. Show that two `Money` values with the same amount and currency are equal.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Money">
+
+```csharp
+var a = new Money(10.25m, "EUR");
+var b = new Money(2.25m, "EUR");
+Console.WriteLine(a.Add(b));
+Console.WriteLine($"equal: {new Money(5m, "USD") == new Money(5m, "USD")}");
+try { a.Add(new Money(1m, "USD")); }
+catch (InvalidOperationException e) { Console.WriteLine(e.Message); }
+
+readonly record struct Money(decimal Amount, string Currency)
+{
+    public Money Add(Money other) => other.Currency == Currency
+        ? this with { Amount = Amount + other.Amount }
+        : throw new InvalidOperationException($"Can't add {other.Currency} to {Currency}");
+    public override string ToString() => $"{Amount:F2} {Currency}";
+}
+```
+
+```text
+12.50 EUR
+equal: True
+Can't add USD to EUR
+```
+
+</Run>
+
+Types 11 turns this into a `Money` type with a real `+` operator.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Compass directions
+
+Write `enum Direction { North, East, South, West }` and methods `TurnRight`, `TurnLeft` and `Opposite` using arithmetic on the underlying numbers with `%`. Start facing North and apply R, R, L, R, R, R.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Turning">
+
+```csharp
+Direction d = Direction.North;
+foreach (char move in "RRLRRR")
+{
+    d = move == 'R' ? d.TurnRight() : d.TurnLeft();
+    Console.Write($"{d} ");
+}
+Console.WriteLine($"\nopposite of {d} is {d.Opposite()}");
+
+enum Direction { North, East, South, West }
+
+static class DirectionExtensions
+{
+    public static Direction TurnRight(this Direction d) => (Direction)(((int)d + 1) % 4);
+    public static Direction TurnLeft(this Direction d) => (Direction)(((int)d + 3) % 4);
+    public static Direction Opposite(this Direction d) => (Direction)(((int)d + 2) % 4);
+}
+```
+
+```text
+East South East South West North 
+opposite of North is South
+```
+
+</Run>
+
+The `this` before the first parameter makes these *extension methods*, so they can be called as if they belonged to the enum. Advanced 5 explains how.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Find the lost update
+
+This code is meant to move every enemy right by 1, but nothing moves. Explain why, and fix it two ways.
+
+```csharp
+struct Enemy { public int X; public void Step() => X++; }
+var enemies = new List<Enemy> { new(), new() };
+foreach (var e in enemies) e.Step();
+```
+
+<details>
+<summary>Show the answer</summary>
+
+The loop variable `e` is a copy of each element, so `Step()` changes the copy. The compiler would refuse `e.X = 1` on a `foreach` variable (error CS1654), but it allows calling a method on it, so this compiles and silently does nothing. Either use an array and index it, or make `Enemy` a class.
+
+<Run title="Two fixes">
+
+```csharp
+var list = new List<EnemyS> { new(), new() };
+foreach (var e in list) e.Step();
+Console.WriteLine($"list of structs: {string.Join(",", list.Select(e => e.X))} (unchanged)");
+
+var array = new EnemyS[2];
+for (int i = 0; i < array.Length; i++) array[i].Step();      // array elements are real storage
+Console.WriteLine($"array of structs: {string.Join(",", array.Select(e => e.X))}");
+
+var classes = new List<EnemyC> { new(), new() };
+foreach (var e in classes) e.Step();                          // e refers to the real object
+Console.WriteLine($"list of classes: {string.Join(",", classes.Select(e => e.X))}");
+
+struct EnemyS { public int X; public void Step() => X++; }
+class EnemyC { public int X; public void Step() => X++; }
+```
+
+```text
+list of structs: 0,0 (unchanged)
+array of structs: 1,1
+list of classes: 1,1
+```
+
+</Run>
+
+</details>
+</div>

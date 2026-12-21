@@ -1,0 +1,17 @@
+from svg import Fig
+f = Fig(880, 320)
+f.text(20, 28, 'A struct is stored inline and copied whole; an enum is a named number', size=14, weight=700, mono=False)
+f.text(20, 62, 'Vector2[] path = new Vector2[3];   (struct)', size=12.5, weight=700)
+f.cells(20, 74, ['1, 2', '3, 4', '5, 6'], w=90, col='a', labels=['path[0]', 'path[1]', 'path[2]'])
+f.text(310, 96, 'the values sit inside the array: one block, no extra objects', size=11.5, fill='mute')
+f.text(20, 150, 'Point[] path = new Point[3];   (class)', size=12.5, weight=700)
+f.cells(20, 162, ['ref', 'ref', 'ref'], w=90, col='o', labels=['path[0]', 'path[1]', 'path[2]'])
+for i in range(3):
+    f.rect(330 + i * 120, 160, 100, 36, fill='o', stroke='o', op=.08, r=6); f.text(345 + i * 120, 183, f'{2*i+1}, {2*i+2}', size=12)
+    f.path(f'M{65 + i * 90} 196 C {65 + i*90} 226, {380 + i*120} 226, {380 + i*120} 198', stroke='mute', arrow=True)
+f.text(330, 150, 'three separate heap objects', size=11.5, fill='mute')
+f.text(20, 268, 'enum Direction { North, East, South, West }', size=12.5, weight=700)
+f.text(20, 292, '  North = 0, East = 1, South = 2, West = 3: a readable name for an int', size=12)
+f.text(520, 268, '[Flags] enum Perm { Read = 1, Write = 2, Run = 4 }', size=12)
+f.text(520, 292, '  Read | Write = 3: several at once', size=12)
+f.save('o6-structs')

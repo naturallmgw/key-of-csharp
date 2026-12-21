@@ -1,0 +1,512 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Interfaces and polymorphism"
+track: o
+module: o5
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "An interface names a set of abilities without saying how they're done. Any class or struct can promise to provide them, and code written against the interface works with all of them. You'll declare and implement interfaces, use explicit implementation and default interface methods, meet the built-in IComparable<T>, IEnumerable<T> and IDisposable, and learn when to choose an interface over an abstract class. The project swaps sorting and scoring strategies without changing the code that uses them."
+next:
+  href: lessons/structs-and-enums/
+  label: "Next: Structs, enums and value types"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Program to the contract
+
+<Fig name="o5-interfaces" wide caption="<code>IScorer</code> says what a scorer can do, not how. Three unrelated classes implement it, and the leaderboard holds an <code>IScorer</code>, so it works with any of them, including ones written after the leaderboard was finished." />
+
+Three ideas carry this lesson:
+
+1. **An interface is a promise.** `class TimeScorer : IScorer` promises to provide every member `IScorer` lists. The compiler holds the class to it. In return, a `TimeScorer` can be passed anywhere an `IScorer` is wanted.
+2. **Depend on interfaces, not concrete classes.** Code that takes an `IScorer` or an `IEnumerable<int>` is more reusable and easier to test than code that takes a `TimeScorer` or a `List<int>`. This is what lets you swap parts, fake them in tests (Advanced 14) and inject them in ASP.NET Core (Applied 5).
+3. **A type can implement many interfaces.** A class has one base class but can be `IComparable<T>`, `IEquatable<T>` and `IDisposable` all at once. Interfaces describe abilities; inheritance describes what something *is*.
+
+## <span class="sec-tag">The theory</span>Declaring, implementing and choosing
+
+### Declaring and implementing
+
+```csharp
+interface IScorer
+{
+    string Name { get; }
+    int Score(Run run);
+}
+
+class TimeScorer : IScorer
+{
+    public string Name => "Speed";
+    public int Score(Run run) => 10_000 - run.Seconds * 10;
+}
+```
+
+Interface members are public by convention, and names start with `I`. Implementing members must be `public`. A class lists its base class first, then its interfaces: `class Hero : Character, IDamageable, IComparable<Hero>`.
+
+### Using an interface
+
+A variable, parameter or list of an interface type can hold any object that implements it: `IScorer s = new TimeScorer();`. Through `s` you can only use the interface's members; that's the point. `is` tests whether an object implements an interface: `if (thing is IDamageable d) d.TakeDamage(5);`.
+
+### Explicit implementation
+
+`int IScorer.Score(Run run) { ... }` implements the member *only* for callers holding the object as an `IScorer`. Use it when two interfaces have members with the same name, or to keep a rarely used member off the class's own surface.
+
+### Default interface methods
+
+An interface can give a member a body: `string Describe() => $"{Name} scorer";`. Implementers get it for free and may replace it. It exists mainly so library authors can add members to an interface without breaking every class that already implements it. Interfaces can also have `static` members, including `static abstract` ones that generic code can call (Types 8).
+
+### Built-in interfaces you'll implement
+
+| Interface | Lets your type... |
+|---|---|
+| `IComparable<T>` | be sorted: `CompareTo` returns negative, zero or positive |
+| `IEquatable<T>` | be compared for equality without boxing |
+| `IEnumerable<T>` | be used in `foreach` and with LINQ (Advanced 3) |
+| `IDisposable` | release resources in a `using` statement (Advanced 7) |
+| `IComparer<T>`, `IEqualityComparer<T>` | serve as a separate "how to compare" object |
+
+### Interface or abstract class?
+
+| | interface | abstract class |
+|---|---|---|
+| A type can have | many | one |
+| Instance fields | no | yes |
+| Constructors | no | yes |
+| Shared code | default methods only | any |
+| Works for structs | yes | no |
+| Use it for | an ability several unrelated types share | a family of closely related types that share state and code |
+
+<Callout kind="core">
+Calling a method through an interface costs a little more than a virtual call. The runtime can't use a fixed slot number, because one class may implement the interface in a different position from another. .NET uses <em>virtual stub dispatch</em>: each call site starts with a stub that checks the type it saw last and jumps straight to the right method, falling back to a lookup when the type changes. With dynamic PGO the JIT goes further and adds a fast path for the type it sees most often. Core 7 measures direct, virtual and interface calls side by side.
+</Callout>
+
+## <span class="sec-tag">The code</span>Interfaces at work
+
+<Run title="1. One interface, unrelated classes">
+
+```csharp
+List<IDamageable> targets = [new Player("Ana", 50), new Crate(), new Player("Bo", 10)];
+foreach (IDamageable t in targets) t.TakeDamage(15);
+foreach (IDamageable t in targets) Console.WriteLine(t.Status);
+
+interface IDamageable
+{
+    void TakeDamage(int amount);
+    string Status { get; }
+}
+
+class Player(string name, int hp) : IDamageable
+{
+    private int hp = hp;
+    public void TakeDamage(int amount) => hp = Math.Max(0, hp - amount);
+    public string Status => $"{name}: {hp} hp{(hp == 0 ? ", down" : "")}";
+}
+
+class Crate : IDamageable
+{
+    private bool broken;
+    public void TakeDamage(int amount) { if (amount >= 10) broken = true; }
+    public string Status => broken ? "crate: smashed" : "crate: intact";
+}
+```
+
+```text
+Ana: 35 hp
+crate: smashed
+Bo: 0 hp, down
+```
+
+</Run>
+
+`Player` and `Crate` share nothing except the promise to be damageable. The loop doesn't care what they are.
+
+<Run title="2. Several interfaces on one class">
+
+```csharp
+var torch = new Torch();
+torch.Use();
+torch.Use();
+Console.WriteLine($"is ISellable? {torch is ISellable}, price {((ISellable)torch).Price}");
+
+object[] stuff = [torch, "rock", new Torch()];
+foreach (object o in stuff)
+{
+    if (o is IUsable u) Console.Write($"usable({u.UsesLeft}) ");
+    if (o is ISellable s) Console.Write($"sells for {s.Price} ");
+    Console.WriteLine($"<- {o}");
+}
+
+interface IUsable { void Use(); int UsesLeft { get; } }
+interface ISellable { int Price { get; } }
+
+class Torch : IUsable, ISellable
+{
+    public int UsesLeft { get; private set; } = 3;
+    public int Price => UsesLeft * 5;
+    public void Use() { if (UsesLeft > 0) UsesLeft--; Console.WriteLine($"torch flickers, {UsesLeft} left"); }
+    public override string ToString() => "Torch";
+}
+```
+
+```text
+torch flickers, 2 left
+torch flickers, 1 left
+is ISellable? True, price 5
+usable(1) sells for 5 <- Torch
+<- rock
+usable(3) sells for 15 <- Torch
+```
+
+</Run>
+
+<Run title="3. IComparable<T>: making your type sortable">
+
+```csharp
+var times = new List<LapTime> { new(1, 32.5), new(0, 58.25), new(1, 5.0), new(0, 59.9) };
+times.Sort();
+Console.WriteLine(string.Join("  ", times));
+Console.WriteLine($"fastest {times.Min()}, slowest {times.Max()}");
+Console.WriteLine($"{times[0]} beats {times[1]}: {times[0].CompareTo(times[1]) < 0}");
+
+record LapTime(int Minutes, double Seconds) : IComparable<LapTime>
+{
+    public double Total => Minutes * 60 + Seconds;
+    public int CompareTo(LapTime? other) => other is null ? 1 : Total.CompareTo(other.Total);
+    public override string ToString() => $"{Minutes}:{Seconds:00.00}";
+}
+```
+
+```text
+0:58.25  0:59.90  1:05.00  1:32.50
+fastest 0:58.25, slowest 1:32.50
+0:58.25 beats 0:59.90: True
+```
+
+</Run>
+
+`List.Sort()`, `Min()` and `Max()` all use `CompareTo`, so implementing one method makes the type sortable everywhere.
+
+<Run title="4. IComparer<T>: many ways to sort one type">
+
+```csharp
+var games = new List<Game>
+{
+    new("Celeste", 2018, 9.2), new("Hades", 2020, 9.4), new("Portal", 2007, 9.5), new("Braid", 2008, 8.6),
+};
+
+Show("by name", games, new ByName());
+Show("by year", games, new ByYear());
+Show("by rating, best first", games, new ByRatingDescending());
+Show("by year, newest first", games, Comparer<Game>.Create((a, b) => b.Year.CompareTo(a.Year)));
+
+static void Show(string label, List<Game> list, IComparer<Game> order)
+{
+    var copy = new List<Game>(list);
+    copy.Sort(order);
+    Console.WriteLine($"{label,-22} {string.Join(", ", copy.Select(g => g.Title))}");
+}
+
+record Game(string Title, int Year, double Rating);
+class ByName : IComparer<Game> { public int Compare(Game? a, Game? b) => string.Compare(a?.Title, b?.Title, StringComparison.Ordinal); }
+class ByYear : IComparer<Game> { public int Compare(Game? a, Game? b) => (a?.Year ?? 0).CompareTo(b?.Year ?? 0); }
+class ByRatingDescending : IComparer<Game> { public int Compare(Game? a, Game? b) => (b?.Rating ?? 0).CompareTo(a?.Rating ?? 0); }
+```
+
+```text
+by name                Braid, Celeste, Hades, Portal
+by year                Portal, Braid, Celeste, Hades
+by rating, best first  Portal, Hades, Celeste, Braid
+by year, newest first  Hades, Celeste, Braid, Portal
+```
+
+</Run>
+
+`Show` takes any `IComparer<Game>`, so it works with the three classes and with a comparer made on the spot from a lambda.
+
+<Run title="5. Explicit implementation and default methods">
+
+```csharp
+var file = new LogFile();
+file.Write("hello");                         // the class's own Write
+((IJsonWriter)file).Write("hello");          // the interface's Write
+((ITextWriter)file).Write("hello");
+Console.WriteLine(((ITextWriter)file).Describe());
+Console.WriteLine(new Fancy().Describe());
+
+interface ITextWriter
+{
+    void Write(string s);
+    string Describe() => $"a text writer ({GetType().Name})";      // default method
+}
+interface IJsonWriter { void Write(string s); }
+
+class LogFile : ITextWriter, IJsonWriter
+{
+    public void Write(string s) => Console.WriteLine($"log: {s}");
+    void IJsonWriter.Write(string s) => Console.WriteLine($"{{\"log\": \"{s}\"}}");
+}
+
+class Fancy : ITextWriter
+{
+    public void Write(string s) { }
+    public string Describe() => "a fancy writer with its own Describe";
+}
+```
+
+```text
+log: hello
+{"log": "hello"}
+log: hello
+a text writer (LogFile)
+a fancy writer with its own Describe
+```
+
+</Run>
+
+`LogFile` has two `Write` methods with the same signature: one for itself (also used through `ITextWriter`) and one only reachable through `IJsonWriter`. `Describe` came from the interface for free in `LogFile` and was replaced in `Fancy`. Notice `new Fancy().Describe()` works directly because `Fancy` declared its own; a default method is only visible through the interface type.
+
+<Run title="6. Writing code against IEnumerable<T>">
+
+```csharp
+int[] array = [3, 9, 4];
+List<int> list = [10, 20];
+HashSet<int> set = [7, 7, 8];
+IEnumerable<int> generated = Enumerable.Range(1, 5);
+
+Console.WriteLine(Describe(array));
+Console.WriteLine(Describe(list));
+Console.WriteLine(Describe(set));
+Console.WriteLine(Describe(generated));
+
+static string Describe(IEnumerable<int> numbers)
+{
+    int count = 0, sum = 0;
+    foreach (int n in numbers) { count++; sum += n; }
+    return $"{numbers.GetType().Name,-10} {count} items, sum {sum}";
+}
+```
+
+```text
+Int32[]    3 items, sum 16
+List`1     2 items, sum 30
+HashSet`1  2 items, sum 15
+RangeIterator`1 5 items, sum 15
+```
+
+</Run>
+
+Because `Describe` asks only for `IEnumerable<int>`, the weakest thing it needs, it accepts arrays, lists, sets and generated sequences alike. Asking for `List<int>` would have locked out three of the four.
+
+## <span class="sec-tag">The project</span>Swappable sorting and scoring
+
+A speedrun leaderboard ranks runs. *How* runs are scored and *how* ties are broken are separate decisions, each behind an interface, so the leaderboard never changes when a new rule is added.
+
+<Run title="7. The leaderboard">
+
+```csharp
+List<Run> runs =
+[
+    new("Ana", Seconds: 312, Coins: 80, Tricks: 4),
+    new("Bo", Seconds: 298, Coins: 40, Tricks: 9),
+    new("Cy", Seconds: 340, Coins: 95, Tricks: 2),
+    new("Dee", Seconds: 298, Coins: 60, Tricks: 6),
+];
+
+IScorer[] scorers = [new SpeedScorer(), new CoinScorer(), new StyleScorer(), new Weighted(new SpeedScorer(), new CoinScorer())];
+foreach (IScorer scorer in scorers)
+    new Leaderboard(scorer).Print(runs);
+
+record Run(string Player, int Seconds, int Coins, int Tricks);
+
+interface IScorer
+{
+    string Name { get; }
+    int Score(Run run);
+}
+
+class SpeedScorer : IScorer
+{
+    public string Name => "speed";
+    public int Score(Run r) => 1000 - r.Seconds;
+}
+class CoinScorer : IScorer
+{
+    public string Name => "coins";
+    public int Score(Run r) => r.Coins * 10;
+}
+class StyleScorer : IScorer
+{
+    public string Name => "style";
+    public int Score(Run r) => r.Tricks * r.Tricks * 20;
+}
+class Weighted(IScorer a, IScorer b) : IScorer          // built from other scorers
+{
+    public string Name => $"{a.Name}+{b.Name}";
+    public int Score(Run r) => a.Score(r) + b.Score(r);
+}
+
+class Leaderboard(IScorer scorer)
+{
+    public void Print(List<Run> runs)
+    {
+        var ranked = runs
+            .OrderByDescending(scorer.Score)
+            .ThenBy(r => r.Seconds)            // tie-break: faster run wins
+            .ToList();
+        Console.WriteLine($"{scorer.Name}: " + string.Join(", ", ranked.Select((r, i) => $"{i + 1}. {r.Player} ({scorer.Score(r)})")));
+    }
+}
+```
+
+```text
+speed: 1. Bo (702), 2. Dee (702), 3. Ana (688), 4. Cy (660)
+coins: 1. Cy (950), 2. Ana (800), 3. Dee (600), 4. Bo (400)
+style: 1. Bo (1620), 2. Dee (720), 3. Ana (320), 4. Cy (80)
+speed+coins: 1. Cy (1610), 2. Ana (1488), 3. Dee (1302), 4. Bo (1102)
+```
+
+</Run>
+
+`Weighted` implements `IScorer` by holding two other `IScorer`s, so scorers can be combined freely; that's the *composite* pattern. Swapping behaviour by passing in an object that implements an interface is the *strategy* pattern, and you'll see it everywhere in .NET, from `IComparer<T>` to ASP.NET Core's services.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Can you write new IScorer()?", o:["Yes","No: an interface has no implementation to create; you create a class that implements it","Only with default methods","Only for structs"], a:1, w:"An interface is a contract only. You create objects of classes or structs that implement it."},
+{q:"How many interfaces can one class implement?", o:["One","Two","As many as it likes","None if it has a base class"], a:2, w:"A class has at most one base class but can implement any number of interfaces."},
+{q:"A method parameter is IEnumerable<int>. Which can you pass?", o:["Only List<int>","Only int[]","Any type that implements IEnumerable<int>: arrays, lists, sets and more","Only IEnumerable<int> created with new"], a:2, w:"Asking for the interface accepts every implementation."},
+{q:"What should CompareTo return when this object should sort before other?", o:["A negative number","Zero","A positive number","true"], a:0, w:"Negative means before, zero means equal, positive means after."},
+{q:"When is an abstract class the better choice than an interface?", o:["When unrelated types share an ability","When closely related types share fields, constructors and code","Always","When you need structs to use it"], a:1, w:"Abstract classes can hold state and shared code. Interfaces suit abilities shared across unrelated types, including structs."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A shape interface
+
+Turn the shape idea into an interface `IShape` with `Area` and `Perimeter` properties and a default `Describe()` method. Implement it with a `Square` class and a `Circle` record, and print a mixed list sorted by area.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="IShape">
+
+```csharp
+List<IShape> shapes = [new Square(3), new Circle(2), new Square(1.5)];
+foreach (IShape s in shapes.OrderBy(s => s.Area)) Console.WriteLine(s.Describe());
+
+interface IShape
+{
+    double Area { get; }
+    double Perimeter { get; }
+    string Describe() => $"{GetType().Name}: area {Area:F2}, perimeter {Perimeter:F2}";
+}
+class Square(double side) : IShape
+{
+    public double Area => side * side;
+    public double Perimeter => 4 * side;
+}
+record Circle(double Radius) : IShape
+{
+    public double Area => Math.PI * Radius * Radius;
+    public double Perimeter => 2 * Math.PI * Radius;
+}
+```
+
+```text
+Square: area 2.25, perimeter 6.00
+Square: area 9.00, perimeter 12.00
+Circle: area 12.57, perimeter 12.57
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A pluggable notifier
+
+Write `INotifier` with `Send(string message)`. Implement `ConsoleNotifier`, `QuietNotifier` (does nothing) and `PrefixNotifier`, which wraps another `INotifier` and adds a prefix. Write an `OrderService` that takes an `INotifier` in its constructor, and run it with three different notifiers.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Notifiers">
+
+```csharp
+new OrderService(new ConsoleNotifier()).Place("book");
+new OrderService(new QuietNotifier()).Place("pen");
+new OrderService(new PrefixNotifier("[shop] ", new ConsoleNotifier())).Place("lamp");
+
+interface INotifier { void Send(string message); }
+class ConsoleNotifier : INotifier { public void Send(string m) => Console.WriteLine(m); }
+class QuietNotifier : INotifier { public void Send(string m) { } }
+class PrefixNotifier(string prefix, INotifier inner) : INotifier
+{
+    public void Send(string m) => inner.Send(prefix + m);
+}
+
+class OrderService(INotifier notifier)
+{
+    public void Place(string item) => notifier.Send($"order placed: {item}");
+}
+```
+
+```text
+order placed: book
+[shop] order placed: lamp
+```
+
+</Run>
+
+`OrderService` never knows how messages are delivered. In tests you'd pass a fake notifier that records messages; Advanced 14 does exactly that.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Sort by several keys with one comparer
+
+Write `class MultiComparer<T>(params IComparer<T>[] parts) : IComparer<T>` that compares with the first comparer and only moves to the next one on a tie. Use it to sort people by age, then by name.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Multi-key comparer">
+
+```csharp
+var people = new List<Person> { new("Cy", 30), new("Ana", 25), new("Bo", 30), new("Al", 25) };
+people.Sort(new MultiComparer<Person>(
+    Comparer<Person>.Create((a, b) => a.Age.CompareTo(b.Age)),
+    Comparer<Person>.Create((a, b) => string.CompareOrdinal(a.Name, b.Name))));
+Console.WriteLine(string.Join(", ", people.Select(p => $"{p.Name} {p.Age}")));
+
+record Person(string Name, int Age);
+
+class MultiComparer<T>(params IComparer<T>[] parts) : IComparer<T>
+{
+    public int Compare(T? x, T? y)
+    {
+        foreach (var part in parts)
+        {
+            int c = part.Compare(x, y);
+            if (c != 0) return c;
+        }
+        return 0;
+    }
+}
+```
+
+```text
+Al 25, Ana 25, Bo 30, Cy 30
+```
+
+</Run>
+
+</details>
+</div>

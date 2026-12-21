@@ -1,0 +1,515 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Static members and namespaces"
+track: o
+module: o3
+meta: about 45 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Some things belong to a whole class rather than to each object: a counter of how many enemies exist, a helper that converts units, the one settings object a program reads. This lesson covers static fields, methods, classes and constructors, const versus static readonly, and how namespaces and using directives organise code into named groups. The project is a configuration helper shared across a program."
+next:
+  href: lessons/inheritance/
+  label: "Next: Inheritance"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>One per object, or one per class
+
+<Fig name="o3-static" wide caption="Every <code>Enemy</code> object has its own <code>Name</code> and <code>Hp</code>. The <code>static</code> field <code>Count</code> exists once, on the class itself, no matter how many objects there are. You reach it as <code>Enemy.Count</code>, without any object." />
+
+Three ideas carry this lesson:
+
+1. **`static` means "belongs to the type, not to an object".** A static method is called on the class name (`Math.Sqrt(2)`) and has no `this`, so it can't see instance fields unless you hand it an object.
+2. **Static state is shared by the whole program.** That's what makes it useful for counters, caches and settings, and what makes it risky: any code anywhere can change it, and tests that share it interfere with each other. Prefer passing objects around; reach for static state on purpose.
+3. **Namespaces are surnames for types.** `System.Collections.Generic.List<T>` and a `List` of your own can live side by side because their full names differ. `using` directives let you write the short name.
+
+## <span class="sec-tag">The theory</span>Static members, constants and namespaces
+
+### Static fields and methods
+
+```csharp
+class Enemy
+{
+    public static int Count;                 // one for the whole class
+    public string Name;                      // one per object
+
+    public Enemy(string name) { Name = name; Count++; }
+
+    public static Enemy Spawn(string name) => new Enemy(name);   // a factory method
+}
+```
+
+Inside the class you can write `Count`; outside, `Enemy.Count`. Instance methods can use static members freely; static methods can only use instance members through an object reference.
+
+### Static classes
+
+A `static class` can't be instantiated and holds only static members. It's the right home for helpers that need no state: `Math`, `File`, `Console` and `Path` are all static classes. Extension methods (Advanced 5) also live in static classes.
+
+### Static constructors
+
+`static Enemy() { ... }` runs once, automatically, before the class is first used. It's for setting up static data that needs more than one line, such as loading a table.
+
+### const versus static readonly
+
+| | `const` | `static readonly` |
+|---|---|---|
+| Value known | at compile time | at run time |
+| Allowed types | numbers, `bool`, `char`, `string`, enums | anything |
+| Where the value lives | copied into every place that uses it | stored once in the class |
+| Example | `const int MaxPlayers = 4;` | `static readonly DateTime Start = DateTime.Now;` |
+
+Because `const` values are copied into other assemblies when they're compiled, changing a public `const` in a library doesn't reach programs until they're rebuilt. Use `static readonly` for public values that might change.
+
+### Namespaces
+
+```csharp
+namespace Arcade.Physics
+{
+    public class Vector { ... }
+}
+```
+
+In a file without top-level statements you can use the *file-scoped* form, `namespace Arcade.Physics;`, which covers the whole file without the extra indentation. That's what most real projects do. Namespace names usually follow the folder structure.
+
+### using directives
+
+- `using System.Text;` lets you write `StringBuilder` instead of `System.Text.StringBuilder`.
+- `using static System.Math;` lets you call `Sqrt(2)` and `PI` without the class name.
+- `using Vec = Arcade.Physics.Vector;` is an alias, handy when two namespaces have a type with the same name.
+- `global using System.Text.Json;` in any one file applies to every file in the project. `ImplicitUsings` in the `.csproj` is a set of global usings the SDK adds for you.
+
+<Callout kind="core">
+Static fields live in a special area attached to the type, not inside any object, and they stay alive for as long as the program runs. That makes them a classic source of memory leaks: a static list that keeps growing, or a static event that keeps references to objects that should have been collected. Advanced 2 shows the event version of this leak, and Core 5 shows why the garbage collector treats static fields as <em>roots</em> that are never collected.
+</Callout>
+
+## <span class="sec-tag">The code</span>Static members at work
+
+<Run title="1. A static counter and a factory method">
+
+```csharp
+Console.WriteLine($"enemies before: {Enemy.Count}");
+var a = new Enemy("goblin");
+var b = Enemy.Spawn("troll");
+var c = Enemy.Spawn("bat");
+Console.WriteLine($"enemies now: {Enemy.Count}");
+Console.WriteLine($"{a.Name} is #{a.Id}, {b.Name} is #{b.Id}, {c.Name} is #{c.Id}");
+
+class Enemy
+{
+    public static int Count { get; private set; }
+    public string Name { get; }
+    public int Id { get; }
+
+    public Enemy(string name)
+    {
+        Name = name;
+        Count++;
+        Id = Count;
+    }
+
+    public static Enemy Spawn(string name)
+    {
+        Console.WriteLine($"  spawning {name}");
+        return new Enemy(name);
+    }
+}
+```
+
+```text
+enemies before: 0
+  spawning troll
+  spawning bat
+enemies now: 3
+goblin is #1, troll is #2, bat is #3
+```
+
+</Run>
+
+<Run title="2. A static helper class">
+
+```csharp
+Console.WriteLine(Units.KmToMiles(42.195).ToString("F2"));
+Console.WriteLine(Units.CToF(37));
+Console.WriteLine(Units.Format(1_536_000));
+Console.WriteLine(Units.Format(999));
+// var u = new Units();       // error CS0712: cannot create an instance of a static class
+
+static class Units
+{
+    public const double KmPerMile = 1.609344;
+
+    public static double KmToMiles(double km) => km / KmPerMile;
+    public static double CToF(double c) => c * 9 / 5 + 32;
+
+    public static string Format(long bytes)
+    {
+        string[] units = ["B", "KB", "MB", "GB"];
+        double size = bytes;
+        int i = 0;
+        while (size >= 1024 && i < units.Length - 1) { size /= 1024; i++; }
+        return $"{size:0.#} {units[i]}";
+    }
+}
+```
+
+```text
+26.22
+98.6
+1.5 MB
+999 B
+```
+
+</Run>
+
+<Run title="3. Static constructor, const and static readonly">
+
+```csharp
+Console.WriteLine("program starts");
+Console.WriteLine($"max level: {Levels.MaxLevel}");        // const: no static constructor needed
+Console.WriteLine($"level 3 needs {Levels.XpFor(3)} xp");  // first real use runs the static constructor
+Console.WriteLine($"level 5 needs {Levels.XpFor(5)} xp");
+Console.WriteLine($"table built at start-up: {Levels.Table.Length} entries");
+
+static class Levels
+{
+    public const int MaxLevel = 10;
+    public static readonly int[] Table;
+
+    static Levels()
+    {
+        Console.WriteLine("  (static constructor runs once)");
+        Table = new int[MaxLevel + 1];
+        for (int lv = 1; lv <= MaxLevel; lv++) Table[lv] = Table[lv - 1] + 100 * lv;
+    }
+
+    public static int XpFor(int level) => Table[level];
+}
+```
+
+```text
+program starts
+max level: 10
+  (static constructor runs once)
+level 3 needs 600 xp
+level 5 needs 1500 xp
+table built at start-up: 11 entries
+```
+
+</Run>
+
+The static constructor ran once, just before `XpFor` first needed the table. Reading the `const` didn't trigger it, because the compiler had already copied the value 10 into `Main`.
+
+<Run title="4. Namespaces, using and aliases">
+
+```csharp
+using Arcade.Physics;
+using Gfx = Arcade.Graphics;
+using static System.Math;
+
+var v = new Vector(3, 4);
+var p = new Gfx.Vector(10, 20);              // a different type with the same short name
+Console.WriteLine($"physics vector length {v.Length}");
+Console.WriteLine($"graphics vector is a {p.GetType().FullName}");
+Console.WriteLine($"Sqrt(2) = {Sqrt(2):F4}, PI = {PI:F4}");
+
+namespace Arcade.Physics
+{
+    public record Vector(double X, double Y)
+    {
+        public double Length => System.Math.Sqrt(X * X + Y * Y);
+    }
+}
+
+namespace Arcade.Graphics
+{
+    public record Vector(int Px, int Py);
+}
+```
+
+```text
+physics vector length 5
+graphics vector is a Arcade.Graphics.Vector
+Sqrt(2) = 1.4142, PI = 3.1416
+```
+
+</Run>
+
+Two types called `Vector` coexist because their full names, `Arcade.Physics.Vector` and `Arcade.Graphics.Vector`, are different. The alias `Gfx` picks the second one without ambiguity.
+
+<Run title="5. Shared state is shared by everyone">
+
+```csharp
+Score.Add(10);
+new Level("forest").Finish();
+new Level("cave").Finish();
+Console.WriteLine($"total {Score.Total}");
+
+Score.Reset();                       // any code anywhere can do this
+Console.WriteLine($"after someone reset it: {Score.Total}");
+
+static class Score
+{
+    public static int Total { get; private set; }
+    public static void Add(int points) => Total += points;
+    public static void Reset() => Total = 0;
+}
+
+class Level(string name)
+{
+    public void Finish()
+    {
+        Score.Add(50);
+        Console.WriteLine($"{name} finished, score {Score.Total}");
+    }
+}
+```
+
+```text
+forest finished, score 60
+cave finished, score 110
+total 110
+after someone reset it: 0
+```
+
+</Run>
+
+Static state is convenient: `Level` needs no reference to anything to update the score. It's also invisible: nothing in `Level`'s constructor says that it changes a global value. For small programs and genuinely global data this is fine; as programs grow, passing a `Score` object explicitly makes the dependency visible and testable.
+
+<Run title="6. Instance versus static: what each can reach">
+
+```csharp
+var t = new Thermostat(20);
+t.Nudge(+2);
+Console.WriteLine(t.Describe());
+Console.WriteLine(Thermostat.Describe(t));
+Console.WriteLine(Thermostat.IsComfortable(23));
+
+class Thermostat(double target)
+{
+    public double Target { get; private set; } = target;
+    private static readonly (double Low, double High) Comfort = (18, 24);
+
+    public void Nudge(double by) => Target += by;                 // instance: has this
+
+    public string Describe() =>
+        $"set to {Target}, comfortable: {IsComfortable(Target)}";  // instance can call static
+
+    public static string Describe(Thermostat t) =>
+        $"[static] set to {t.Target}";                            // static needs an object to see Target
+
+    public static bool IsComfortable(double c) => c >= Comfort.Low && c <= Comfort.High;
+}
+```
+
+```text
+set to 22, comfortable: True
+[static] set to 22
+True
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A configuration helper
+
+Many programs have settings that everything reads: a difficulty, a language, a volume. This helper loads them once from key=value text, gives typed access with defaults, and can't be instantiated. It's a deliberate, small piece of global state with a clear surface.
+
+<Run title="7. Config">
+
+```csharp
+Config.Load("""
+    # game settings
+    difficulty = hard
+    volume = 0.8
+    fullscreen = true
+    lives = 5
+    """);
+
+Console.WriteLine($"difficulty: {Config.Get("difficulty", "normal")}");
+Console.WriteLine($"volume:     {Config.GetDouble("volume", 1.0)}");
+Console.WriteLine($"fullscreen: {Config.GetBool("fullscreen", false)}");
+Console.WriteLine($"lives:      {Config.GetInt("lives", 3)}");
+Console.WriteLine($"language:   {Config.Get("language", "en")} (default)");
+Console.WriteLine($"{Config.Count} settings loaded");
+
+static class Config
+{
+    private static readonly Dictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
+
+    public static int Count => values.Count;
+
+    public static void Load(string text)
+    {
+        values.Clear();
+        foreach (string raw in text.Split('\n'))
+        {
+            string line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            int eq = line.IndexOf('=');
+            if (eq < 0) continue;
+            values[line[..eq].Trim()] = line[(eq + 1)..].Trim();
+        }
+    }
+
+    public static string Get(string key, string fallback) => values.GetValueOrDefault(key, fallback);
+
+    public static int GetInt(string key, int fallback) =>
+        values.TryGetValue(key, out var s) && int.TryParse(s, out int n) ? n : fallback;
+
+    public static double GetDouble(string key, double fallback) =>
+        values.TryGetValue(key, out var s) && double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture, out double d) ? d : fallback;
+
+    public static bool GetBool(string key, bool fallback) =>
+        values.TryGetValue(key, out var s) && bool.TryParse(s, out bool b) ? b : fallback;
+}
+```
+
+```text
+difficulty: hard
+volume:     0.8
+fullscreen: True
+lives:      5
+language:   en (default)
+4 settings loaded
+```
+
+</Run>
+
+Every getter takes a fallback, so a missing or mistyped setting never crashes the game. The dictionary uses `StringComparer.OrdinalIgnoreCase`, so `Volume` and `volume` are the same key. In bigger applications, ASP.NET Core's configuration system (Applied 5) does the same job with files, environment variables and command-line arguments layered together.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A class has static int Count and 5 objects exist. How many Count variables are there?", o:["5","1","0","6"], a:1, w:"A static field belongs to the class, so there's exactly one."},
+{q:"Inside a static method, can you read an instance field directly?", o:["Yes","No: there's no this, so you need an object reference","Only if it's public","Only in a static class"], a:1, w:"Static methods aren't called on an object, so there's no instance to read from unless you pass one in."},
+{q:"Why might a public const be risky in a library?", o:["consts are slow","Its value is copied into callers at compile time, so changing it doesn't reach them until they're rebuilt","consts can change at run time","It isn't risky"], a:1, w:"static readonly values are read at run time, so updating the library updates every caller."},
+{q:"What does using static System.Math; let you write?", o:["Math.Sqrt only","Sqrt(2) and PI without the class name","new Math()","Nothing extra"], a:1, w:"using static imports a type's static members into scope."},
+{q:"When does a static constructor run?", o:["Every time an object is created","Once, before the class is first used","When the program ends","Only if you call it"], a:1, w:"The runtime runs it automatically, once, just before the first use of the class."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Unique IDs
+
+Write a `Ticket` class whose objects each get an ID like `T-0001`, `T-0002`, from a static counter, and a static method `IssuedSoFar()`. Create five tickets in a loop and print them.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tickets">
+
+```csharp
+var tickets = new List<Ticket>();
+for (int i = 0; i < 5; i++) tickets.Add(new Ticket());
+Console.WriteLine(string.Join(", ", tickets.Select(t => t.Id)));
+Console.WriteLine($"issued: {Ticket.IssuedSoFar()}");
+
+class Ticket
+{
+    private static int issued;
+    public string Id { get; } = $"T-{++issued:D4}";
+    public static int IssuedSoFar() => issued;
+}
+```
+
+```text
+T-0001, T-0002, T-0003, T-0004, T-0005
+issued: 5
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A dice helper
+
+Write `static class Dice` with a private static `Random` (seeded with 7 so results repeat), `Roll(int sides)`, and `Roll(string notation)` that understands `"3d6"` (three six-sided dice, summed). Roll `"2d6"` five times and `"1d20"` three times.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Dice">
+
+```csharp
+for (int i = 0; i < 5; i++) Console.Write($"{Dice.Roll("2d6")} ");
+Console.WriteLine("(2d6)");
+for (int i = 0; i < 3; i++) Console.Write($"{Dice.Roll("1d20")} ");
+Console.WriteLine("(1d20)");
+
+static class Dice
+{
+    private static readonly Random rng = new(7);
+
+    public static int Roll(int sides) => rng.Next(1, sides + 1);
+
+    public static int Roll(string notation)
+    {
+        string[] parts = notation.ToLowerInvariant().Split('d');
+        int count = int.Parse(parts[0]), sides = int.Parse(parts[1]);
+        int total = 0;
+        for (int i = 0; i < count; i++) total += Roll(sides);
+        return total;
+    }
+}
+```
+
+```text
+9 5 8 7 12 (2d6)
+9 19 9 (1d20)
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Spot the static mistake
+
+This program is meant to keep a separate list of items for each player, but both players end up with the same items. Find the bug and fix it.
+
+```csharp
+var ana = new Inventory(); var bo = new Inventory();
+ana.Add("sword"); bo.Add("bow");
+Console.WriteLine(string.Join(",", ana.Items));
+
+class Inventory
+{
+    public static List<string> Items = new();
+    public void Add(string item) => Items.Add(item);
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+`Items` is `static`, so there's one list shared by every inventory. Remove `static` to give each object its own list.
+
+<Run title="One list each">
+
+```csharp
+var ana = new Inventory(); var bo = new Inventory();
+ana.Add("sword"); bo.Add("bow");
+Console.WriteLine($"ana: {string.Join(",", ana.Items)}  bo: {string.Join(",", bo.Items)}");
+
+class Inventory
+{
+    public List<string> Items { get; } = new();
+    public void Add(string item) => Items.Add(item);
+}
+```
+
+```text
+ana: sword  bo: bow
+```
+
+</Run>
+
+</details>
+</div>

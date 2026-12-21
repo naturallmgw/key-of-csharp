@@ -1,0 +1,21 @@
+from svg import Fig
+f = Fig(880, 320)
+f.text(20, 28, 'Encapsulation: the outside sees a small, safe surface; the data stays private', size=14, weight=700, mono=False)
+f.rect(300, 50, 280, 230, fill='o', stroke='o', op=.06, r=14)
+f.text(316, 74, 'class Temperature', size=13, weight=700)
+f.rect(330, 90, 220, 60, fill='bad', stroke='bad', op=.08, r=8)
+f.text(344, 112, 'private double kelvin;', size=12); f.text(344, 134, 'only the class touches it', size=11, fill='mute')
+f.text(330, 178, 'public double Celsius { get; set; }', size=11.5, fill='vio')
+f.text(330, 200, 'public double Fahrenheit { get; }', size=11.5, fill='vio')
+f.text(330, 222, 'public bool IsFreezing => ...', size=11.5, fill='vio')
+f.text(330, 254, 'set: refuses values below absolute zero', size=11, fill='mute')
+outs = [('t.Celsius = 21;', 'ok', 92), ('t.Celsius = -500;', 'bad', 150), ('t.kelvin = 0;', 'bad', 208)]
+for t, col, y in outs:
+    f.text(20, y, t, size=12.5, weight=700)
+    f.arrow(170, y - 4, 326, y - 4 + (0 if y != 208 else -80), stroke=col)
+f.text(20, 112, 'goes through set', size=11, fill='mute'); f.text(20, 170, 'set throws', size=11, fill='mute'); f.text(20, 228, 'compile error: private', size=11, fill='mute')
+f.text(610, 100, 'Callers can\'t break', size=12.5, weight=700)
+f.text(610, 122, 'the rules, and you can', size=12.5, weight=700)
+f.text(610, 144, 'change how it\'s stored', size=12.5, weight=700)
+f.text(610, 166, 'without changing them.', size=12.5, weight=700)
+f.save('o2-encapsulation')

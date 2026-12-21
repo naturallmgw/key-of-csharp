@@ -1,0 +1,516 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Properties and encapsulation"
+track: o
+module: o2
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A class should protect its own data so that no outside code can put it into a broken state. This lesson covers access modifiers, properties with get and set, auto-properties, the C# 14 field keyword, init and required, readonly fields, computed properties and primary constructors. The project is a Temperature type that refuses impossible values."
+next:
+  href: lessons/static-and-namespaces/
+  label: "Next: Static members and namespaces"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A safe surface over private data
+
+<Fig name="o2-encapsulation" wide caption="<b>Encapsulation</b> means the class keeps its data private and offers a public surface of properties and methods. Every change goes through code the class controls, so it can check values, keep related data in step, and change how things are stored without breaking the code that uses it." />
+
+Three ideas carry this lesson:
+
+1. **Public fields can be set to anything, by anyone.** `account.Balance = -1_000_000;` compiles happily if `Balance` is a public field. Make fields private and expose *properties* instead, so the class decides what's allowed.
+2. **A property looks like a field but runs code.** `t.Celsius = 21` calls the property's `set` accessor, which can check the value, convert it or raise an event. Reading `t.Celsius` calls `get`. Callers don't know or care which it is.
+3. **Make things as unchangeable as you can.** A property with only `get`, or with `init`, can be set when the object is created and never again. Objects that can't change are easier to reason about and safe to share.
+
+## <span class="sec-tag">The theory</span>Access, properties and immutability
+
+### Access modifiers
+
+| Modifier | Who can use the member |
+|---|---|
+| `public` | any code |
+| `private` | only code inside this class (the default for members) |
+| `protected` | this class and classes derived from it (Types 4) |
+| `internal` | any code in the same project (the default for top-level classes) |
+| `protected internal`, `private protected` | combinations of the above |
+
+Start every member `private` and widen it only when another class needs it.
+
+### Properties
+
+```csharp
+private int health;                          // a backing field
+public int Health
+{
+    get { return health; }
+    set { health = Math.Clamp(value, 0, MaxHealth); }   // value is what was assigned
+}
+```
+
+When a property needs no logic, an **auto-property** writes the backing field for you: `public string Name { get; set; }`. Accessors can have their own access level: `public int Score { get; private set; }` can be read by anyone but changed only by the class.
+
+### The field keyword (C# 14)
+
+Often you want an auto-property with *one* small rule. C# 14's `field` keyword refers to the compiler's hidden backing field, so you don't need to declare your own:
+
+```csharp
+public string Name
+{
+    get;
+    set => field = string.IsNullOrWhiteSpace(value) ? throw new ArgumentException("Name required") : value.Trim();
+}
+```
+
+### Computed properties
+
+A property with only a `get` can calculate its value: `public bool IsAlive => Health > 0;`. It takes no storage and is always up to date.
+
+### init, required and readonly
+
+- `{ get; init; }` can be set in a constructor or an object initializer, then never again.
+- `required` forces callers to set the property in the object initializer: `public required string Email { get; init; }`. Leaving it out is a compile error.
+- A `readonly` field can only be assigned in its declaration or a constructor.
+
+### Primary constructors
+
+`class Player(string name, int maxHealth)` puts constructor parameters on the class itself. The parameters are in scope everywhere in the class body, so you can use them to initialise properties: `public string Name { get; } = name;`. If a method uses a parameter directly, the compiler quietly stores it in a hidden field.
+
+<Callout kind="core">
+A property is really two methods. <code>public int Health { get; set; }</code> compiles to a private field plus methods named <code>get_Health</code> and <code>set_Health</code>, and <code>p.Health = 5</code> becomes a call to <code>set_Health(5)</code>. The JIT almost always inlines these tiny methods, so a simple property costs nothing compared with a field. Changing a field into a property later does break code compiled against the old version, though, which is why public members are properties from the start. Core 8 shows the generated members.
+</Callout>
+
+## <span class="sec-tag">The code</span>Properties at work
+
+<Run title="1. From a public field to a checked property">
+
+```csharp
+var broken = new OpenAccount();
+broken.Balance = -1_000_000;               // nothing stops this
+Console.WriteLine($"open field: {broken.Balance}");
+
+var safe = new SafeAccount();
+safe.Deposit(100);
+Console.WriteLine($"safe: {safe.Balance}");
+// safe.Balance = -5;                      // error CS0272: the setter is private
+try { safe.Deposit(-5); }
+catch (ArgumentException e) { Console.WriteLine($"refused: {e.Message}"); }
+
+class OpenAccount { public decimal Balance; }
+
+class SafeAccount
+{
+    public decimal Balance { get; private set; }
+    public void Deposit(decimal amount)
+    {
+        if (amount <= 0) throw new ArgumentException("Deposits must be positive");
+        Balance += amount;
+    }
+}
+```
+
+```text
+open field: -1000000
+safe: 100
+refused: Deposits must be positive
+```
+
+</Run>
+
+<Run title="2. A backing field, get and set">
+
+```csharp
+var hero = new Hero { MaxHealth = 100 };
+hero.Health = 150;      Console.WriteLine($"set 150 -> {hero.Health}");
+hero.Health = -20;      Console.WriteLine($"set -20 -> {hero.Health}");
+hero.Health = 45;       Console.WriteLine($"set 45  -> {hero.Health}, alive {hero.IsAlive}, {hero.Percent}%");
+
+class Hero
+{
+    private int health = 100;
+    public int MaxHealth { get; init; } = 100;
+
+    public int Health
+    {
+        get => health;
+        set => health = Math.Clamp(value, 0, MaxHealth);
+    }
+
+    public bool IsAlive => health > 0;                 // computed
+    public int Percent => 100 * health / MaxHealth;    // computed
+}
+```
+
+```text
+set 150 -> 100
+set -20 -> 0
+set 45  -> 45, alive True, 45%
+```
+
+</Run>
+
+<Run title="3. The C# 14 field keyword">
+
+```csharp
+var p = new Profile();
+p.Name = "   Ana Lima  ";
+p.Age = 30;
+Console.WriteLine($"[{p.Name}] {p.Age}");
+
+try { p.Name = "   "; }
+catch (ArgumentException e) { Console.WriteLine(e.Message); }
+try { p.Age = 200; }
+catch (ArgumentOutOfRangeException e) { Console.WriteLine(e.Message.Split('\n')[0]); }
+
+class Profile
+{
+    public string Name
+    {
+        get;
+        set => field = string.IsNullOrWhiteSpace(value)
+            ? throw new ArgumentException("Name can't be blank")
+            : value.Trim();
+    } = "Unknown";
+
+    public int Age
+    {
+        get;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(value, 150);
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            field = value;
+        }
+    }
+}
+```
+
+```text
+[Ana Lima] 30
+Name can't be blank
+value ('200') must be less than or equal to '150'. (Parameter 'value')
+```
+
+</Run>
+
+Before C# 14 each of these needed its own `private string name;` field. With `field`, the property stays one tidy block.
+
+<Run title="4. init and required">
+
+```csharp
+var user = new User { Email = "ana@example.com", DisplayName = "Ana" };
+Console.WriteLine($"{user.DisplayName} <{user.Email}> joined {user.Joined:yyyy-MM-dd}");
+// user.Email = "x@y.z";                  // error CS8852: init-only property
+// var nobody = new User();               // error CS9035: required member 'Email' must be set
+
+var copy = new User { Email = user.Email, DisplayName = "Ana L." };
+Console.WriteLine($"{copy.DisplayName} has the same email: {copy.Email == user.Email}");
+
+class User
+{
+    public required string Email { get; init; }
+    public string DisplayName { get; init; } = "";
+    public DateOnly Joined { get; } = new DateOnly(2026, 12, 21);
+}
+```
+
+```text
+Ana <ana@example.com> joined 2026-12-21
+Ana L. has the same email: True
+```
+
+</Run>
+
+<Run title="5. readonly fields and primary constructors">
+
+```csharp
+var circle = new Circle(2.5);
+Console.WriteLine($"r {circle.Radius}, area {circle.Area:F2}, circumference {circle.Circumference:F2}");
+
+var enemy = new Enemy("Goblin", 30);
+enemy.Hit(12); enemy.Hit(25);
+Console.WriteLine(enemy);
+
+class Circle(double radius)
+{
+    public double Radius { get; } = radius > 0 ? radius : throw new ArgumentOutOfRangeException(nameof(radius));
+    public double Area => Math.PI * Radius * Radius;
+    public double Circumference => 2 * Math.PI * Radius;
+}
+
+class Enemy(string kind, int maxHp)
+{
+    private readonly string kind = kind;
+    private readonly int maxHp = maxHp;
+    private int hp = maxHp;
+
+    public void Hit(int damage) => hp = Math.Max(0, hp - damage);
+    public override string ToString() => $"{kind}: {hp}/{maxHp}{(hp == 0 ? " defeated" : "")}";
+}
+```
+
+```text
+r 2.5, area 19.63, circumference 15.71
+Goblin: 0/30 defeated
+```
+
+</Run>
+
+`Enemy` copies its parameters into `readonly` fields. If a method used the parameter `maxHp` directly *and* a field were also initialised from it, the compiler would warn (CS9124) that the value was being stored twice, once in your field and once in a hidden one. Overriding `ToString` decides what an object looks like when printed; Types 4 explains `override`.
+
+<Run title="6. Keeping two values in step">
+
+```csharp
+var r = new Rect(4, 3);
+Console.WriteLine(r);
+r.Width = 10;
+Console.WriteLine(r);
+r.Area = 60;          // keeps the shape's proportions, changes both sides
+Console.WriteLine(r);
+
+class Rect(double width, double height)
+{
+    public double Width { get; set; } = width;
+    public double Height { get; set; } = height;
+
+    public double Area
+    {
+        get => Width * Height;
+        set
+        {
+            double scale = Math.Sqrt(value / Area);
+            Width *= scale;
+            Height *= scale;
+        }
+    }
+
+    public override string ToString() => $"{Width:0.##} x {Height:0.##} = {Area:0.##}";
+}
+```
+
+```text
+4 x 3 = 12
+10 x 3 = 30
+14.14 x 4.24 = 60
+```
+
+</Run>
+
+A setter can do far more than store a value. Here setting `Area` resizes both sides, and callers just write `r.Area = 60`.
+
+## <span class="sec-tag">The project</span>A Temperature that refuses impossible values
+
+Nothing can be colder than absolute zero, 0 kelvin or −273.15 °C. This type stores one value in kelvin, offers Celsius and Fahrenheit as properties that convert on the way in and out, and refuses anything below absolute zero however it's given.
+
+<Run title="7. Temperature">
+
+```csharp
+var t = Temperature.FromCelsius(21);
+Console.WriteLine(t);
+t.Fahrenheit = 32;
+Console.WriteLine($"{t}  freezing? {t.IsFreezing}");
+t.Celsius = 100;
+Console.WriteLine(t);
+
+foreach (double c in new[] { -273.15, -300 })
+{
+    try { Console.WriteLine(Temperature.FromCelsius(c)); }
+    catch (ArgumentOutOfRangeException) { Console.WriteLine($"{c} C is below absolute zero, refused"); }
+}
+
+var oven = Temperature.FromFahrenheit(400);
+Console.WriteLine($"oven: {oven.Celsius:F1} C");
+
+class Temperature
+{
+    public const double AbsoluteZeroC = -273.15;
+
+    public double Kelvin
+    {
+        get;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            field = value;
+        }
+    }
+
+    public double Celsius
+    {
+        get => Kelvin + AbsoluteZeroC;
+        set => Kelvin = value - AbsoluteZeroC;
+    }
+
+    public double Fahrenheit
+    {
+        get => Celsius * 9 / 5 + 32;
+        set => Celsius = (value - 32) * 5 / 9;
+    }
+
+    public bool IsFreezing => Celsius <= 0;
+
+    private Temperature() { }                                  // only the factory methods create one
+    public static Temperature FromCelsius(double c) => new() { Celsius = c };
+    public static Temperature FromFahrenheit(double f) => new() { Fahrenheit = f };
+
+    public override string ToString() => $"{Celsius:0.##} C = {Fahrenheit:0.##} F = {Kelvin:0.##} K";
+}
+```
+
+```text
+21 C = 69.8 F = 294.15 K
+0 C = 32 F = 273.15 K  freezing? True
+100 C = 212 F = 373.15 K
+-273.15 C = -459.67 F = 0 K
+-300 C is below absolute zero, refused
+oven: 204.4 C
+```
+
+</Run>
+
+All three properties funnel into the `Kelvin` setter, so the rule lives in exactly one place. The private constructor plus two named *factory methods* make the calls read clearly: `FromCelsius(21)` can't be confused with 21 kelvin.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does public int Score { get; private set; } allow?", o:["Anyone can read and change Score","Anyone can read Score; only code in the class can change it","Only the class can read it","Nothing; it doesn't compile"], a:1, w:"Each accessor can have its own access. A private set is the usual way to expose read-only state that the class updates."},
+{q:"In a property's set accessor, what is value?", o:["The old value","The value being assigned","Always null","The backing field"], a:1, w:"value is the implicit parameter holding what the caller assigned."},
+{q:"What does the C# 14 field keyword refer to?", o:["Any field in the class","The compiler-generated backing field of the property it's used in","A static field","The first field declared"], a:1, w:"field lets you add logic to one accessor of an auto-property without declaring the backing field yourself."},
+{q:"A property is declared { get; init; }. When can it be set?", o:["Any time","Only in a constructor or an object initializer","Never","Only by derived classes"], a:1, w:"init allows setting during construction, then the property is read-only."},
+{q:"public bool IsAlive => Health > 0; is an example of what?", o:["A field","A computed, get-only property","A constant","A constructor"], a:1, w:"The expression is evaluated every time IsAlive is read, so it's always up to date and takes no storage."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A volume control
+
+Write `Volume` with an `int Level` property that's always between 0 and 10 (values outside are clamped, not rejected), a `Muted` property, and a computed `Effective` property that's 0 when muted and `Level` otherwise. Show that unmuting brings back the old level.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Volume">
+
+```csharp
+var v = new Volume { Level = 7 };
+v.Level += 8;
+Console.WriteLine($"level {v.Level}, effective {v.Effective}");
+v.Muted = true;
+Console.WriteLine($"muted: effective {v.Effective}");
+v.Muted = false;
+Console.WriteLine($"unmuted: effective {v.Effective}");
+v.Level = -3;
+Console.WriteLine($"level {v.Level}");
+
+class Volume
+{
+    public int Level { get; set => field = Math.Clamp(value, 0, 10); }
+    public bool Muted { get; set; }
+    public int Effective => Muted ? 0 : Level;
+}
+```
+
+```text
+level 10, effective 10
+muted: effective 0
+unmuted: effective 10
+level 0
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Change the storage, not the callers
+
+A `Duration` class stores minutes in a public property `Minutes { get; set; }` and offers `Hours` as a computed property. Change it to store *seconds* privately instead, keeping `Minutes` and `Hours` working exactly as before for callers, and add a `Seconds` property.
+
+<details>
+<summary>Show a solution</summary>
+
+Callers only ever see the properties, so the storage can change freely. That's the payoff of encapsulation.
+
+<Run title="Duration">
+
+```csharp
+var d = new Duration { Minutes = 90 };
+Console.WriteLine($"{d.Minutes} min = {d.Hours} h = {d.Seconds} s");
+d.Hours = 0.25;
+Console.WriteLine($"{d.Minutes} min = {d.Seconds} s");
+
+class Duration
+{
+    private long seconds;
+    public long Seconds { get => seconds; set => seconds = Math.Max(0, value); }
+    public double Minutes { get => seconds / 60.0; set => Seconds = (long)Math.Round(value * 60); }
+    public double Hours { get => seconds / 3600.0; set => Seconds = (long)Math.Round(value * 3600); }
+}
+```
+
+```text
+90 min = 1.5 h = 5400 s
+15 min = 900 s
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A required, validated settings object
+
+Write `GameSettings` with a `required string PlayerName { get; init; }` (not blank), `int Width { get; init; } = 1920` and `Height = 1080` (both at least 320), and a computed `AspectRatio` string such as `16:9`, using the greatest common divisor. Show valid settings and one that's refused.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Settings">
+
+```csharp
+var s = new GameSettings { PlayerName = "Ana" };
+Console.WriteLine($"{s.PlayerName}: {s.Width}x{s.Height} ({s.AspectRatio})");
+var wide = new GameSettings { PlayerName = "Bo", Width = 2560, Height = 1080 };
+Console.WriteLine($"{wide.PlayerName}: {wide.Width}x{wide.Height} ({wide.AspectRatio})");
+try { _ = new GameSettings { PlayerName = "Cy", Width = 100 }; }
+catch (ArgumentOutOfRangeException) { Console.WriteLine("Width 100 refused"); }
+
+class GameSettings
+{
+    public required string PlayerName
+    {
+        get;
+        init => field = string.IsNullOrWhiteSpace(value) ? throw new ArgumentException("Name required") : value;
+    }
+    public int Width { get; init => field = value >= 320 ? value : throw new ArgumentOutOfRangeException(nameof(Width)); } = 1920;
+    public int Height { get; init => field = value >= 320 ? value : throw new ArgumentOutOfRangeException(nameof(Height)); } = 1080;
+
+    public string AspectRatio
+    {
+        get
+        {
+            int g = Gcd(Width, Height);
+            return $"{Width / g}:{Height / g}";
+        }
+    }
+    private static int Gcd(int a, int b) => b == 0 ? a : Gcd(b, a % b);
+}
+```
+
+```text
+Ana: 1920x1080 (16:9)
+Bo: 2560x1080 (64:27)
+Width 100 refused
+```
+
+</Run>
+
+</details>
+</div>
