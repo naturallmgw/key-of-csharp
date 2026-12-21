@@ -12,7 +12,7 @@ export const LEVELS = {
 export const T = [
 {id:'f',num:'I',name:'Foundations',tag:'Basics',blurb:'Everything you need to write real programs: the tools, types, control flow, methods, strings, collections and errors. Start here even if you know another language, because C# has its own habits.',mods:[
 ['f1','Your first C# program','b','What .NET is; installing the .NET SDK; dotnet new, run and build; top-level statements; Visual Studio, VS Code and Rider; what actually runs when you press Run','Hello, World three ways, then look at the IL it turns into','hello'],
-['f2','Variables and built-in types','b','int, long, double, decimal, bool, char and string; var; literals and digit separators; const; implicit and explicit conversions; overflow and checked','A unit converter that never loses a cent, thanks to decimal'],
+['f2','Variables and built-in types','b','int, long, double, decimal, bool, char and string; var; literals and digit separators; const; implicit and explicit conversions; overflow and checked','A unit converter that never loses a cent, thanks to decimal','variables-and-types'],
 ['f3','Operators and expressions','b','Arithmetic and integer division, %, compound assignment, ++ and --, comparisons, && and || short-circuiting, the ternary operator, ?? and ?., precedence','A bill splitter with tips and rounding'],
 ['f4','Control flow','b','if and else, switch statements, a first look at switch expressions, while, do, for and foreach, break and continue','A number-guessing game with a play-again loop'],
 ['f5','Methods','b','Parameters and return values, overloading, optional and named arguments, ref, out and in, params, expression-bodied members, local functions, recursion','A small math helper library with tests you run by hand'],

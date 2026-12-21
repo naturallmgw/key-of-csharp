@@ -31,7 +31,7 @@ function hl(src){
 }
 
 /* ---------- copy buttons on every code block ---------- */
-const LANG={asm:'IL',csharp:'C#',cs:'C#',shell:'Terminal',sh:'Terminal',bash:'Terminal',json:'JSON',xml:'XML',il:'IL'};
+const LANG={text:'Output',asm:'IL',csharp:'C#',cs:'C#',shell:'Terminal',sh:'Terminal',bash:'Terminal',json:'JSON',xml:'XML',il:'IL'};
 $$('pre.astro-code').forEach(pre=>{
   const cb=document.createElement('div');cb.className='cb';
   pre.parentNode.insertBefore(cb,pre);cb.appendChild(pre);
@@ -164,7 +164,8 @@ const QUIZ={
   ['A class has a field of struct type Point. Where do that Point\'s X and Y live?',['Always on the stack','Inline, inside the class object on the heap','In a separate box on the heap','In the method table'],1,'Value types live wherever they are declared. As a local they usually sit on the stack (or in a register); as a field they are stored inline inside the object that contains them.'],
  ]};
 function quiz(el){
-  const qs=QUIZ[el.dataset.q];if(!qs)return;
+  // data-json (from the Quiz component: {q,o,a,w}) or data-q (a set in QUIZ above: [q,o,a,w])
+  const qs=el.dataset.json?JSON.parse(el.dataset.json).map(x=>[x.q,x.o,x.a,x.w]):QUIZ[el.dataset.q];if(!qs)return;
   let right=0,answered=0;
   el.innerHTML=qs.map((q,i)=>`<div class="qq" data-i="${i}"><p class="q"><span class="qn">${i+1}.</span>${esc(q[0])}</p><div class="opts">${q[1].map((o,j)=>`<button type="button" data-j="${j}">${esc(o)}</button>`).join('')}</div><p class="fb" aria-live="polite"></p></div>`).join('')+'<p class="qscore" aria-live="polite"></p>';
   el.addEventListener('click',e=>{
@@ -178,6 +179,47 @@ function quiz(el){
   });
 }
 
+
+/* ---------- runnable programs: sent to Compiler Explorer (godbolt.org), which builds and runs them on .NET 10 ---------- */
+const CE={id:'dotnet100csharpcoreclr',lang:'csharp'};
+function runner(el){
+  const blocks=$$('.cb',el);if(!blocks.length)return;
+  const codeEl=$('code',blocks[0]),orig=codeEl.textContent;
+  let out=blocks[1];
+  if(out){out.classList.add('out');$('.copy',out)?.remove();const lg=$('.lang',out);if(lg)lg.textContent='Output';else{const t=document.createElement('span');t.className='lang';t.textContent='Output';out.appendChild(t)}}
+  else{out=document.createElement('div');out.className='cb out';out.innerHTML='<pre class="astro-code"><code></code></pre><span class="lang">Output</span>';blocks[0].after(out)}
+  const outCode=$('code',out)||$('pre',out);
+  const bar=document.createElement('div');bar.className='run-b';
+  bar.innerHTML='<button type="button" class="btn pri rb">Run it</button><button type="button" class="btn eb">Edit</button><button type="button" class="btn xb" hidden>Reset</button><a class="ce" target="_blank" rel="noopener">Open in Compiler Explorer ↗</a><span class="rs" aria-live="polite"></span>';
+  blocks[0].after(bar);
+  const [rb,eb,xb]=$$('button',bar),st=$('.rs',bar),ce=$('.ce',bar);
+  const src=()=>{const t=codeEl.innerText;return(t&&t.trim()?t:codeEl.textContent).replace(/\u00a0/g,' ')};
+  const link=()=>{const state={sessions:[{id:1,language:CE.lang,source:src(),compilers:[{id:CE.id,options:''}],executors:[{compiler:{id:CE.id,options:'',libs:[]},stdin:el.dataset.stdin||''}]}]};
+    ce.href='https://godbolt.org/clientstate/'+btoa(unescape(encodeURIComponent(JSON.stringify(state))));};
+  ce.addEventListener('mousedown',link);ce.addEventListener('focus',link);link();
+  eb.addEventListener('click',()=>{const on=codeEl.isContentEditable;codeEl.contentEditable=on?'false':'plaintext-only';
+    if(codeEl.contentEditable!=='plaintext-only'&&!on)codeEl.contentEditable='true';
+    eb.textContent=on?'Edit':'Done editing';xb.hidden=false;if(!on)codeEl.focus();el.classList.toggle('editing',!on)});
+  codeEl.addEventListener('keydown',e=>{if(e.key==='Tab'){e.preventDefault();document.execCommand('insertText',false,'    ')}});
+  xb.addEventListener('click',()=>{codeEl.textContent=orig;codeEl.contentEditable='false';el.classList.remove('editing');eb.textContent='Edit';xb.hidden=true});
+  rb.addEventListener('click',async()=>{
+    rb.disabled=true;st.textContent='Building and running on Compiler Explorer…';out.classList.remove('err');
+    try{
+      const r=await fetch(`https://godbolt.org/api/compiler/${CE.id}/compile`,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},
+        body:JSON.stringify({source:src(),lang:CE.lang,allowStoreCodeDebug:false,options:{userArguments:'',executeParameters:{args:[],stdin:el.dataset.stdin||''},compilerOptions:{executorRequest:true},filters:{execute:true},tools:[],libraries:[]}})});
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const j=await r.json(),t=a=>(a||[]).map(x=>x.text).join('\n').replace(/\x1b\[[0-9;]*[A-Za-z]/g,'');
+      const build=j.buildResult||{},bErr=t(build.stderr)||t(build.stdout);
+      let text='';
+      if(j.didExecute===false||(build.code&&build.code!==0)){text=bErr||t(j.stderr)||'The program did not build.';out.classList.add('err');st.textContent='It did not build. The messages are below.'}
+      else{text=t(j.stdout);const e=t(j.stderr);if(e)text+=(text?'\n':'')+e;
+        st.textContent=`Exit code ${j.code}`+(j.code?' (not 0, so the program reported an error or crashed)':'')+'.';if(j.code)out.classList.add('err')}
+      outCode.textContent=text.replace(/\/app\//g,'')||'(no output)';out.dataset.live='1';
+    }catch(e){st.textContent='Compiler Explorer could not be reached just now. The output shown is from our own run.'}
+    rb.disabled=false;
+  });
+}
+$$('.run').forEach(runner);
 $$('.pipe').forEach(pipe);$$('.stepper').forEach(stepper);$$('.flow').forEach(flow);$$('.quiz').forEach(quiz);
 
 /* ---------- progress ---------- */

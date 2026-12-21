@@ -1,0 +1,19 @@
+---
+// A C# program students can run. Put the code fence first and the output it prints second:
+//   <Run title="1. Hello">
+//   ```csharp
+//   Console.WriteLine("Hi");
+//   ```
+//   ```text
+//   Hi
+//   ```
+//   </Run>
+// Programs are C# 14 on .NET 10 with top-level statements and the usual implicit usings.
+// stdin: text fed to Console.ReadLine (\n between lines). check: "skip" (only compile), "nowarn".
+// tools/check.py compiles and runs every Run block and compares the output.
+const { title, stdin = '' } = Astro.props;
+---
+<div class="run" data-stdin={stdin}>
+  <div class="run-h"><span class="run-t">{title}</span><span class="run-l">C# 14 · .NET 10</span></div>
+  <slot />
+</div>

@@ -1,0 +1,469 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Variables and built-in types"
+track: f
+module: f2
+meta: about 45 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A variable is a named place to keep a value, and its type decides how many bytes that place has and what the bytes mean. You'll meet every built-in type you need day to day, learn when var is fine, see what happens when a number is too big for its type, and find out why money belongs in decimal. The project is a unit converter that never loses a cent."
+next:
+  href: lessons/linq/
+  label: "Next: LINQ"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A type is a size and a meaning
+
+<Fig name="f2-types" wide caption="The common built-in types and how many bytes each one takes. The same four bytes mean a whole number in an <code>int</code> and a fraction in a <code>float</code>; the type tells C# which. <code>string</code> is different: the variable holds a reference, and the text itself lives on the heap." />
+
+Three ideas carry this lesson:
+
+1. **Every variable has one type, fixed when you declare it.** C# is *statically typed*: the compiler knows the type of every variable before the program runs, and it refuses code that mixes types in ways that could lose data.
+2. **Whole numbers and fractions are stored differently.** `int` and `long` are exact but have a range. `double` covers huge ranges but stores binary fractions, so 0.1 is only approximately 0.1. `decimal` stores base-ten digits exactly, which is what money needs.
+3. **Converting is safe one way and needs your say-so the other way.** Going from a smaller type to a bigger one happens by itself. Going the other way could lose data, so you must write a cast and accept the risk.
+
+## <span class="sec-tag">The theory</span>Declaring, choosing and converting
+
+### Declaring a variable
+
+```csharp
+int lives = 3;              // type, name, initial value
+double speed = 4.5;
+string name = "Ana";
+bool isAlive = true;
+char grade = 'A';           // single quotes for one character
+
+var score = 100;            // the compiler works out the type: int
+var ratio = 0.75;           // double
+```
+
+`var` does not mean "any type". The type is still fixed, the compiler just reads it from the right-hand side, so `var score = 100;` is exactly `int score = 100;`. Use `var` when the type is obvious from the right-hand side (`var list = new List<string>();`) and spell the type out when it isn't.
+
+A local variable must be given a value before you read it. The compiler tracks this, so reading an unset local is a compile error, not a surprise at run time.
+
+### The built-in types you will use
+
+| Type | Size | Holds | Example literal |
+|---|---|---|---|
+| `int` | 4 bytes | whole numbers from about −2.1 billion to 2.1 billion | `42`, `-7`, `1_000_000` |
+| `long` | 8 bytes | whole numbers up to about 9.2 quintillion | `9_000_000_000L` |
+| `double` | 8 bytes | fractions, about 15 to 16 significant digits | `3.14`, `1e-9` |
+| `float` | 4 bytes | fractions, about 7 digits (Unity uses it everywhere) | `3.14f` |
+| `decimal` | 16 bytes | base-ten fractions, 28 to 29 digits, exact for money | `19.99m` |
+| `bool` | 1 byte | `true` or `false` | `true` |
+| `char` | 2 bytes | one UTF-16 code unit | `'x'`, `'\n'` |
+| `string` | a reference | text of any length | `"hello"` |
+
+There are also `byte` (0 to 255), `sbyte`, `short`, `ushort`, `uint`, `ulong`, and since .NET 7 `Int128` and `Half`. You'll reach for them when a file format or an API asks for one.
+
+The suffix on a literal sets its type: `L` for `long`, `f` for `float`, `m` for `decimal`, `u` for unsigned. Without one, a whole number is `int` and a number with a point is `double`. Underscores are ignored, so `1_000_000` is just easier to read.
+
+### Constants
+
+`const double Gravity = 9.81;` declares a value that can never change. The compiler copies the value into every place that uses it, so constants are limited to numbers, `bool`, `char`, `string` and `null`. For values computed at run time you'll use `readonly` fields, which come in Types 2.
+
+### Conversions
+
+- **Implicit (widening):** `int` to `long`, `int` to `double`, `float` to `double`. Every value fits, so it just happens.
+- **Explicit (narrowing):** `double` to `int`, `long` to `int`. You write a cast, `(int)3.99`, and the fraction is *cut off*, not rounded, giving 3.
+- **Parsing text:** `int.Parse("42")` turns a string into a number and throws if it can't. `int.TryParse(text, out int n)` returns `false` instead of throwing, which is what you want for user input.
+- **Rounding:** `Math.Round(2.5)` gives 2, because .NET rounds halves to the nearest even number by default ("banker's rounding"). Pass `MidpointRounding.AwayFromZero` if you want 3.
+
+### Overflow
+
+An `int` has 32 bits. Add one to `int.MaxValue` and it *wraps around* to `int.MinValue`, silently, because checking every addition would slow down all code. Wrap an expression in `checked(...)` or a `checked { }` block and the same addition throws an `OverflowException` instead. You can turn checking on for a whole project with `<CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>` in the `.csproj`.
+
+<Callout kind="core">
+<code>int</code> is just a nickname. The real type is <code>System.Int32</code>, a struct in the base class library, and <code>string</code> is <code>System.String</code>, a class. That's why a plain number has methods: <code>42.ToString()</code>, <code>int.MaxValue</code>, <code>int.Parse</code>. Numbers and <code>bool</code> are value types, stored directly in the variable; <code>string</code> is a reference type, so the variable holds an address and the characters live on the managed heap. Core 3 opens up exactly what that difference means in memory.
+</Callout>
+
+## <span class="sec-tag">The code</span>Types at work
+
+<Run title="1. Declaring variables and asking their type">
+
+```csharp
+int lives = 3;
+long population = 8_100_000_000L;
+double gravity = 9.81;
+float speed = 4.5f;
+decimal price = 19.99m;
+bool isAlive = true;
+char grade = 'A';
+string name = "Ana";
+var score = 100;
+
+Console.WriteLine($"{lives} lives, {population} people, gravity {gravity}");
+Console.WriteLine($"speed {speed}, price {price}, alive {isAlive}, grade {grade}, name {name}");
+Console.WriteLine($"var score is really a {score.GetType().Name}");
+Console.WriteLine($"population is a {population.GetType().Name}, price is a {price.GetType().Name}");
+Console.WriteLine($"int goes from {int.MinValue} to {int.MaxValue}");
+Console.WriteLine($"long goes up to {long.MaxValue}");
+Console.WriteLine($"sizes in bytes: int {sizeof(int)}, long {sizeof(long)}, double {sizeof(double)}, decimal {sizeof(decimal)}, char {sizeof(char)}");
+```
+
+```text
+3 lives, 8100000000 people, gravity 9.81
+speed 4.5, price 19.99, alive True, grade A, name Ana
+var score is really a Int32
+population is a Int64, price is a Decimal
+int goes from -2147483648 to 2147483647
+long goes up to 9223372036854775807
+sizes in bytes: int 4, long 8, double 8, decimal 16, char 2
+```
+
+</Run>
+
+`GetType().Name` shows the real .NET names: `int` is `Int32` and `long` is `Int64`. Notice `True` with a capital T: that's how `bool.ToString()` writes it.
+
+<Run title="2. Why 0.1 + 0.2 isn't 0.3 in a double">
+
+```csharp
+double a = 0.1 + 0.2;
+Console.WriteLine(a == 0.3);
+Console.WriteLine(a.ToString("R"));          // show every digit it really holds
+
+decimal b = 0.1m + 0.2m;
+Console.WriteLine(b == 0.3m);
+Console.WriteLine(b);
+
+// Adding ten cents ten times
+double d = 0;
+decimal m = 0;
+for (int i = 0; i < 10; i++) { d += 0.10; m += 0.10m; }
+Console.WriteLine($"double: {d:R}  decimal: {m}");
+
+// The right way to compare doubles: allow a tiny difference
+Console.WriteLine(Math.Abs(a - 0.3) < 1e-9);
+```
+
+```text
+False
+0.30000000000000004
+True
+0.3
+double: 0.9999999999999999  decimal: 1.00
+True
+```
+
+</Run>
+
+`double` stores numbers as binary fractions, and 0.1 has no exact binary form, the same way 1/3 has no exact decimal form. The error is tiny, but it shows up in comparisons and in sums of money. `decimal` stores base-ten digits, so `0.10m` is exactly ten cents. It even keeps the trailing zero: `1.00`. Use `double` for physics, graphics and science, `float` in Unity, and `decimal` for money.
+
+<Run title="3. Conversions: implicit, cast, parse">
+
+```csharp
+int whole = 7;
+long big = whole;            // implicit: every int fits in a long
+double asDouble = whole;     // implicit
+Console.WriteLine($"{big} {asDouble}");
+
+double price = 3.99;
+int cut = (int)price;        // explicit: the fraction is cut off
+Console.WriteLine($"(int)3.99 = {cut}");
+Console.WriteLine($"(int)-3.99 = {(int)-3.99}");
+
+Console.WriteLine($"Math.Round(2.5) = {Math.Round(2.5)}, Math.Round(3.5) = {Math.Round(3.5)}");
+Console.WriteLine($"AwayFromZero: {Math.Round(2.5, MidpointRounding.AwayFromZero)}");
+
+int parsed = int.Parse("42");
+Console.WriteLine(parsed + 1);
+
+foreach (string text in new[] { "123", "12.5", "abc", "" })
+{
+    if (int.TryParse(text, out int n)) Console.WriteLine($"\"{text}\" -> {n}");
+    else Console.WriteLine($"\"{text}\" is not a whole number");
+}
+
+Console.WriteLine(Convert.ToInt32(3.5));   // Convert rounds (to even), a cast truncates
+Console.WriteLine((char)65);
+Console.WriteLine((int)'a');
+```
+
+```text
+7 7
+(int)3.99 = 3
+(int)-3.99 = -3
+Math.Round(2.5) = 2, Math.Round(3.5) = 4
+AwayFromZero: 3
+43
+"123" -> 123
+"12.5" is not a whole number
+"abc" is not a whole number
+"" is not a whole number
+4
+A
+97
+```
+
+</Run>
+
+A cast truncates towards zero; `Convert.ToInt32` rounds. A `char` is a number underneath (its UTF-16 code), which is why `(char)65` is `A`.
+
+<Run title="4. Overflow: silent wrap, or an exception with checked">
+
+```csharp
+int max = int.MaxValue;
+int wrapped = max + 1;
+Console.WriteLine($"{max} + 1 = {wrapped}");
+
+byte b = 250;
+b += 10;
+Console.WriteLine($"byte 250 + 10 = {b}");
+
+try
+{
+    int boom = checked(max + 1);
+    Console.WriteLine(boom);
+}
+catch (OverflowException e)
+{
+    Console.WriteLine($"checked: {e.Message}");
+}
+
+long safe = (long)max + 1;   // widen first, then add
+Console.WriteLine($"as a long: {safe}");
+
+double huge = double.MaxValue * 2;
+Console.WriteLine($"double overflow gives {huge}");
+Console.WriteLine($"0.0 / 0.0 gives {0.0 / 0.0}");
+```
+
+```text
+2147483647 + 1 = -2147483648
+byte 250 + 10 = 4
+checked: Arithmetic operation resulted in an overflow.
+as a long: 2147483648
+double overflow gives Infinity
+0.0 / 0.0 gives NaN
+```
+
+</Run>
+
+Whole numbers wrap around: 250 + 10 is 260, which is 4 more than a byte can hold, so you get 4. Doubles never wrap; they go to infinity (printed as `Infinity`, or `∞` on computers set to some languages) or to `NaN`, "not a number". Integer division by zero throws, but floating-point division by zero gives infinity.
+
+<Run title="5. const, default values and the char type">
+
+```csharp
+const double Gravity = 9.81;
+const string Title = "Key of C#";
+const int SecondsPerHour = 60 * 60;          // worked out by the compiler
+
+Console.WriteLine($"{Title}: g = {Gravity}, an hour is {SecondsPerHour} s");
+
+Console.WriteLine($"default(int) = {default(int)}");
+Console.WriteLine($"default(bool) = {default(bool)}");
+Console.WriteLine($"default(double) = {default(double)}");
+string? nothing = default;
+Console.WriteLine($"default(string) is null: {nothing is null}");
+
+char c = 'g';
+Console.WriteLine($"{c} upper: {char.ToUpper(c)}, letter? {char.IsLetter(c)}, digit? {char.IsDigit('7')}");
+char next = (char)(c + 1);
+Console.WriteLine($"after {c} comes {next}");
+Console.WriteLine($"'7' as a number: {'7' - '0'}");
+```
+
+```text
+Key of C#: g = 9.81, an hour is 3600 s
+default(int) = 0
+default(bool) = False
+default(double) = 0
+default(string) is null: True
+g upper: G, letter? True, digit? True
+after g comes h
+'7' as a number: 7
+```
+
+</Run>
+
+Every type has a *default value*: zero for numbers, `false` for `bool`, `'\0'` for `char` and `null` for reference types such as `string`. Fields and array elements start at their default; local variables must be assigned before use.
+
+## <span class="sec-tag">The project</span>A unit converter that never loses a cent
+
+The converter handles lengths with `double`, where tiny errors don't matter, and prices with `decimal`, where they do. It parses the user's input with `TryParse`, so a typo never crashes it.
+
+<Run title="6. The unit converter" stdin="5\nkm\n12.40\n3">
+
+```csharp
+using System.Globalization;
+
+var inv = CultureInfo.InvariantCulture;
+
+Console.Write("Distance: ");
+string? distText = Console.ReadLine();
+Console.Write("Unit (km or mi): ");
+string unit = (Console.ReadLine() ?? "").Trim().ToLower();
+
+if (!double.TryParse(distText, NumberStyles.Float, inv, out double dist))
+{
+    Console.WriteLine("That isn't a number.");
+    return;
+}
+
+const double KmPerMile = 1.609344;
+double km = unit == "mi" ? dist * KmPerMile : dist;
+double miles = km / KmPerMile;
+Console.WriteLine();
+Console.WriteLine($"{dist} {unit} = {km:F2} km = {miles:F2} mi");
+
+Console.Write("Price per ticket: ");
+decimal.TryParse(Console.ReadLine(), NumberStyles.Number, inv, out decimal price);
+Console.Write("How many people: ");
+int.TryParse(Console.ReadLine(), out int people);
+
+decimal total = price * people;
+decimal each = Math.Round(total / 7, 2);          // seven days of the trip
+decimal check = each * 7;
+Console.WriteLine();
+Console.WriteLine($"Total {total} for {people} people");
+Console.WriteLine($"Per day over 7 days: {each}");
+Console.WriteLine($"Seven days of that: {check}, off by {total - check}");
+```
+
+```text
+Distance: Unit (km or mi): 
+5 km = 5.00 km = 3.11 mi
+Price per ticket: How many people: 
+Total 37.20 for 3 people
+Per day over 7 days: 5.31
+Seven days of that: 37.17, off by 0.03
+```
+
+</Run>
+
+Even exact `decimal` arithmetic can't split 37.20 into seven equal amounts of whole cents. The program doesn't hide that; it shows the 3 cents left over, so you can decide who pays them. That's the honest way to handle money: exact types, explicit rounding, and no remainder disappearing. Passing `CultureInfo.InvariantCulture` makes the program read `12.40` the same way on every computer, whatever language it's set to; Foundations 6 explains cultures.
+
+<Callout kind="tip">
+In Unity you'll see <code>float</code> everywhere, because positions and rotations are <code>Vector3</code> values made of three floats and GPUs work in single precision. Write <code>0.5f</code>, not <code>0.5</code>, or the compiler will refuse to put a double into a float.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What type does var x = 10; give x?", o:["object","dynamic","int","long"], a:2, w:"var reads the type from the right-hand side. A whole-number literal without a suffix is an int."},
+{q:"What does (int)7.9 give?", o:["8","7","It throws","7.9"], a:1, w:"A cast to int cuts off the fraction, moving towards zero. Use Math.Round or Convert.ToInt32 if you want rounding."},
+{q:"Which type should hold a shop's prices?", o:["float","double","decimal","int"], a:2, w:"decimal stores base-ten digits exactly, so 0.10m really is ten cents. float and double store binary fractions and drift."},
+{q:"int x = int.MaxValue; x = x + 1; What is x now, outside a checked block?", o:["It throws OverflowException","int.MinValue","0","int.MaxValue"], a:1, w:"Integer arithmetic wraps around silently by default. Use checked to get an exception instead."},
+{q:"Why does double d = 0.1 + 0.2; d == 0.3 give false?", o:["A compiler bug","0.1 and 0.2 have no exact binary form, so the sum is 0.30000000000000004","== doesn't work on doubles","The addition is done as int"], a:1, w:"Binary floating point can't store 0.1 exactly. Compare doubles with a tolerance, or use decimal when exactness matters."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Seconds to a readable time
+
+Read a number of seconds (for example 98765) and print it as days, hours, minutes and seconds. Use integer division `/` and remainder `%`. Then try 3 billion seconds: what goes wrong with `int`, and how do you fix it?
+
+<details>
+<summary>Show a solution</summary>
+
+3 billion doesn't fit in an `int` (the maximum is about 2.1 billion), so `int.Parse` throws an `OverflowException`. Use `long` throughout.
+
+<Run title="Seconds to days, hours, minutes" stdin="98765">
+
+```csharp
+Console.Write("Seconds: ");
+long total = long.Parse(Console.ReadLine() ?? "0");
+
+long days = total / 86_400;
+long hours = total % 86_400 / 3_600;
+long minutes = total % 3_600 / 60;
+long seconds = total % 60;
+Console.WriteLine();
+Console.WriteLine($"{total} s = {days} d {hours} h {minutes} min {seconds} s");
+
+long three = 3_000_000_000;
+Console.WriteLine($"3 billion seconds is about {three / 86_400 / 365} years");
+Console.WriteLine(int.TryParse("3000000000", out _) ? "fits in int" : "too big for int");
+```
+
+```text
+Seconds: 
+98765 s = 1 d 3 h 26 min 5 s
+3 billion seconds is about 95 years
+too big for int
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Average without losing the fraction
+
+This prints 2, but the average of 2, 3 and 3 is 2.67. Find the problem and fix it, then print the answer to two decimal places.
+
+```csharp
+int a = 2, b = 3, c = 3;
+double avg = (a + b + c) / 3;
+Console.WriteLine(avg);
+```
+
+<details>
+<summary>Show a solution</summary>
+
+`(a + b + c) / 3` is `int` divided by `int`, so the division is done in whole numbers *before* the result is stored in the `double`. Make one side a `double` first.
+
+<Run title="A correct average">
+
+```csharp
+int a = 2, b = 3, c = 3;
+double wrong = (a + b + c) / 3;
+double right = (a + b + c) / 3.0;
+double alsoRight = (double)(a + b + c) / 3;
+Console.WriteLine($"{wrong} {right:F2} {alsoRight:F2}");
+```
+
+```text
+2 2.67 2.67
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>The range of every type
+
+Print the minimum and maximum of `byte`, `short`, `int`, `long`, `float`, `double` and `decimal` in a neat table, using their `MinValue` and `MaxValue`. Which one has the largest maximum, and which can store the most digits exactly?
+
+<details>
+<summary>Show a solution</summary>
+
+`double` reaches the largest numbers (about 1.8 × 10<sup>308</sup>) but keeps only about 16 digits. `decimal` has a much smaller range, about 7.9 × 10<sup>28</sup>, but every one of its 28 to 29 digits is exact.
+
+<Run title="Type ranges">
+
+```csharp
+Console.WriteLine($"{"type",-8}{"min",32}{"max",32}");
+Console.WriteLine($"{"byte",-8}{byte.MinValue,32}{byte.MaxValue,32}");
+Console.WriteLine($"{"short",-8}{short.MinValue,32}{short.MaxValue,32}");
+Console.WriteLine($"{"int",-8}{int.MinValue,32}{int.MaxValue,32}");
+Console.WriteLine($"{"long",-8}{long.MinValue,32}{long.MaxValue,32}");
+Console.WriteLine($"{"float",-8}{float.MinValue,32}{float.MaxValue,32}");
+Console.WriteLine($"{"double",-8}{double.MinValue,32}{double.MaxValue,32}");
+Console.WriteLine($"{"decimal",-8}{decimal.MinValue,32}{decimal.MaxValue,32}");
+```
+
+```text
+type                                 min                             max
+byte                                   0                             255
+short                             -32768                           32767
+int                          -2147483648                      2147483647
+long                -9223372036854775808             9223372036854775807
+float                     -3.4028235E+38                   3.4028235E+38
+double          -1.7976931348623157E+308         1.7976931348623157E+308
+decimal   -79228162514264337593543950335   79228162514264337593543950335
+```
+
+</Run>
+
+</details>
+</div>

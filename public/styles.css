@@ -335,3 +335,39 @@ details>*:not(summary){margin-left:16px;margin-right:16px}
 
 /* link to the companion Unity site, under the Applied track */
 .companion{margin:10px 0 0;font-size:15px}.companion a{font-weight:600}
+
+/* ---------- full lessons: sections, figures, callouts, runnable programs, exercises ---------- */
+.sec-tag{display:block;font:700 12px var(--ff-m);letter-spacing:.14em;text-transform:uppercase;color:var(--tc);margin-bottom:6px}
+.lbody h2:has(.sec-tag)::before{content:none}
+.fig{margin:22px 0 26px;padding:18px;border:1px solid var(--line);border-radius:16px;background:var(--card);box-shadow:var(--shadow)}
+.fig .svg svg{display:block;width:100%;height:auto;color:var(--ink);font-family:var(--ff-m)}
+.fig figcaption{margin-top:12px;font-size:14.5px;color:var(--mute)}
+.fig figcaption b{color:var(--ink)}
+.callout{margin:22px 0;padding:14px 18px;border:1px solid var(--line);border-left:4px solid var(--tc);border-radius:12px;background:var(--card)}
+.callout .ct{margin:0 0 6px;font:700 12px var(--ff-m);letter-spacing:.12em;text-transform:uppercase;color:var(--tc)}
+.callout p:last-child{margin-bottom:0}
+.callout.warn{border-left-color:var(--bad)}.callout.warn .ct{color:var(--bad)}
+.callout.tip{border-left-color:var(--ok)}.callout.tip .ct{color:var(--ok)}
+.callout.core{border-left-color:var(--gold)}.callout.core .ct{color:var(--gold)}
+.run{margin:24px 0 30px;padding:14px;border:1px solid var(--line);border-radius:18px;background:var(--card);box-shadow:var(--shadow)}
+.run-h{display:flex;justify-content:space-between;gap:12px;align-items:center;margin:2px 4px 0}
+.run-t{font:700 15.5px var(--ff-s);color:var(--ink)}
+.run-l{font:700 11px var(--ff-m);letter-spacing:.1em;color:var(--tc);border:1px solid var(--line);border-radius:999px;padding:3px 9px;white-space:nowrap}
+.run .cb{margin:16px 0 12px}
+.run .cb pre{box-shadow:none}
+.run .cb.out pre{background:var(--card2)!important}
+.run .cb.out pre,.run .cb.out pre span{color:var(--ink2)!important;background:var(--card2)!important}
+.run .cb.out.err pre,.run .cb.out.err pre span{color:var(--bad)!important}
+.run .cb.out .lang{background:var(--mute)}
+.run.editing .cb:first-of-type{outline:2px solid var(--tc);outline-offset:2px;border-radius:14px}
+.run .cb code[contenteditable=true],.run .cb code[contenteditable=plaintext-only]{outline:none}
+.run-b{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:6px 0}
+.run-b .btn{padding:9px 16px;font-size:14px}
+.run-b .ce{font:600 13.5px var(--ff-s);color:var(--tc);text-decoration:none;padding:8px 4px}
+.run-b .ce:hover{text-decoration:underline}
+.run-b .rs{font-size:13.5px;color:var(--mute)}
+.ex{margin:22px 0;padding:6px 20px 14px;border:1px solid var(--line);border-radius:16px;background:var(--card);box-shadow:var(--shadow)}
+.ex h4{font:600 19px/1.3 var(--ff-d);margin:16px 0 8px;color:var(--ink)}
+.ex h4 span{display:inline-block;margin-right:10px;font:700 11px var(--ff-m);letter-spacing:.12em;text-transform:uppercase;color:#fff;background:var(--tc);border-radius:6px;padding:3px 8px;vertical-align:3px}
+[data-theme=dark] .ex h4 span{color:#140c26}
+.ex details{background:var(--card2)}
