@@ -36,9 +36,9 @@ export const T = [
 ['o11','Operators, indexers and conversions','a','Operator overloading, implicit and explicit conversions, indexers, Deconstruct, custom ToString formats','A Money type that cannot add euros to dollars','operators-and-conversions']]},
 
 {id:'a',num:'III',name:'Advanced C#',tag:'Advanced',blurb:'The features that make C# productive and fast: delegates, LINQ, async/await, threads, spans, reflection, source generators, interop and testing.',mods:[
-['a1','Delegates and lambdas','i','Delegate types, Func, Action and Predicate, lambdas, closures and captured variables, method groups, static lambdas','A tiny rules engine built from lambdas'],
-['a2','Events','i','The event keyword, EventHandler<T>, subscribing and unsubscribing, why forgotten handlers leak memory, the observer pattern','A health system that raises events, game style'],
-['a3','Iterators and IEnumerable','i','IEnumerable<T> and IEnumerator<T>, what foreach really calls, yield return and yield break, lazy and infinite sequences','Fibonacci, paging and file-line iterators'],
+['a1','Delegates and lambdas','i','Delegate types, Func, Action and Predicate, lambdas, closures and captured variables, method groups, static lambdas','A tiny rules engine built from lambdas','delegates-and-lambdas'],
+['a2','Events','i','The event keyword, EventHandler<T>, subscribing and unsubscribing, why forgotten handlers leak memory, the observer pattern','A health system that raises events, game style','events'],
+['a3','Iterators and IEnumerable','i','IEnumerable<T> and IEnumerator<T>, what foreach really calls, yield return and yield break, lazy and infinite sequences','Fibonacci, paging and file-line iterators','iterators'],
 ['a4','LINQ','i','Method and query syntax, Where, Select, OrderBy, GroupBy, Join and Aggregate, deferred vs immediate execution, multiple enumeration','Answer ten questions about a dataset of games','linq'],
 ['a5','Extension methods and fluent APIs','i','Extension methods, extension members in C# 14, writing your own LINQ operator, fluent builders','Your own WhereNot, Batch and Shuffle operators'],
 ['a6','Collections in depth','a','How List, Dictionary, HashSet and SortedDictionary are built and what each operation costs, PriorityQueue, immutable and frozen collections, concurrent collections','Benchmark the collections with BenchmarkDotNet'],

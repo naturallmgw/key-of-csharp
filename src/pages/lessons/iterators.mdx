@@ -1,0 +1,476 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Iterators and IEnumerable"
+track: a
+module: a3
+meta: about 45 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Every foreach loop talks to two small interfaces, IEnumerable<T> and IEnumerator<T>. Once you see them, you can write your own sequences with yield return: lazy ones that compute items only when asked, infinite ones that never end, and ones that read a huge file a line at a time. This is the machinery LINQ is built on."
+next:
+  href: lessons/linq/
+  label: "Next: LINQ"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>One item at a time
+
+<Fig name="a3-iterators" wide caption="foreach keeps calling MoveNext and reading Current. An iterator method runs only as far as its next yield return, hands that item over, and pauses there until it's asked for another." />
+
+Three ideas carry this lesson:
+
+1. **A sequence is something you can ask for an enumerator.** `IEnumerable<T>` has one method, `GetEnumerator()`. The enumerator has `MoveNext()`, `Current` and `Dispose()`. That's all `foreach` needs.
+2. **`yield return` writes the enumerator for you.** The compiler turns your method into a small state machine that remembers where it paused.
+3. **Iterators are lazy.** Nothing runs when you call the method. Each item is computed only when someone asks for it, which makes infinite sequences and huge files cheap, and makes "when does my code run?" a question worth asking.
+
+## <span class="sec-tag">The theory</span>The two interfaces and yield
+
+### What foreach really does
+
+```csharp
+foreach (var x in items) Use(x);
+
+// becomes, roughly:
+using (var e = items.GetEnumerator())
+{
+    while (e.MoveNext())
+    {
+        var x = e.Current;
+        Use(x);
+    }
+}
+```
+
+`foreach` doesn't strictly need the interface: any type with a suitable `GetEnumerator()` method works. `List<T>` uses that to give you a struct enumerator that never allocates.
+
+### Iterator methods
+
+A method that returns `IEnumerable<T>` (or `IEnumerator<T>`) and contains `yield return` is an iterator:
+
+- `yield return value;` hands one item to the caller and pauses.
+- `yield break;` ends the sequence early.
+- Code after the last `yield` runs when the caller asks for one more item, then the sequence ends.
+- `finally` blocks run when the loop finishes *or* when the caller stops early (because `foreach` disposes the enumerator).
+
+### Deferred execution
+
+Calling an iterator method runs none of its body. Argument checks inside it only fire on the first `MoveNext`. If you want an immediate check, split the method: a normal public method validates and then returns a call to a private iterator.
+
+Each `foreach` over the same `IEnumerable` starts over from the top. If the sequence is expensive (or reads a file, or a database), enumerating it twice does the work twice. Call `.ToList()` once when you need the items more than once.
+
+<Callout kind="core">
+The compiler rewrites an iterator into a private class implementing <code>IEnumerable&lt;T&gt;</code> and <code>IEnumerator&lt;T&gt;</code>. Locals become fields, and a <code>state</code> field records which <code>yield</code> to resume after. <code>MoveNext</code> is one big <code>switch</code> on that state. The same trick, with a different builder, is how <code>async</code> methods work, which is why Core 9 starts by reading an iterator's generated code. Each call to an iterator method allocates one of these objects.
+</Callout>
+
+## <span class="sec-tag">The code</span>Iterators at work
+
+<Run title="1. A first iterator, and when it runs">
+
+```csharp
+IEnumerable<int> Countdown(int from)
+{
+    Console.WriteLine("  (countdown starts)");
+    for (int i = from; i > 0; i--)
+    {
+        Console.WriteLine($"  (about to give {i})");
+        yield return i;
+    }
+    Console.WriteLine("  (countdown ends)");
+}
+
+var seq = Countdown(3);
+Console.WriteLine("called Countdown, nothing has run yet");
+foreach (var n in seq) Console.WriteLine($"got {n}");
+```
+
+```text
+called Countdown, nothing has run yet
+  (countdown starts)
+  (about to give 3)
+got 3
+  (about to give 2)
+got 2
+  (about to give 1)
+got 1
+  (countdown ends)
+```
+
+</Run>
+
+<Run title="2. Writing the enumerator by hand">
+
+```csharp
+foreach (var x in new Range(2, 5)) Console.Write($"{x} ");
+Console.WriteLine();
+
+using var e = new Range(10, 3).GetEnumerator();
+while (e.MoveNext()) Console.Write($"[{e.Current}] ");
+Console.WriteLine();
+
+class Range(int start, int count) : IEnumerable<int>
+{
+    public IEnumerator<int> GetEnumerator() => new Enumerator(start, count);
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+    private class Enumerator(int start, int count) : IEnumerator<int>
+    {
+        private int index = -1;
+        public int Current => start + index;
+        object System.Collections.IEnumerator.Current => Current;
+        public bool MoveNext() => ++index < count;
+        public void Reset() => index = -1;
+        public void Dispose() { }
+    }
+}
+```
+
+```text
+2 3 4 5 6 
+[10] [11] [12]
+```
+
+</Run>
+
+That's what `yield return` saves you from writing. `Range` could be three lines: `for (int i = 0; i < count; i++) yield return start + i;`.
+
+<Run title="3. Infinite sequences">
+
+```csharp
+IEnumerable<long> Fibonacci()
+{
+    long a = 0, b = 1;
+    while (true)
+    {
+        yield return a;
+        (a, b) = (b, a + b);
+    }
+}
+
+IEnumerable<int> Primes()
+{
+    for (int n = 2; ; n++)
+        if (Enumerable.Range(2, (int)Math.Sqrt(n) - 1).All(d => n % d != 0)) yield return n;
+}
+
+Console.WriteLine(string.Join(", ", Fibonacci().Take(12)));
+Console.WriteLine($"first Fibonacci over a million: {Fibonacci().First(f => f > 1_000_000)}");
+Console.WriteLine($"the 100th prime: {Primes().ElementAt(99)}");
+Console.WriteLine(string.Join(" ", Primes().SkipWhile(p => p < 50).TakeWhile(p => p < 100)));
+```
+
+```text
+0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89
+first Fibonacci over a million: 1346269
+the 100th prime: 541
+53 59 61 67 71 73 79 83 89 97
+```
+
+</Run>
+
+`while (true)` is fine here because the caller decides when to stop. `Take`, `First` and `TakeWhile` stop asking, and the iterator just stays paused until it's thrown away.
+
+<Run title="4. yield break, finally, and stopping early">
+
+```csharp
+IEnumerable<string> ReadUntilBlank(string[] lines)
+{
+    Console.WriteLine("  open");
+    try
+    {
+        foreach (var line in lines)
+        {
+            if (line.Length == 0) yield break;
+            yield return line.Trim();
+        }
+    }
+    finally { Console.WriteLine("  close"); }
+}
+
+string[] input = ["alpha ", " beta", "", "never seen"];
+Console.WriteLine(string.Join("|", ReadUntilBlank(input)));
+
+foreach (var line in ReadUntilBlank(input))
+{
+    Console.WriteLine($"took {line}, stopping");
+    break;                                        // foreach still disposes: finally runs
+}
+```
+
+```text
+  open
+  close
+alpha|beta
+  open
+took alpha, stopping
+  close
+```
+
+</Run>
+
+This is why iterators are safe for files and connections: wrap the resource in `try`/`finally` (or `using`) inside the iterator, and it's closed however the caller stops.
+
+<Run title="5. Lazy argument checks and the split pattern">
+
+```csharp
+IEnumerable<int> LazyRepeat(int value, int times)
+{
+    ArgumentOutOfRangeException.ThrowIfNegative(times);
+    for (int i = 0; i < times; i++) yield return value;
+}
+
+IEnumerable<int> EagerRepeat(int value, int times)
+{
+    ArgumentOutOfRangeException.ThrowIfNegative(times);   // runs now
+    return Core();
+    IEnumerable<int> Core() { for (int i = 0; i < times; i++) yield return value; }
+}
+
+var lazy = LazyRepeat(7, -1);
+Console.WriteLine("lazy: no error yet");
+try { lazy.ToList(); } catch (ArgumentOutOfRangeException) { Console.WriteLine("lazy: error only when enumerated"); }
+
+try { var eager = EagerRepeat(7, -1); }
+catch (ArgumentOutOfRangeException) { Console.WriteLine("eager: error straight away, where the bug is"); }
+```
+
+```text
+lazy: no error yet
+lazy: error only when enumerated
+eager: error straight away, where the bug is
+```
+
+</Run>
+
+<Run title="6. Enumerating twice does the work twice">
+
+```csharp
+int evaluated = 0;
+IEnumerable<int> Expensive()
+{
+    for (int i = 1; i <= 3; i++) { evaluated++; yield return i * 100; }
+}
+
+var items = Expensive();
+Console.WriteLine($"sum {items.Sum()}, max {items.Max()}, count {items.Count()}");
+Console.WriteLine($"items computed: {evaluated}");
+
+evaluated = 0;
+var list = Expensive().ToList();
+Console.WriteLine($"sum {list.Sum()}, max {list.Max()}, count {list.Count}");
+Console.WriteLine($"items computed: {evaluated}");
+```
+
+```text
+sum 600, max 300, count 3
+items computed: 9
+sum 600, max 300, count 3
+items computed: 3
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>Paging and file lines
+
+Two iterators you'll write for real. The first pages through results from a "server" that returns 4 at a time, so callers just see one long sequence. The second reads a log file a line at a time, so it works on a 10 GB file with almost no memory, and filters it lazily.
+
+<Run title="7. Paging and a line reader">
+
+```csharp
+// Pretend server: returns one page of results, and whether there are more.
+(string[] Items, bool More) FetchPage(int page)
+{
+    Console.WriteLine($"  fetching page {page}");
+    var all = Enumerable.Range(1, 10).Select(i => $"user{i:00}").ToArray();
+    var items = all.Skip(page * 4).Take(4).ToArray();
+    return (items, (page + 1) * 4 < all.Length);
+}
+
+IEnumerable<string> AllUsers()
+{
+    for (int page = 0; ; page++)
+    {
+        var (items, more) = FetchPage(page);
+        foreach (var item in items) yield return item;
+        if (!more) yield break;
+    }
+}
+
+Console.WriteLine("first 5 users:");
+foreach (var u in AllUsers().Take(5)) Console.WriteLine($"  {u}");
+
+string path = Path.Combine(Path.GetTempPath(), "koc-app.log");
+File.WriteAllLines(path, Enumerable.Range(1, 1000).Select(i => i % 250 == 0 ? $"{i}: ERROR disk slow" : $"{i}: ok"));
+
+IEnumerable<string> ReadLines(string file)
+{
+    using var reader = new StreamReader(file);
+    while (reader.ReadLine() is string line) yield return line;
+}
+
+var errors = ReadLines(path).Where(l => l.Contains("ERROR"));
+Console.WriteLine($"errors: {string.Join("; ", errors)}");
+Console.WriteLine($"first error only: {ReadLines(path).First(l => l.Contains("ERROR"))}");
+File.Delete(path);
+```
+
+```text
+first 5 users:
+  fetching page 0
+  user01
+  user02
+  user03
+  user04
+  fetching page 1
+  user05
+errors: 250: ERROR disk slow; 500: ERROR disk slow; 750: ERROR disk slow; 1000: ERROR disk slow
+first error only: 250: ERROR disk slow
+```
+
+</Run>
+
+Taking 5 users fetched only 2 pages; the third was never requested. `First` stopped reading the file at line 250. .NET's own `File.ReadLines` is exactly this iterator.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does calling an iterator method (one with yield return) do immediately?", o:["Runs it to the end","Runs it to the first yield","Returns an object without running the body","Throws if the arguments are bad"], a:2, w:"The body runs only when MoveNext is called, which is why argument checks inside are delayed."},
+{q:"Which members does foreach call?", o:["GetEnumerator, MoveNext, Current, Dispose","Count and the indexer","ToList","Reset"], a:0, w:"foreach gets an enumerator, loops on MoveNext, reads Current, and disposes the enumerator at the end."},
+{q:"An iterator has a finally block. The caller breaks out of foreach after the first item. Does finally run?", o:["No, never","Yes, because foreach disposes the enumerator","Only in Release builds","Only if an exception was thrown"], a:1, w:"Disposing a paused iterator runs any pending finally blocks."},
+{q:"How do you make an infinite iterator safe to use?", o:["You can't","Callers stop asking, for example with Take or First","Add a timeout","Make it static"], a:1, w:"Laziness means the iterator only runs as far as it's asked. Never call ToList or Count on an infinite one."},
+{q:"You enumerate the same iterator three times with Sum, Max and Count. How many times does its body run?", o:["Once","Three times","Zero","It depends on the items"], a:1, w:"Each enumeration starts from scratch. Materialise with ToList if you need the items more than once."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Chunks
+
+Write `IEnumerable<T[]> Chunk<T>(IEnumerable<T> source, int size)` with `yield return` that groups items into arrays of `size` (the last may be shorter). Check the size eagerly using the split pattern.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Chunk">
+
+```csharp
+foreach (var c in Chunk(Enumerable.Range(1, 10), 4)) Console.WriteLine(string.Join(",", c));
+try { Chunk(new[] { 1 }, 0); } catch (ArgumentOutOfRangeException) { Console.WriteLine("size 0 rejected at once"); }
+
+static IEnumerable<T[]> Chunk<T>(IEnumerable<T> source, int size)
+{
+    ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
+    return Core(source, size);
+
+    static IEnumerable<T[]> Core(IEnumerable<T> source, int size)
+    {
+        var buffer = new List<T>(size);
+        foreach (var item in source)
+        {
+            buffer.Add(item);
+            if (buffer.Count == size) { yield return buffer.ToArray(); buffer.Clear(); }
+        }
+        if (buffer.Count > 0) yield return buffer.ToArray();
+    }
+}
+```
+
+```text
+1,2,3,4
+5,6,7,8
+9,10
+size 0 rejected at once
+```
+
+</Run>
+
+.NET has this built in as `Enumerable.Chunk`, written much the same way.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Walking a tree
+
+Write a `Node` class with a name and children, and an iterator `Walk(Node n, int depth)` that yields every node with its depth, depth first. Print an indented outline.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tree walk">
+
+```csharp
+var root = new Node("src",
+    new Node("pages", new Node("index.astro"), new Node("lessons", new Node("hello.mdx"))),
+    new Node("styles.css"));
+
+foreach (var (node, depth) in Walk(root, 0))
+    Console.WriteLine($"{new string(' ', depth * 2)}{node.Name}");
+Console.WriteLine($"files: {Walk(root, 0).Count(x => x.Node.Children.Length == 0)}");
+
+static IEnumerable<(Node Node, int Depth)> Walk(Node n, int depth)
+{
+    yield return (n, depth);
+    foreach (var child in n.Children)
+        foreach (var item in Walk(child, depth + 1))
+            yield return item;
+}
+
+record Node(string Name, params Node[] Children);
+```
+
+```text
+src
+  pages
+    index.astro
+    lessons
+      hello.mdx
+  styles.css
+files: 3
+```
+
+</Run>
+
+Recursive iterators are short and clear, but each level adds a nested enumerator, so a very deep tree costs time proportional to its depth for every item. For deep trees, use an explicit `Stack<T>` instead.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Predict the output
+
+What does this print, and in what order?
+
+```csharp
+IEnumerable<int> Numbers() { Console.Write("A "); yield return 1; Console.Write("B "); yield return 2; Console.Write("C "); }
+var q = Numbers().Select(n => { Console.Write($"s{n} "); return n * 10; });
+Console.Write("start ");
+foreach (var x in q) Console.Write($"{x} ");
+```
+
+<details>
+<summary>Show the answer</summary>
+
+<Run title="Prediction">
+
+```csharp
+IEnumerable<int> Numbers() { Console.Write("A "); yield return 1; Console.Write("B "); yield return 2; Console.Write("C "); }
+var q = Numbers().Select(n => { Console.Write($"s{n} "); return n * 10; });
+Console.Write("start ");
+foreach (var x in q) Console.Write($"{x} ");
+Console.WriteLine();
+```
+
+```text
+start A s1 10 B s2 20 C
+```
+
+</Run>
+
+Nothing runs until the loop starts. Then each item flows all the way through, one at a time: produced by `Numbers`, transformed by `Select`, printed by the loop, before the next one is produced. "C" prints when the loop asks for a third item and finds there isn't one.
+
+</details>
+</div>

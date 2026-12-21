@@ -1,0 +1,471 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Delegates and lambdas"
+track: a
+module: a1
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A delegate is a value that holds a method. Once methods can be passed around like numbers, you can hand a sort its comparison, give a button its click handler, or build a whole rules engine out of small functions. You'll learn Func, Action and Predicate, write lambdas, see exactly what a closure captures, and build a tiny rules engine for checking orders."
+next:
+  href: lessons/events/
+  label: "Next: Events"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Methods as values
+
+<Fig name="a1-delegates" wide caption="A delegate holds a method and the object to run it on. A lambda that uses a local variable makes the compiler move that variable into a hidden class, so the lambda and the method around it share one copy." />
+
+Three ideas carry this lesson:
+
+1. **A delegate type is a method's shape.** `Func<int, int>` means "takes an int, returns an int". Any method or lambda of that shape fits.
+2. **Lambdas are short methods written inline.** `x => x * 2` is a whole method with no name. You use them wherever a delegate is expected.
+3. **Closures capture variables, not values.** A lambda that uses a local variable keeps that variable alive and sees every later change to it. This is useful and occasionally surprising.
+
+## <span class="sec-tag">The theory</span>Delegate types, lambdas and closures
+
+### Built-in delegate types
+
+You rarely declare your own delegate type. .NET gives you generic ones:
+
+| Type | Shape | Example |
+|---|---|---|
+| `Action` | no inputs, returns nothing | `() => Console.WriteLine("hi")` |
+| `Action<T>` | one input, returns nothing | `name => Console.WriteLine(name)` |
+| `Func<TResult>` | no inputs, returns a value | `() => DateTime.Now` |
+| `Func<T, TResult>` | one input, returns a value | `x => x * x` |
+| `Func<T1, T2, TResult>` | two inputs (up to 16) | `(a, b) => a + b` |
+| `Predicate<T>` | one input, returns bool | `n => n > 0` |
+
+The last type parameter of `Func` is always the return type. You can still declare your own: `delegate decimal PriceRule(Order o);` gives the shape a meaningful name, which helps in public APIs.
+
+### Lambda syntax
+
+```csharp
+Func<int, int> square = x => x * x;                       // expression body
+Func<int, int, int> add = (a, b) => a + b;                 // two parameters
+Action greet = () => Console.WriteLine("Hello");           // no parameters
+Func<string, int> words = s => { var parts = s.Split(' '); return parts.Length; };  // block body
+var parse = (string s) => int.Parse(s);                    // var works when the types are written
+```
+
+### Method groups
+
+You can pass a method by name without calling it: `names.ForEach(Console.WriteLine)` or `Func<double, double> f = Math.Sqrt;`. That's a *method group* conversion.
+
+### Multicast delegates
+
+Delegates can hold several methods. `+=` adds one, `-=` removes one, and invoking calls them all in order. Events (Advanced 2) are built on this.
+
+### Closures
+
+When a lambda uses a local variable from the method around it, the compiler moves that variable into a hidden class (the *closure*) and both the method and the lambda use the field on that object. Consequences:
+
+- The lambda sees later changes to the variable.
+- The variable lives as long as any delegate that captured it.
+- Each closure costs an allocation. `static x => x * 2` promises to capture nothing and the compiler checks it.
+
+<Callout kind="core">
+A delegate object has two important fields: <code>_target</code> (the object the method runs on, or the closure, or null for a static method) and <code>_methodPtr</code> (the code address). Calling it is an indirect call, a little slower than a direct call and usually not inlined, though .NET's JIT can now inline delegate calls it can prove the target of. Lambdas that capture nothing are cached in a static field the first time, so writing <code>list.Where(x =&gt; x &gt; 0)</code> in a loop does not allocate a new delegate each time. Lambdas that capture something allocate a closure every time the enclosing scope runs. Core 8 shows the class the compiler generates.
+</Callout>
+
+## <span class="sec-tag">The code</span>Delegates at work
+
+<Run title="1. Func, Action, Predicate and method groups">
+
+```csharp
+Func<int, int> square = x => x * x;
+Func<int, int, int> add = (a, b) => a + b;
+Action<string> shout = s => Console.WriteLine(s.ToUpper() + "!");
+Predicate<int> isEven = n => n % 2 == 0;
+Func<double, double> root = Math.Sqrt;               // method group
+
+Console.WriteLine(square(7));
+Console.WriteLine(add(2, 3));
+shout("delegates");
+Console.WriteLine(isEven(10));
+Console.WriteLine(root(81));
+
+int[] numbers = [5, 12, 7, 20, 3];
+Console.WriteLine(string.Join(", ", Array.FindAll(numbers, isEven)));
+Console.WriteLine(string.Join(", ", numbers.Select(square)));
+```
+
+```text
+49
+5
+DELEGATES!
+True
+9
+12, 20
+25, 144, 49, 400, 9
+```
+
+</Run>
+
+<Run title="2. Passing behaviour into a method">
+
+```csharp
+int[] scores = [72, 95, 41, 88, 60];
+
+Console.WriteLine(Report(scores, "all", _ => true));
+Console.WriteLine(Report(scores, "passes", s => s >= 50));
+Console.WriteLine(Report(scores, "top", s => s >= 90));
+
+var byLength = new List<string> { "kiwi", "banana", "fig", "cherry" };
+byLength.Sort((a, b) => a.Length.CompareTo(b.Length));
+Console.WriteLine(string.Join(" ", byLength));
+
+static string Report(int[] values, string label, Func<int, bool> keep)
+{
+    var chosen = values.Where(keep).ToArray();
+    return $"{label}: {chosen.Length} ({string.Join(", ", chosen)})";
+}
+```
+
+```text
+all: 5 (72, 95, 41, 88, 60)
+passes: 4 (72, 95, 88, 60)
+top: 1 (95)
+fig kiwi banana cherry
+```
+
+</Run>
+
+`Report` doesn't know what "keep" means. The caller decides by passing a lambda. That's the whole idea behind LINQ, sorting with a comparison, and callbacks.
+
+<Run title="3. Functions that return functions">
+
+```csharp
+Func<double, double> Times(double factor) => x => x * factor;
+Func<T, T> Twice<T>(Func<T, T> f) => x => f(f(x));
+Func<A, C> Then<A, B, C>(Func<A, B> first, Func<B, C> second) => x => second(first(x));
+
+var triple = Times(3);
+var addTen = (double x) => x + 10;
+Console.WriteLine(triple(5));
+Console.WriteLine(Twice(triple)(5));
+Console.WriteLine(Then(triple, addTen)(5));
+Console.WriteLine(Then(addTen, triple)(5));
+
+var pipeline = new List<Func<string, string>> { s => s.Trim(), s => s.ToLower(), s => s.Replace(' ', '-') };
+string slug = pipeline.Aggregate("  Hello Big World ", (text, step) => step(text));
+Console.WriteLine(slug);
+```
+
+```text
+15
+45
+25
+45
+hello-big-world
+```
+
+</Run>
+
+<Run title="4. Closures capture variables">
+
+```csharp
+int counter = 0;
+Action bump = () => counter++;
+bump(); bump(); bump();
+Console.WriteLine($"counter is {counter}");          // the lambda changed the local
+
+Func<int> MakeCounter()
+{
+    int count = 0;                                    // lives on in the closure
+    return () => ++count;
+}
+var a = MakeCounter();
+var b = MakeCounter();
+Console.WriteLine($"{a()} {a()} {a()} and {b()}");    // each call to MakeCounter has its own count
+
+var actions = new List<Action>();
+for (int i = 0; i < 3; i++)
+{
+    int copy = i;                                     // a fresh variable each time round
+    actions.Add(() => Console.Write($"{copy} "));
+}
+foreach (var act in actions) act();
+Console.WriteLine();
+
+int shared = 0;
+var printers = new List<Action>();
+while (shared < 3) { printers.Add(() => Console.Write($"{shared} ")); shared++; }
+foreach (var p in printers) p();                       // one variable, seen after the loop
+Console.WriteLine();
+```
+
+```text
+counter is 3
+1 2 3 and 1
+0 1 2 
+3 3 3
+```
+
+</Run>
+
+The last loop prints `3 3 3` because all three lambdas share the one variable `shared`, and by the time they run it is 3. `for` and `foreach` loop variables are fresh each iteration (since C# 5), which is why the `copy` version and a plain `foreach` behave as you'd expect.
+
+<Run title="5. Multicast delegates">
+
+```csharp
+Action<string> log = s => Console.WriteLine($"console: {s}");
+Action<string> file = s => Console.WriteLine($"file:    {s}");
+Action<string>? both = log + file;
+
+both("started");
+both -= log;                                           // can leave null if nothing is left
+both?.Invoke("console removed");
+both -= file;
+Console.WriteLine($"after removing both: {(both is null ? "null" : "still set")}");
+
+Func<int> one = () => 1, two = () => 2;
+Func<int> combined = one + two;
+Console.WriteLine($"a multicast Func returns only the last result: {combined()}");
+Console.WriteLine($"methods inside: {combined.GetInvocationList().Length}");
+```
+
+```text
+console: started
+file:    started
+file:    console removed
+after removing both: null
+a multicast Func returns only the last result: 2
+methods inside: 2
+```
+
+</Run>
+
+<Run title="6. What a capture costs">
+
+```csharp
+int[] data = Enumerable.Range(0, 100).ToArray();
+OverFifty(data); OverLimit(data, 50);                 // warm up: first calls set up caches
+
+long before = GC.GetAllocatedBytesForCurrentThread();
+for (int i = 0; i < 100_000; i++) OverFifty(data);
+Console.WriteLine($"static lambda: {(GC.GetAllocatedBytesForCurrentThread() - before) / 100_000} bytes per call");
+
+before = GC.GetAllocatedBytesForCurrentThread();
+for (int i = 0; i < 100_000; i++) OverLimit(data, 50);
+Console.WriteLine($"capturing lambda: {(GC.GetAllocatedBytesForCurrentThread() - before) / 100_000} bytes per call");
+
+static int OverFifty(int[] values) => Count(values, static x => x > 50);
+static int OverLimit(int[] values, int limit) => Count(values, x => x > limit);
+
+static int Count(int[] values, Func<int, bool> test)
+{
+    int n = 0;
+    foreach (var v in values) if (test(v)) n++;
+    return n;
+}
+```
+
+```text
+static lambda: 0 bytes per call
+capturing lambda: 88 bytes per call
+```
+
+</Run>
+
+The static lambda's delegate is made once and kept in a hidden static field, so calling `OverFifty` costs nothing. Each call to `OverLimit` must create a closure object to hold `limit` and a delegate pointing at it: two small objects, 88 bytes, every call. In code that runs millions of times that adds up. `static` makes the compiler refuse any capture, so you can't add one by accident.
+
+## <span class="sec-tag">The project</span>A tiny rules engine
+
+An online shop wants to check orders against rules that change every week: minimum totals, banned regions, limits per item. Each rule is just a name plus a `Func<Order, bool>`, so adding a rule is one line and the engine never changes.
+
+<Run title="7. Rules engine">
+
+```csharp
+var rules = new RuleSet()
+    .Add("total at least 10", o => o.Total >= 10m)
+    .Add("ships to a supported country", o => o.Country is "BD" or "IN" or "DE")
+    .Add("at most 5 of any item", o => o.Lines.All(l => l.Qty <= 5))
+    .Add("no fireworks by post", o => !o.Lines.Any(l => l.Sku.StartsWith("FW")));
+
+var orders = new[]
+{
+    new Order(1, "BD", [new("BOOK-1", 2, 6.50m)]),
+    new Order(2, "US", [new("MUG-3", 1, 12m)]),
+    new Order(3, "DE", [new("FW-9", 1, 30m), new("PEN-2", 9, 1m)]),
+    new Order(4, "IN", [new("PEN-2", 3, 1m)]),
+};
+
+foreach (var o in orders)
+{
+    var failed = rules.Failures(o).ToList();
+    Console.WriteLine(failed.Count == 0
+        ? $"order {o.Id}: OK ({o.Total:0.00})"
+        : $"order {o.Id}: rejected, {string.Join("; ", failed)}");
+}
+
+record Line(string Sku, int Qty, decimal Price);
+record Order(int Id, string Country, List<Line> Lines)
+{
+    public decimal Total => Lines.Sum(l => l.Qty * l.Price);
+}
+
+class RuleSet
+{
+    private readonly List<(string Name, Func<Order, bool> Passes)> rules = [];
+    public RuleSet Add(string name, Func<Order, bool> passes) { rules.Add((name, passes)); return this; }
+    public IEnumerable<string> Failures(Order o) => rules.Where(r => !r.Passes(o)).Select(r => r.Name);
+}
+```
+
+```text
+order 1: OK (13.00)
+order 2: rejected, ships to a supported country
+order 3: rejected, at most 5 of any item; no fireworks by post
+order 4: rejected, total at least 10
+```
+
+</Run>
+
+Rules could just as well be loaded from settings and composed: `And(a, b)` returns `o => a(o) && b(o)`. Exercise 2 builds exactly that.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does Func<string, int> describe?", o:["Takes an int, returns a string","Takes a string, returns an int","Takes a string and an int, returns nothing","A method with no parameters"], a:1, w:"The last type parameter of Func is the return type."},
+{q:"Which delegate type fits a method that takes a string and returns nothing?", o:["Func<string>","Predicate<string>","Action<string>","Func<string, void>"], a:2, w:"Action is for methods that return nothing. Func<string> takes nothing and returns a string."},
+{q:"A lambda uses a local variable, and the variable changes after the lambda is created. What does the lambda see when it runs?", o:["The old value","The new value","A compile error","A copy made at the start of the program"], a:1, w:"Closures capture the variable itself, not a snapshot of its value."},
+{q:"What does the static keyword on a lambda do?", o:["Makes it run faster by inlining","Forbids it from capturing locals or this","Makes it shared between threads","Nothing"], a:1, w:"A static lambda can't capture anything, so it never needs a closure object."},
+{q:"You invoke a multicast Func<int> built from three methods. What do you get?", o:["All three results","The first result","The last result","An exception"], a:2, w:"All three run, but only the last return value comes back. Use GetInvocationList to collect every result."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Retry with a delegate
+
+Write `T Retry<T>(Func<T> action, int attempts)` that calls `action` until it succeeds or attempts run out, printing each failure. Test it with a lambda that fails twice before returning a value.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Retry">
+
+```csharp
+int calls = 0;
+string result = Retry(() =>
+{
+    calls++;
+    if (calls < 3) throw new TimeoutException($"try {calls} timed out");
+    return "data";
+}, attempts: 5);
+Console.WriteLine($"got {result} after {calls} calls");
+
+try { Retry<int>(() => throw new InvalidOperationException("always broken"), 2); }
+catch (InvalidOperationException e) { Console.WriteLine($"gave up: {e.Message}"); }
+
+static T Retry<T>(Func<T> action, int attempts)
+{
+    for (int i = 1; ; i++)
+    {
+        try { return action(); }
+        catch (Exception e) when (i < attempts)
+        {
+            Console.WriteLine($"  attempt {i} failed: {e.Message}");
+        }
+    }
+}
+```
+
+```text
+  attempt 1 failed: try 1 timed out
+  attempt 2 failed: try 2 timed out
+got data after 3 calls
+  attempt 1 failed: always broken
+gave up: always broken
+```
+
+</Run>
+
+The `when (i < attempts)` filter lets the last failure escape to the caller unchanged.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Combining rules
+
+Write `And`, `Or` and `Not` that take `Func<T, bool>` values and return new ones. Build "a word that's long and not shouting" from smaller rules and test it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Rule combinators">
+
+```csharp
+Func<string, bool> isLong = w => w.Length >= 6;
+Func<string, bool> isShouting = w => w == w.ToUpper();
+Func<string, bool> startsWithB = w => w.StartsWith('b');
+
+var good = And(isLong, Not(isShouting));
+var interesting = Or(good, startsWithB);
+
+foreach (var w in new[] { "elephant", "CASTLE", "bee", "rhino", "balloon" })
+    Console.WriteLine($"{w,-9} good: {good(w),-5} interesting: {interesting(w)}");
+
+static Func<T, bool> And<T>(Func<T, bool> a, Func<T, bool> b) => x => a(x) && b(x);
+static Func<T, bool> Or<T>(Func<T, bool> a, Func<T, bool> b) => x => a(x) || b(x);
+static Func<T, bool> Not<T>(Func<T, bool> a) => x => !a(x);
+```
+
+```text
+elephant  good: True  interesting: True
+CASTLE    good: False interesting: False
+bee       good: False interesting: True
+rhino     good: False interesting: False
+balloon   good: True  interesting: True
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Memoize
+
+Write `Func<int, long> Memoize(Func<int, long> f)` that remembers results in a dictionary held by the closure. Use it to make a slow function fast, and count how many times the real function runs.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Memoize">
+
+```csharp
+int realCalls = 0;
+Func<int, long> slowSquare = n => { realCalls++; return (long)n * n; };
+var fast = Memoize(slowSquare);
+
+long total = 0;
+for (int round = 0; round < 1000; round++)
+    for (int n = 1; n <= 10; n++) total += fast(n);
+Console.WriteLine($"total {total}, real calls {realCalls}");
+
+static Func<int, long> Memoize(Func<int, long> f)
+{
+    var cache = new Dictionary<int, long>();          // captured: lives as long as the returned lambda
+    return n => cache.TryGetValue(n, out var hit) ? hit : cache[n] = f(n);
+}
+```
+
+```text
+total 385000, real calls 10
+```
+
+</Run>
+
+10,000 lookups, 10 real calls. The dictionary isn't visible anywhere outside `Memoize`, but the returned lambda keeps it alive.
+
+</details>
+</div>

@@ -1,0 +1,499 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Events"
+track: a
+module: a2
+meta: about 45 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Events let one object announce that something happened without knowing who is listening. A health component says \"I died\", and the sound, the score and the user interface each react in their own way. You'll declare events, raise them safely, use EventHandler<T>, see why a forgotten handler keeps objects alive, and build a game-style health system."
+next:
+  href: lessons/iterators/
+  label: "Next: Iterators and IEnumerable"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Announce, don't call
+
+<Fig name="a2-events" wide caption="The publisher keeps a list of handlers and calls them all when something happens. Subscribers add themselves with += and remove themselves with -=. Only the publisher can raise the event." />
+
+Three ideas carry this lesson:
+
+1. **An event is a protected delegate field.** Outside the class you can only `+=` and `-=`. You can't invoke it, read the list, or wipe it with `=`. That keeps one subscriber from breaking another.
+2. **Publishers don't know their subscribers.** `Health` raises `Died` and has no idea whether a sound, a score or nothing at all is listening. That's what keeps big programs loosely coupled.
+3. **Subscribing creates a reference.** The publisher's list holds each handler's target object. If the publisher lives longer than a subscriber, and the subscriber never unsubscribes, it can't be collected.
+
+## <span class="sec-tag">The theory</span>Declaring, raising and handling
+
+### The standard shape
+
+```csharp
+public class Thermostat
+{
+    public event EventHandler<TempChangedEventArgs>? TempChanged;   // declare
+
+    protected virtual void OnTempChanged(TempChangedEventArgs e) =>
+        TempChanged?.Invoke(this, e);                               // raise, if anyone listens
+}
+
+public class TempChangedEventArgs(double oldTemp, double newTemp) : EventArgs
+{
+    public double Old { get; } = oldTemp;
+    public double New { get; } = newTemp;
+}
+```
+
+.NET's convention: handlers take `(object? sender, TEventArgs e)`, the event uses `EventHandler` or `EventHandler<T>`, a protected virtual `OnX` method raises it so subclasses can hook in, and the args class ends in `EventArgs`. Following the convention makes your events work with designers, tooling and other people's expectations. Inside your own code an `Action<T>` event is fine too.
+
+### Raising safely
+
+`TempChanged?.Invoke(...)` reads the field once and does nothing if it's null (no subscribers). Handlers run one after another on the thread that raised the event. If one throws, the rest don't run and the exception goes to whoever raised the event.
+
+### Subscribing
+
+```csharp
+thermostat.TempChanged += OnTemp;                     // a method
+thermostat.TempChanged += (s, e) => Console.WriteLine(e.New);   // a lambda: hard to remove later
+thermostat.TempChanged -= OnTemp;                     // unsubscribe needs the same method
+```
+
+To unsubscribe a lambda, keep it in a variable first, then `+=` and `-=` that variable.
+
+### Events and memory
+
+The publisher's delegate list holds a reference to each subscriber. A long-lived publisher (a static event, a game manager, a settings service) keeps every subscriber alive until it unsubscribes. That's the most common memory leak in .NET user interfaces and Unity games. Fix it with `-=` in `Dispose` or `OnDestroy`.
+
+<Callout kind="core">
+<code>public event Action? Died;</code> compiles to a private delegate field plus two methods, <code>add_Died</code> and <code>remove_Died</code>. The generated adders use <code>Interlocked.CompareExchange</code> in a loop, so subscribing from several threads at once is safe. Because delegates are immutable, <code>+=</code> builds a new delegate list and swaps it in, which is why reading the field once and invoking that copy is safe even if someone unsubscribes in the middle. You can write the <code>add</code> and <code>remove</code> accessors yourself, for example to store handlers in a weak list.
+</Callout>
+
+## <span class="sec-tag">The code</span>Events at work
+
+<Run title="1. Declaring and raising an event">
+
+```csharp
+var door = new Door();
+door.Opened += () => Console.WriteLine("hall light: on");
+door.Opened += () => Console.WriteLine("alarm: chime");
+door.Open();
+door.Open();
+// door.Opened();       // error CS0070: only Door can raise it
+// door.Opened = null;  // error CS0070: outsiders can only += and -=
+
+class Door
+{
+    private bool isOpen;
+    public event Action? Opened;
+
+    public void Open()
+    {
+        if (isOpen) { Console.WriteLine("already open"); return; }
+        isOpen = true;
+        Console.WriteLine("door opens");
+        Opened?.Invoke();
+    }
+}
+```
+
+```text
+door opens
+hall light: on
+alarm: chime
+already open
+```
+
+</Run>
+
+<Run title="2. EventHandler<T> and custom EventArgs">
+
+```csharp
+var thermostat = new Thermostat();
+thermostat.TempChanged += (sender, e) =>
+    Console.WriteLine($"display: {e.Old:0.0} -> {e.New:0.0}");
+thermostat.TempChanged += (sender, e) =>
+{
+    if (e.New > 30) Console.WriteLine($"  fan on, sender is {sender?.GetType().Name}");
+};
+
+foreach (var t in new[] { 22.0, 22.0, 31.5, 28.0 }) thermostat.Set(t);
+
+class TempChangedEventArgs(double oldTemp, double newTemp) : EventArgs
+{
+    public double Old { get; } = oldTemp;
+    public double New { get; } = newTemp;
+}
+
+class Thermostat
+{
+    private double temp = 20;
+    public event EventHandler<TempChangedEventArgs>? TempChanged;
+
+    public void Set(double value)
+    {
+        if (value == temp) return;               // only raise on real changes
+        var args = new TempChangedEventArgs(temp, value);
+        temp = value;
+        OnTempChanged(args);
+    }
+
+    protected virtual void OnTempChanged(TempChangedEventArgs e) => TempChanged?.Invoke(this, e);
+}
+```
+
+```text
+display: 20.0 -> 22.0
+display: 22.0 -> 31.5
+  fan on, sender is Thermostat
+display: 31.5 -> 28.0
+```
+
+</Run>
+
+<Run title="3. Unsubscribing">
+
+```csharp
+var clock = new Clock();
+EventHandler<int> printer = (_, tick) => Console.WriteLine($"  printer sees tick {tick}");
+clock.Tick += printer;
+clock.Tick += (_, tick) => Console.WriteLine($"  lambda sees tick {tick}");
+
+clock.Run(2);
+clock.Tick -= printer;                                    // works: same delegate object
+clock.Tick -= (_, tick) => Console.WriteLine($"  lambda sees tick {tick}");   // does nothing: a new lambda
+Console.WriteLine("after unsubscribing:");
+clock.Run(1);
+
+class Clock
+{
+    private int count;
+    public event EventHandler<int>? Tick;
+    public void Run(int ticks) { for (int i = 0; i < ticks; i++) Tick?.Invoke(this, ++count); }
+}
+```
+
+```text
+  printer sees tick 1
+  lambda sees tick 1
+  printer sees tick 2
+  lambda sees tick 2
+after unsubscribing:
+  lambda sees tick 3
+```
+
+</Run>
+
+<Run title="4. A forgotten handler keeps objects alive">
+
+```csharp
+var hub = new MessageHub();                              // lives for the whole program
+WeakReference Create(bool unsubscribe)
+{
+    var screen = new Screen(hub);
+    if (unsubscribe) screen.Close();
+    return new WeakReference(screen);
+}
+
+var leaked = Create(unsubscribe: false);
+var tidy = Create(unsubscribe: true);
+GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+
+Console.WriteLine($"screen that never unsubscribed is alive: {leaked.IsAlive}");
+Console.WriteLine($"screen that unsubscribed is alive: {tidy.IsAlive}");
+Console.WriteLine($"handlers still on the hub: {hub.HandlerCount}");
+
+class MessageHub
+{
+    public event Action<string>? Message;
+    public int HandlerCount => Message?.GetInvocationList().Length ?? 0;
+}
+
+class Screen
+{
+    private readonly MessageHub hub;
+    private readonly byte[] pixels = new byte[1_000_000];   // something worth leaking
+    public Screen(MessageHub hub) { this.hub = hub; hub.Message += Show; }
+    private void Show(string text) => Console.WriteLine($"{pixels.Length}: {text}");
+    public void Close() => hub.Message -= Show;
+}
+```
+
+```text
+screen that never unsubscribed is alive: True
+screen that unsubscribed is alive: False
+handlers still on the hub: 1
+```
+
+</Run>
+
+Nothing in `Main` refers to the first screen any more, yet it survives a full garbage collection, along with its megabyte of pixels, because the hub's delegate list still points at it. Every screen you open and forget adds another.
+
+<Run title="5. When a handler throws">
+
+```csharp
+var button = new Button();
+button.Click += () => Console.WriteLine("handler 1 ran");
+button.Click += () => throw new InvalidOperationException("handler 2 broke");
+button.Click += () => Console.WriteLine("handler 3 ran");
+
+try { button.Press(); }
+catch (InvalidOperationException e) { Console.WriteLine($"caught: {e.Message}"); }
+
+Console.WriteLine("now raising each handler separately:");
+button.PressSafely();
+
+class Button
+{
+    public event Action? Click;
+    public void Press() => Click?.Invoke();
+
+    public void PressSafely()
+    {
+        if (Click is null) return;
+        foreach (Action handler in Click.GetInvocationList())
+        {
+            try { handler(); }
+            catch (Exception e) { Console.WriteLine($"  a handler failed: {e.Message}"); }
+        }
+    }
+}
+```
+
+```text
+handler 1 ran
+caught: handler 2 broke
+now raising each handler separately:
+handler 1 ran
+  a handler failed: handler 2 broke
+handler 3 ran
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A health system, game style
+
+In a game, many systems care when a character is hurt or dies. The `Health` class knows nothing about them: it just raises `Damaged`, `Healed` and `Died`. The health bar, the sound player and the score each subscribe to what they need. This is the same pattern Unity's `UnityEvent` and C# events give you in Play Mode.
+
+<Run title="6. Health with events">
+
+```csharp
+var player = new Health("Ranger", 100);
+var bar = new HealthBar(player);
+var sound = new SoundPlayer(player);
+var score = new Score();
+player.Died += score.OnPlayerDied;
+
+player.TakeDamage(30);
+player.Heal(10);
+player.TakeDamage(95);
+player.TakeDamage(5);                                    // already dead: nothing happens
+Console.WriteLine($"deaths recorded: {score.Deaths}");
+
+sound.Dispose();                                         // a system shuts down cleanly
+var enemy = new Health("Slime", 20);
+enemy.Died += score.OnPlayerDied;
+enemy.TakeDamage(25);
+
+class Health(string name, int max)
+{
+    public string Name { get; } = name;
+    public int Current { get; private set; } = max;
+    public int Max { get; } = max;
+
+    public event Action<Health, int>? Damaged;
+    public event Action<Health, int>? Healed;
+    public event Action<Health>? Died;
+
+    public void TakeDamage(int amount)
+    {
+        if (Current == 0) return;
+        int dealt = Math.Min(amount, Current);
+        Current -= dealt;
+        Damaged?.Invoke(this, dealt);
+        if (Current == 0) Died?.Invoke(this);
+    }
+
+    public void Heal(int amount)
+    {
+        if (Current == 0) return;
+        int gained = Math.Min(amount, Max - Current);
+        Current += gained;
+        Healed?.Invoke(this, gained);
+    }
+}
+
+class HealthBar
+{
+    public HealthBar(Health h) { h.Damaged += (_, _) => Draw(h); h.Healed += (_, _) => Draw(h); }
+    private static void Draw(Health h) =>
+        Console.WriteLine($"  [{new string('#', h.Current / 10),-10}] {h.Current}/{h.Max}");
+}
+
+class SoundPlayer : IDisposable
+{
+    private readonly Health target;
+    public SoundPlayer(Health h) { target = h; h.Damaged += OnHurt; h.Died += OnDied; }
+    private void OnHurt(Health h, int amount) => Console.WriteLine($"  sound: ouch ({amount})");
+    private void OnDied(Health h) => Console.WriteLine($"  sound: {h.Name} falls");
+    public void Dispose() { target.Damaged -= OnHurt; target.Died -= OnDied; }
+}
+
+class Score
+{
+    public int Deaths { get; private set; }
+    public void OnPlayerDied(Health h) { Deaths++; Console.WriteLine($"  score: {h.Name} is out, {Deaths} total"); }
+}
+```
+
+```text
+  [#######   ] 70/100
+  sound: ouch (30)
+  [########  ] 80/100
+  [          ] 0/100
+  sound: ouch (80)
+  sound: Ranger falls
+  score: Ranger is out, 1 total
+deaths recorded: 1
+  score: Slime is out, 2 total
+```
+
+</Run>
+
+Notice how adding a new reaction (a camera shake, an achievement) means writing a new subscriber, never editing `Health`.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What can code outside the class do with a public event?", o:["Invoke it","Add and remove handlers","Set it to null","Read its handler list"], a:1, w:"The event keyword limits outsiders to += and -=. Only the declaring class can raise it or replace it."},
+{q:"Why write Changed?.Invoke(this, e) instead of Changed(this, e)?", o:["It's faster","Changed is null when there are no subscribers","Invoke runs handlers in parallel","It catches exceptions"], a:1, w:"With no subscribers the field is null, so calling it directly would throw NullReferenceException."},
+{q:"A subscriber adds a lambda with += and later does -= with an identical-looking lambda. What happens?", o:["The handler is removed","Nothing: the second lambda is a different delegate","A compile error","Both are removed"], a:1, w:"To remove a lambda, store it in a variable and use that same delegate for += and -=."},
+{q:"A short-lived window subscribes to a static event and never unsubscribes. What's the risk?", o:["None, the GC handles it","The window can never be collected while the event lives","The event stops working","A deadlock"], a:1, w:"The event's handler list references the window, so the window stays reachable."},
+{q:"The second of three handlers throws. What happens with a plain Invoke?", o:["The third still runs","The third doesn't run and the exception reaches the raiser","All three are retried","The exception is swallowed"], a:1, w:"Handlers run in order on one thread. An exception stops the loop. Use GetInvocationList to isolate them."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A stock ticker
+
+Write `Stock` with a `PriceChanged` event using `EventHandler<PriceChangedEventArgs>` (old price, new price, percent change). Subscribe a logger and an alert that fires only on moves bigger than 5%.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Stock ticker">
+
+```csharp
+var stock = new Stock("ACME", 100m);
+stock.PriceChanged += (s, e) => Console.WriteLine($"{((Stock)s!).Symbol}: {e.Old} -> {e.New} ({e.Percent:+0.0;-0.0}%)");
+stock.PriceChanged += (s, e) => { if (Math.Abs(e.Percent) > 5) Console.WriteLine("  ALERT: big move"); };
+
+foreach (var p in new[] { 102m, 110m, 109m, 95m }) stock.Price = p;
+
+class PriceChangedEventArgs(decimal oldPrice, decimal newPrice) : EventArgs
+{
+    public decimal Old { get; } = oldPrice;
+    public decimal New { get; } = newPrice;
+    public decimal Percent => (New - Old) / Old * 100;
+}
+
+class Stock(string symbol, decimal price)
+{
+    public string Symbol { get; } = symbol;
+    public event EventHandler<PriceChangedEventArgs>? PriceChanged;
+    public decimal Price
+    {
+        get => price;
+        set
+        {
+            if (value == price) return;
+            var args = new PriceChangedEventArgs(price, value);
+            price = value;
+            PriceChanged?.Invoke(this, args);
+        }
+    }
+}
+```
+
+```text
+ACME: 100 -> 102 (+2.0%)
+ACME: 102 -> 110 (+7.8%)
+  ALERT: big move
+ACME: 110 -> 109 (-0.9%)
+ACME: 109 -> 95 (-12.8%)
+  ALERT: big move
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Subscribe once
+
+Write an extension-style helper `Once(Action<Action> subscribe, Action<Action> unsubscribe, Action handler)` that subscribes a handler which removes itself after its first call. Show that it runs only once.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Run once">
+
+```csharp
+var level = new Level();
+Once(h => level.Loaded += h, h => level.Loaded -= h, () => Console.WriteLine("tutorial tip shown"));
+level.Loaded += () => Console.WriteLine("music starts");
+
+level.Load(); level.Load(); level.Load();
+
+static void Once(Action<Action> subscribe, Action<Action> unsubscribe, Action handler)
+{
+    Action? wrapper = null;
+    wrapper = () => { unsubscribe(wrapper!); handler(); };
+    subscribe(wrapper);
+}
+
+class Level
+{
+    public event Action? Loaded;
+    public void Load() { Console.WriteLine("level loaded"); Loaded?.Invoke(); }
+}
+```
+
+```text
+level loaded
+tutorial tip shown
+music starts
+level loaded
+music starts
+level loaded
+music starts
+```
+
+</Run>
+
+The wrapper captures itself, so it can pass the exact same delegate to `-=`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Find the leak
+
+A `Settings` service lives for the whole app and has a `Changed` event. Each `EditorWindow` subscribes in its constructor. Windows are opened and closed many times. What's wrong, and what are two ways to fix it?
+
+<details>
+<summary>Show the answer</summary>
+
+Every window that is opened stays in `Settings.Changed`'s list forever, so closed windows are never collected, and each one still reacts to changes it can no longer show (which can throw or slow everything down).
+
+Fixes:
+
+1. Unsubscribe when the window closes: implement `IDisposable` (or the framework's close or `OnDestroy` hook) and do `settings.Changed -= OnChanged` there.
+2. Don't hold a strong reference: use a weak event pattern (the publisher stores `WeakReference`s to handlers), or have windows ask the settings for current values when they're shown instead of subscribing at all.
+
+</details>
+</div>
