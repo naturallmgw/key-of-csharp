@@ -1,0 +1,577 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Methods"
+track: f
+module: f5
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A method is a named piece of code you can call from anywhere, with inputs and an output. Methods are how you stop repeating yourself and how you give a big problem small, testable parts. You'll learn parameters and return values, overloading, optional and named arguments, ref, out and in, params, expression bodies, local functions and recursion. The project is a small maths library with tests you run by hand."
+next:
+  href: lessons/strings-and-text/
+  label: "Next: Strings and text"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Arguments are copied in
+
+<Fig name="f5-params" wide caption="Normally a method gets a <b>copy</b> of each argument, so changing the parameter inside the method doesn't touch the caller's variable. With <code>ref</code>, <code>out</code> or <code>in</code>, the parameter is a second name for the caller's variable itself." />
+
+Three ideas carry this lesson:
+
+1. **A method has a signature: name, parameter types and return type.** `static int Add(int a, int b)` takes two `int`s and gives back an `int`. The compiler checks every call against the signature, so passing a string or forgetting an argument is caught before the program runs.
+2. **Parameters are copies unless you say otherwise.** That keeps methods from changing your variables behind your back. When you do want a method to hand back more than one result, use `out` or, usually better, return a tuple.
+3. **Small methods with good names are documentation.** `if (IsValidEmail(text))` explains itself. A method should do one job, and its name should say what that job is.
+
+## <span class="sec-tag">The theory</span>Defining and calling methods
+
+### Parameters and return values
+
+```csharp
+static double Average(int a, int b, int c)
+{
+    return (a + b + c) / 3.0;
+}
+
+static void Greet(string name)        // void: returns nothing
+{
+    Console.WriteLine($"Hi {name}");
+}
+```
+
+`return` ends the method and hands back the value. A `void` method can use a bare `return;` to finish early. In a program with top-level statements, methods written after your statements become *local functions* of the hidden `Main`, which is why the examples here can call them directly. In a class, a method is called on an object or, if it's `static`, on the class: Types 1 and Types 3 cover both.
+
+### Expression bodies
+
+A method whose whole body is one expression can use `=>`:
+
+```csharp
+static int Square(int x) => x * x;
+static bool IsEven(int n) => n % 2 == 0;
+```
+
+### Overloading
+
+Several methods in the same class can share a name if their parameter lists differ. The compiler picks the best match from the argument types: `Print(5)` calls `Print(int)`, `Print("hi")` calls `Print(string)`. The return type alone can't tell overloads apart, and local functions can't be overloaded at all, which is why program 2 puts its overloads in a small class.
+
+### Optional and named arguments
+
+```csharp
+static string Pad(string text, int width = 10, char fill = '.') => text.PadRight(width, fill);
+
+Pad("Hi");                    // width 10, fill '.'
+Pad("Hi", 5);                 // fill '.'
+Pad("Hi", fill: '-');         // skip width by naming fill
+```
+
+Optional parameters must come after the required ones, and their defaults must be compile-time constants. Named arguments also make calls with several `bool`s readable: `Save(path, overwrite: true, backup: false)`.
+
+### ref, out, in and params
+
+- `ref` passes the variable itself; the method can read and change it. The caller must write `ref` too, so changes are never hidden: `Swap(ref a, ref b)`.
+- `out` is a `ref` the method *must* assign before it returns, and the caller doesn't need to set first. It's how `int.TryParse(text, out int n)` returns a `bool` and a number. You can declare the variable right in the call.
+- `in` passes a read-only reference. It avoids copying a large struct without letting the method change it.
+- `params int[] values` lets callers pass any number of arguments, `Sum(1, 2, 3)`, which arrive as an array. In C# 13 and later `params` also works with spans and lists.
+
+### Tuples for several results
+
+Instead of several `out` parameters, return a tuple: `static (int Min, int Max) Range(int[] v)`. The caller can name the parts or deconstruct them: `var (lo, hi) = Range(data);`.
+
+### Local functions and recursion
+
+A local function is a method declared inside another method. It can only be called from there, which keeps helpers next to the code that uses them. A *recursive* method calls itself on a smaller problem until it reaches a case it can answer directly (the *base case*). Every call gets its own set of parameters on the call stack, so very deep recursion (tens of thousands of levels) can overflow the stack, and a loop is often the better tool.
+
+<Callout kind="core">
+Each call pushes a <em>stack frame</em> holding the method's parameters, locals and the address to return to. When the method returns, the frame is popped. That's why a parameter is a fresh copy, why locals vanish when the method ends, and why infinite recursion ends with <code>StackOverflowException</code>, which .NET can't catch: the process stops. The JIT can also <em>inline</em> small methods, pasting their code into the caller so there is no call at all. Core 4 shows inlining in action, and Core 2 shows the IL for a call.
+</Callout>
+
+## <span class="sec-tag">The code</span>Methods at work
+
+<Run title="1. Parameters, return values and expression bodies">
+
+```csharp
+Console.WriteLine(Average(4, 8, 9));
+Console.WriteLine($"{Square(7)} {Cube(3)} {IsEven(10)} {IsEven(7)}");
+Greet("Ana");
+Greet("");
+Console.WriteLine(Describe(37.5));
+
+static double Average(int a, int b, int c)
+{
+    return (a + b + c) / 3.0;
+}
+
+static int Square(int x) => x * x;
+static int Cube(int x) => x * Square(x);
+static bool IsEven(int n) => n % 2 == 0;
+
+static void Greet(string name)
+{
+    if (name.Length == 0)
+    {
+        Console.WriteLine("Hi, whoever you are");
+        return;                         // leave early
+    }
+    Console.WriteLine($"Hi {name}");
+}
+
+static string Describe(double celsius)
+{
+    double f = celsius * 9 / 5 + 32;
+    string feel = celsius switch { < 10 => "cold", < 25 => "mild", _ => "hot" };
+    return $"{celsius} C is {f} F, which is {feel}";
+}
+```
+
+```text
+7
+49 27 True False
+Hi Ana
+Hi, whoever you are
+37.5 C is 99.5 F, which is hot
+```
+
+</Run>
+
+<Run title="2. Overloading, optional and named arguments">
+
+```csharp
+Show.Print(42);
+Show.Print(3.5);
+Show.Print("hello");
+Show.Print(new[] { 1, 2, 3 });
+
+Console.WriteLine(Pad("Hi") + "|");
+Console.WriteLine(Pad("Hi", 5) + "|");
+Console.WriteLine(Pad("Hi", fill: '-') + "|");
+Console.WriteLine(Pad(width: 4, text: "Hi", fill: '*') + "|");
+
+Console.WriteLine(Area(3));
+Console.WriteLine(Area(3, 4));
+
+static string Pad(string text, int width = 10, char fill = '.') => text.PadRight(width, fill);
+
+static double Area(double width, double? height = null) => width * (height ?? width);
+
+// Local functions can't be overloaded, so the overloads live in a class.
+static class Show
+{
+    public static void Print(int x) => Console.WriteLine($"int {x}");
+    public static void Print(double x) => Console.WriteLine($"double {x}");
+    public static void Print(string x) => Console.WriteLine($"string \"{x}\"");
+    public static void Print(int[] xs) => Console.WriteLine($"array of {xs.Length}: {string.Join(", ", xs)}");
+}
+```
+
+```text
+int 42
+double 3.5
+string "hello"
+array of 3: 1, 2, 3
+Hi........|
+Hi...|
+Hi--------|
+Hi**|
+9
+12
+```
+
+</Run>
+
+<Run title="3. ref, out and in">
+
+```csharp
+int score = 10;
+DoubleCopy(score);
+Console.WriteLine($"after DoubleCopy: {score}");
+DoubleRef(ref score);
+Console.WriteLine($"after DoubleRef:  {score}");
+
+int a = 1, b = 2;
+Swap(ref a, ref b);
+Console.WriteLine($"swapped: a = {a}, b = {b}");
+
+if (TryDivide(10, 4, out double result)) Console.WriteLine($"10 / 4 = {result}");
+if (!TryDivide(1, 0, out _)) Console.WriteLine("1 / 0 refused");
+
+var big = new Matrix4(1, 2, 3, 4);
+Console.WriteLine($"trace = {Trace(in big)}");
+
+static void DoubleCopy(int n) { n *= 2; }
+static void DoubleRef(ref int n) { n *= 2; }
+static void Swap(ref int x, ref int y) => (x, y) = (y, x);
+
+static bool TryDivide(double x, double y, out double answer)
+{
+    if (y == 0) { answer = 0; return false; }
+    answer = x / y;
+    return true;
+}
+
+static double Trace(in Matrix4 m) => m.A + m.D;     // m can't be changed here
+
+readonly record struct Matrix4(double A, double B, double C, double D);
+```
+
+```text
+after DoubleCopy: 10
+after DoubleRef:  20
+swapped: a = 2, b = 1
+10 / 4 = 2.5
+1 / 0 refused
+trace = 5
+```
+
+</Run>
+
+`(x, y) = (y, x)` swaps two values with a tuple, no temporary variable needed. `out _` throws away an `out` result you don't need.
+
+<Run title="4. params and returning tuples">
+
+```csharp
+Console.WriteLine(Sum());
+Console.WriteLine(Sum(5));
+Console.WriteLine(Sum(1, 2, 3, 4));
+int[] already = { 10, 20 };
+Console.WriteLine(Sum(already));
+
+int[] data = { 7, -2, 15, 4, 9 };
+var stats = Stats(data);
+Console.WriteLine($"min {stats.Min}, max {stats.Max}, mean {stats.Mean:F1}");
+var (lo, hi, _) = Stats(new[] { 3, 1, 2 });
+Console.WriteLine($"lo {lo}, hi {hi}");
+
+static int Sum(params int[] values)
+{
+    int total = 0;
+    foreach (int v in values) total += v;
+    return total;
+}
+
+static (int Min, int Max, double Mean) Stats(int[] values)
+{
+    int min = values[0], max = values[0], sum = 0;
+    foreach (int v in values)
+    {
+        if (v < min) min = v;
+        if (v > max) max = v;
+        sum += v;
+    }
+    return (min, max, (double)sum / values.Length);
+}
+```
+
+```text
+0
+5
+10
+30
+min -2, max 15, mean 6.6
+lo 1, hi 3
+```
+
+</Run>
+
+<Run title="5. Local functions and recursion">
+
+```csharp
+Console.WriteLine($"5! = {Factorial(5)}");
+Console.WriteLine($"fib(10) = {Fib(10)}");
+Console.WriteLine($"digits of 90210 add to {DigitSum(90210)}");
+Console.WriteLine(Countdown(3));
+PrintTree("", 3);
+
+static long Factorial(int n) => n <= 1 ? 1 : n * Factorial(n - 1);
+
+static int Fib(int n)
+{
+    // a local function: only Fib can call it
+    int Go(int k, int a, int b) => k == 0 ? a : Go(k - 1, b, a + b);
+    return Go(n, 0, 1);
+}
+
+static int DigitSum(int n) => n < 10 ? n : n % 10 + DigitSum(n / 10);
+
+static string Countdown(int n) => n == 0 ? "liftoff" : $"{n}.. " + Countdown(n - 1);
+
+static void PrintTree(string indent, int depth)
+{
+    if (depth == 0) return;                     // base case
+    Console.WriteLine($"{indent}branch {depth}");
+    PrintTree(indent + "  ", depth - 1);        // left
+    PrintTree(indent + "  ", depth - 1);        // right
+}
+```
+
+```text
+5! = 120
+fib(10) = 55
+digits of 90210 add to 12
+3.. 2.. 1.. liftoff
+branch 3
+  branch 2
+    branch 1
+    branch 1
+  branch 2
+    branch 1
+    branch 1
+```
+
+</Run>
+
+Every recursive method needs a base case that doesn't recurse (`n <= 1`, `n < 10`, `depth == 0`), and every recursive call must move towards it. `PrintTree` calls itself twice, so the work doubles at each level: depth 3 prints 7 lines, depth 20 would print over a million.
+
+<Run title="6. Watching the call stack">
+
+```csharp
+Depth(1);
+
+static void Depth(int level)
+{
+    Console.WriteLine($"{new string(' ', level * 2)}enter level {level}");
+    if (level < 4) Depth(level + 1);
+    Console.WriteLine($"{new string(' ', level * 2)}leave level {level}");
+}
+```
+
+```text
+  enter level 1
+    enter level 2
+      enter level 3
+        enter level 4
+        leave level 4
+      leave level 3
+    leave level 2
+  leave level 1
+```
+
+</Run>
+
+Each level waits for the call it made to finish, so the "leave" lines come out in reverse order: last in, first out. That's exactly how a stack works.
+
+## <span class="sec-tag">The project</span>A small maths library, tested by hand
+
+Real projects test methods with a framework like xUnit (Advanced 14). The idea is simple enough to do by hand: call each method with inputs whose answers you know, and report anything that doesn't match. One small `Check` method makes every test a single line.
+
+<Run title="7. MathKit and its tests">
+
+```csharp
+int passed = 0, failed = 0;
+
+void Check<T>(string name, T actual, T expected)
+{
+    if (EqualityComparer<T>.Default.Equals(actual, expected)) passed++;
+    else { failed++; Console.WriteLine($"FAIL {name}: got {actual}, expected {expected}"); }
+}
+
+Check("Gcd(12, 18)", Gcd(12, 18), 6);
+Check("Gcd(17, 5)", Gcd(17, 5), 1);
+Check("Gcd(0, 9)", Gcd(0, 9), 9);
+Check("Lcm(4, 6)", Lcm(4, 6), 12);
+Check("IsPrime(1)", IsPrime(1), false);
+Check("IsPrime(2)", IsPrime(2), true);
+Check("IsPrime(91)", IsPrime(91), false);
+Check("IsPrime(97)", IsPrime(97), true);
+Check("Clamp(15, 0, 10)", Clamp(15, 0, 10), 10);
+Check("Clamp(-3, 0, 10)", Clamp(-3, 0, 10), 0);
+Check("Power(2, 10)", Power(2, 10), 1024L);
+Check("Power(3, 0)", Power(3, 0), 1L);
+Check("Primes below 30", string.Join(",", PrimesBelow(30)), "2,3,5,7,11,13,17,19,23,29");
+Check("deliberately wrong", Lcm(3, 5), 16);     // to see a failure
+
+Console.WriteLine($"{passed} passed, {failed} failed");
+
+static int Gcd(int a, int b) => b == 0 ? Math.Abs(a) : Gcd(b, a % b);
+static int Lcm(int a, int b) => a / Gcd(a, b) * b;
+
+static bool IsPrime(int n)
+{
+    if (n < 2) return false;
+    for (int d = 2; d * d <= n; d++)
+        if (n % d == 0) return false;
+    return true;
+}
+
+static int Clamp(int value, int min, int max) => value < min ? min : value > max ? max : value;
+
+static long Power(long b, int e)
+{
+    long result = 1;
+    while (e > 0)
+    {
+        if ((e & 1) == 1) result *= b;     // square-and-multiply
+        b *= b;
+        e >>= 1;
+    }
+    return result;
+}
+
+static List<int> PrimesBelow(int limit)
+{
+    var primes = new List<int>();
+    for (int n = 2; n < limit; n++)
+        if (IsPrime(n)) primes.Add(n);
+    return primes;
+}
+```
+
+```text
+FAIL deliberately wrong: got 15, expected 16
+13 passed, 1 failed
+```
+
+</Run>
+
+`Gcd` is Euclid's algorithm, over 2,000 years old and still the fastest simple way. `IsPrime` only tries divisors up to the square root, because any larger divisor would pair with a smaller one already tried. `Power` uses the bits of the exponent, so it takes about 10 multiplications for an exponent of 1,000 instead of 1,000. `Check<T>` is a *generic* method, so one method tests `int`, `bool`, `long` and `string` results; Types 8 explains generics.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"static void Inc(int n) { n++; } int x = 5; Inc(x); What is x?", o:["6","5","0","It doesn't compile"], a:1, w:"n is a copy of x. Changing the copy leaves x alone. With ref int n and Inc(ref x), x would become 6."},
+{q:"Which statement about out parameters is true?", o:["The caller must assign the variable first","The method must assign it before returning","They can't be used with bool methods","They're read-only"], a:1, w:"out means \"this is a result\". The method must set it on every path; the caller doesn't need to."},
+{q:"Can two overloads differ only by return type, like int F() and string F()?", o:["Yes","No","Only if one is static","Only in C# 14"], a:1, w:"Overloads must differ in their parameters. A call like F() alone couldn't tell which one you meant."},
+{q:"What does every recursive method need to stop eventually?", o:["A try/catch","A base case that returns without recursing, reached by every chain of calls","A static field","A params parameter"], a:1, w:"Without a reachable base case, the calls go on until the stack overflows."},
+{q:"How does a caller pass any number of ints to static int Sum(params int[] v)?", o:["Sum([1, 2, 3]) only","Sum(1, 2, 3)","Sum(params 1, 2, 3)","It can't; it must build a List"], a:1, w:"params collects the separate arguments into an array. Passing an existing array also works."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A string helper set
+
+Write `Reverse(string)`, `IsPalindrome(string)` (ignoring case and spaces) and `CountVowels(string)`. Test them with "Racecar", "never odd or even" and "Key of C#".
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="String helpers">
+
+```csharp
+foreach (string s in new[] { "Racecar", "never odd or even", "Key of C#" })
+    Console.WriteLine($"{s,-18} reversed \"{Reverse(s)}\", palindrome {IsPalindrome(s)}, vowels {CountVowels(s)}");
+
+static string Reverse(string s)
+{
+    char[] chars = s.ToCharArray();
+    Array.Reverse(chars);
+    return new string(chars);
+}
+
+static bool IsPalindrome(string s)
+{
+    string clean = s.Replace(" ", "").ToLowerInvariant();
+    return clean == Reverse(clean);
+}
+
+static int CountVowels(string s)
+{
+    int n = 0;
+    foreach (char c in s.ToLowerInvariant())
+        if ("aeiou".Contains(c)) n++;
+    return n;
+}
+```
+
+```text
+Racecar            reversed "racecaR", palindrome True, vowels 3
+never odd or even  reversed "neve ro ddo reven", palindrome True, vowels 6
+Key of C#          reversed "#C fo yeK", palindrome False, vowels 2
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fix the swap
+
+This `Swap` doesn't swap anything. Explain why, then fix it two ways: with `ref`, and by returning a tuple.
+
+```csharp
+static void Swap(int a, int b) { int t = a; a = b; b = t; }
+```
+
+<details>
+<summary>Show a solution</summary>
+
+`a` and `b` are copies, so the method swaps its own copies and throws them away.
+
+<Run title="Two fixed swaps">
+
+```csharp
+int x = 1, y = 2;
+Broken(x, y);
+Console.WriteLine($"broken:  {x} {y}");
+WithRef(ref x, ref y);
+Console.WriteLine($"ref:     {x} {y}");
+(x, y) = WithTuple(x, y);
+Console.WriteLine($"tuple:   {x} {y}");
+
+static void Broken(int a, int b) { int t = a; a = b; b = t; }
+static void WithRef(ref int a, ref int b) => (a, b) = (b, a);
+static (int, int) WithTuple(int a, int b) => (b, a);
+```
+
+```text
+broken:  1 2
+ref:     2 1
+tuple:   1 2
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Binary search, recursively
+
+Write `int IndexOf(int[] sorted, int target, int lo, int hi)` that looks at the middle element, then searches only the half that could hold the target. Return −1 when it isn't there. Count how many calls it takes to search 1,000,000 sorted numbers.
+
+<details>
+<summary>Show a solution</summary>
+
+Halving a million elements reaches one in about 20 steps, since 2<sup>20</sup> is about a million.
+
+<Run title="Recursive binary search">
+
+```csharp
+int calls = 0;
+int[] sorted = new int[1_000_000];
+for (int i = 0; i < sorted.Length; i++) sorted[i] = i * 3;   // 0, 3, 6, ...
+
+foreach (int target in new[] { 0, 2_999_997, 1_234_566, 7 })
+{
+    calls = 0;
+    int at = IndexOf(sorted, target, 0, sorted.Length - 1);
+    Console.WriteLine($"{target,9}: index {at,7} after {calls} calls");
+}
+
+int IndexOf(int[] a, int target, int lo, int hi)
+{
+    calls++;
+    if (lo > hi) return -1;                  // empty range: not found
+    int mid = lo + (hi - lo) / 2;            // avoids overflow of lo + hi
+    if (a[mid] == target) return mid;
+    return a[mid] < target ? IndexOf(a, target, mid + 1, hi) : IndexOf(a, target, lo, mid - 1);
+}
+```
+
+```text
+        0: index       0 after 19 calls
+  2999997: index  999999 after 20 calls
+  1234566: index  411522 after 20 calls
+        7: index      -1 after 21 calls
+```
+
+</Run>
+
+`IndexOf` is a local function here, not `static`, so it can update `calls` from the surrounding code. That's called *capturing* a variable; Advanced 1 explains how it works.
+
+</details>
+</div>

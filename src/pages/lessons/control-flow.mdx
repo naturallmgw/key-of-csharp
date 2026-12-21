@@ -1,0 +1,550 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Control flow"
+track: f
+module: f4
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Programs become interesting when they make decisions and repeat work. This lesson covers if and else, switch statements and a first look at switch expressions, and the four loops: while, do, for and foreach, with break and continue to steer them. The project is a number-guessing game with a play-again loop."
+next:
+  href: lessons/methods/
+  label: "Next: Methods"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Branches and loops
+
+<Fig name="f4-loops" wide caption="The four loops in C#. They can all do the same job, but each one makes a different job easy to read: <code>while</code> for &ldquo;until something happens&rdquo;, <code>do</code> for &ldquo;at least once&rdquo;, <code>for</code> for counting, and <code>foreach</code> for visiting every item in a collection." />
+
+Three ideas carry this lesson:
+
+1. **A condition is any `bool` expression.** C# won't treat a number as true or false, so `if (count)` is a compile error and you must write `if (count > 0)`. That one rule removes a whole class of bugs that C and JavaScript programmers know well.
+2. **Braces define a block, and a block defines scope.** A variable declared inside `{ }` exists only inside it. Always write the braces, even for one line, unless the whole statement fits on one line.
+3. **Pick the loop that says what you mean.** All loops can be rewritten as each other, but `foreach (var enemy in enemies)` tells the reader something that `for (int i = 0; i < enemies.Count; i++)` doesn't.
+
+## <span class="sec-tag">The theory</span>Deciding and repeating
+
+### if, else if, else
+
+```csharp
+if (hp <= 0)
+{
+    Console.WriteLine("Game over");
+}
+else if (hp < 30)
+{
+    Console.WriteLine("Low health!");
+}
+else
+{
+    Console.WriteLine("Fine");
+}
+```
+
+C# checks the conditions in order and runs the first block whose condition is true, then skips the rest. The final `else` catches everything else.
+
+### switch statements
+
+When one value decides between many branches, `switch` is clearer than a ladder of `else if`:
+
+```csharp
+switch (command)
+{
+    case "n":
+    case "north":
+        y++;
+        break;
+    case "quit":
+        running = false;
+        break;
+    default:
+        Console.WriteLine("Unknown command");
+        break;
+}
+```
+
+Each section must end with `break`, `return`, `throw` or `continue`; C# never "falls through" from one case into the next by accident. Stacking labels (`case "n": case "north":`) is how several values share a branch.
+
+### switch expressions
+
+When every branch just *produces a value*, a switch expression is shorter and the compiler checks that you covered every case:
+
+```csharp
+string medal = place switch
+{
+    1 => "gold",
+    2 => "silver",
+    3 => "bronze",
+    _ => "none",          // _ means "anything else"
+};
+```
+
+Patterns can test ranges too: `< 0 => "negative"`, `>= 90 => "A"`. Types 10 covers all the patterns.
+
+### Loops
+
+- `while (condition) { ... }` checks first. If the condition starts false, the body never runs.
+- `do { ... } while (condition);` runs the body once, then checks. Perfect for "ask until the answer is valid".
+- `for (int i = 0; i < n; i++) { ... }` puts the start, the test and the step on one line. The counter only exists inside the loop.
+- `foreach (var item in collection) { ... }` visits each item. You can't add or remove items from the collection while a `foreach` is walking it.
+
+`break` leaves the innermost loop (or switch) immediately. `continue` skips to the next pass. To leave several nested loops at once, put them in a method and `return`, or use a flag.
+
+<Callout kind="core">
+There is no loop instruction in compiled code. Every <code>while</code>, <code>for</code> and <code>foreach</code> becomes the same thing in IL: a test and a jump back. A <code>foreach</code> over an array compiles to a plain indexed <code>for</code> loop; over a <code>List&lt;T&gt;</code> it calls <code>GetEnumerator()</code>, then <code>MoveNext()</code> and <code>Current</code> on each pass. Core 8 shows exactly what the compiler writes for each loop, and Advanced 3 shows how to make your own types work with <code>foreach</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Control flow at work
+
+<Run title="1. if, else if and else">
+
+```csharp
+foreach (int hp in new[] { 120, 45, 12, 0, -5 })
+{
+    string status;
+    if (hp <= 0)
+        status = "defeated";
+    else if (hp < 20)
+        status = "critical";
+    else if (hp < 50)
+        status = "hurt";
+    else
+        status = "healthy";
+    Console.WriteLine($"hp {hp,4}: {status}");
+}
+
+int temperature = 23;
+bool raining = false;
+if (temperature > 20 && !raining)
+{
+    string plan = "picnic";          // plan only exists inside these braces
+    Console.WriteLine($"Weather for a {plan}");
+}
+```
+
+```text
+hp  120: healthy
+hp   45: hurt
+hp   12: critical
+hp    0: defeated
+hp   -5: defeated
+Weather for a picnic
+```
+
+</Run>
+
+<Run title="2. switch statement and switch expression">
+
+```csharp
+foreach (string command in new[] { "n", "north", "e", "quit", "dance" })
+{
+    switch (command)
+    {
+        case "n":
+        case "north":
+            Console.WriteLine($"{command}: you walk north");
+            break;
+        case "e":
+        case "east":
+            Console.WriteLine($"{command}: you walk east");
+            break;
+        case "quit":
+            Console.WriteLine($"{command}: goodbye");
+            break;
+        default:
+            Console.WriteLine($"{command}: you can't do that here");
+            break;
+    }
+}
+
+foreach (int score in new[] { 95, 82, 71, 64, 30 })
+{
+    char grade = score switch
+    {
+        >= 90 => 'A',
+        >= 80 => 'B',
+        >= 70 => 'C',
+        >= 60 => 'D',
+        _ => 'F',
+    };
+    Console.Write($"{score}={grade} ");
+}
+Console.WriteLine();
+
+DayOfWeek day = DayOfWeek.Saturday;
+string kind = day switch
+{
+    DayOfWeek.Saturday or DayOfWeek.Sunday => "weekend",
+    _ => "weekday",
+};
+Console.WriteLine($"{day} is a {kind}");
+```
+
+```text
+n: you walk north
+north: you walk north
+e: you walk east
+quit: goodbye
+dance: you can't do that here
+95=A 82=B 71=C 64=D 30=F 
+Saturday is a weekend
+```
+
+</Run>
+
+The switch expression checks its arms from top to bottom, so `>= 80` only sees scores that weren't already `>= 90`. Leave out the `_` arm and the compiler warns you that some values aren't handled.
+
+<Run title="3. while and do">
+
+```csharp
+int fuel = 10, distance = 0;
+while (fuel > 0)
+{
+    fuel -= 3;
+    distance += 25;
+}
+Console.WriteLine($"Ran out after {distance} km (fuel {fuel})");
+
+int countdown = 0;
+while (countdown > 0) Console.WriteLine("never printed");
+
+int attempts = 0;
+string[] answers = { "", "maybe", "yes" };
+string answer;
+do
+{
+    answer = answers[attempts];
+    attempts++;
+    Console.WriteLine($"attempt {attempts}: \"{answer}\"");
+} while (answer != "yes" && answer != "no");
+Console.WriteLine($"Got a real answer after {attempts} attempts");
+```
+
+```text
+Ran out after 100 km (fuel -2)
+attempt 1: ""
+attempt 2: "maybe"
+attempt 3: "yes"
+Got a real answer after 3 attempts
+```
+
+</Run>
+
+<Run title="4. for and foreach">
+
+```csharp
+for (int i = 1; i <= 5; i++)
+    Console.Write($"{i * i} ");
+Console.WriteLine("(squares)");
+
+for (int i = 10; i > 0; i -= 3)
+    Console.Write($"{i} ");
+Console.WriteLine("(down by 3)");
+
+string[] party = { "Ana", "Bo", "Cy" };
+for (int i = 0; i < party.Length; i++)
+    Console.WriteLine($"{i + 1}. {party[i]}");
+
+foreach (string name in party)
+    Console.Write($"Hi {name}! ");
+Console.WriteLine();
+
+foreach (char c in "loop")
+    Console.Write($"[{c}]");
+Console.WriteLine();
+
+for (int row = 1; row <= 3; row++)
+{
+    for (int col = 1; col <= 4; col++)
+        Console.Write($"{row * col,4}");
+    Console.WriteLine();
+}
+```
+
+```text
+1 4 9 16 25 (squares)
+10 7 4 1 (down by 3)
+1. Ana
+2. Bo
+3. Cy
+Hi Ana! Hi Bo! Hi Cy! 
+[l][o][o][p]
+   1   2   3   4
+   2   4   6   8
+   3   6   9  12
+```
+
+</Run>
+
+<Run title="5. break and continue">
+
+```csharp
+int[] numbers = { 4, 7, -1, 12, 9, 0, 3 };
+
+int sum = 0;
+foreach (int n in numbers)
+{
+    if (n < 0) continue;       // skip negatives
+    if (n == 0) break;         // 0 means "stop here"
+    sum += n;
+}
+Console.WriteLine($"Sum until the 0, ignoring negatives: {sum}");
+
+int firstBig = -1;
+for (int i = 0; i < numbers.Length; i++)
+{
+    if (numbers[i] > 10)
+    {
+        firstBig = i;
+        break;
+    }
+}
+Console.WriteLine($"First number over 10 is at index {firstBig}");
+
+// Leaving two loops at once: put them in a method and return
+(int, int)? FindPair(int[] values, int target)
+{
+    for (int i = 0; i < values.Length; i++)
+        for (int j = i + 1; j < values.Length; j++)
+            if (values[i] + values[j] == target)
+                return (values[i], values[j]);
+    return null;
+}
+Console.WriteLine($"Pair adding to 16: {FindPair(numbers, 16)}");
+Console.WriteLine($"Pair adding to 100: {FindPair(numbers, 100)?.ToString() ?? "none"}");
+```
+
+```text
+Sum until the 0, ignoring negatives: 32
+First number over 10 is at index 3
+Pair adding to 16: (4, 12)
+Pair adding to 100: none
+```
+
+</Run>
+
+<Run title="6. FizzBuzz, the classic">
+
+```csharp
+for (int i = 1; i <= 15; i++)
+{
+    string word = (i % 3, i % 5) switch
+    {
+        (0, 0) => "FizzBuzz",
+        (0, _) => "Fizz",
+        (_, 0) => "Buzz",
+        _ => i.ToString(),
+    };
+    Console.Write(word + (i < 15 ? ", " : "\n"));
+}
+```
+
+```text
+1, 2, Fizz, 4, Buzz, Fizz, 7, 8, Fizz, Buzz, 11, Fizz, 13, 14, FizzBuzz
+```
+
+</Run>
+
+Switching on a pair `(i % 3, i % 5)` lets one switch expression test both remainders at once, and `_` inside the pair means "don't care". You'll see tuples properly in Foundations 7 and Types 10.
+
+## <span class="sec-tag">The project</span>A number-guessing game
+
+The game picks a number from 1 to 100, says "higher" or "lower" after each guess, ignores input that isn't a number, and asks to play again. `new Random(seed)` with a fixed seed picks the same numbers every run, which is handy while testing; remove the seed for a real game.
+
+<Run title="7. Guess the number" stdin="50\n25\nabc\n12\ny\n50\n75\n62\n68\n71\n69\n70\nn">
+
+```csharp
+var rng = new Random(2024);     // remove 2024 for a different game each time
+int gamesPlayed = 0, totalGuesses = 0;
+bool playAgain;
+
+do
+{
+    int secret = rng.Next(1, 101);      // 1 to 100: the upper bound is excluded
+    int guesses = 0;
+    Console.WriteLine("I'm thinking of a number from 1 to 100.");
+
+    while (true)
+    {
+        Console.Write("Guess: ");
+        string? text = Console.ReadLine();
+        if (text is null) return;                     // input ended
+        if (!int.TryParse(text, out int guess))
+        {
+            Console.WriteLine($"\"{text}\" isn't a number.");
+            continue;
+        }
+        guesses++;
+        if (guess < secret) Console.WriteLine($"{guess}: higher");
+        else if (guess > secret) Console.WriteLine($"{guess}: lower");
+        else
+        {
+            Console.WriteLine($"{guess}: yes! {guesses} guesses.");
+            break;
+        }
+    }
+
+    gamesPlayed++;
+    totalGuesses += guesses;
+    Console.Write("Play again? (y/n) ");
+    playAgain = Console.ReadLine()?.Trim().ToLower() == "y";
+    Console.WriteLine();
+} while (playAgain);
+
+Console.WriteLine($"{gamesPlayed} games, {(double)totalGuesses / gamesPlayed:F1} guesses per game on average.");
+```
+
+```text
+I'm thinking of a number from 1 to 100.
+Guess: 50: lower
+Guess: 25: lower
+Guess: "abc" isn't a number.
+Guess: 12: yes! 3 guesses.
+Play again? (y/n) 
+I'm thinking of a number from 1 to 100.
+Guess: 50: higher
+Guess: 75: lower
+Guess: 62: higher
+Guess: 68: higher
+Guess: 71: lower
+Guess: 69: higher
+Guess: 70: yes! 7 guesses.
+Play again? (y/n) 
+2 games, 5.0 guesses per game on average.
+```
+
+</Run>
+
+The outer `do` loop is "play at least one game"; the inner `while (true)` loop runs until a `break`. Halving the range each time (50, then 25 or 75, and so on) finds any number from 1 to 100 in at most 7 guesses. That strategy is called *binary search*, and you'll meet it again in Advanced 6.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"int lives = 3; if (lives) { ... } What happens?", o:["The block runs because 3 is not 0","It's a compile error: the condition must be a bool","The block never runs","It throws at run time"], a:1, w:"C# doesn't convert numbers to bool. Write if (lives > 0)."},
+{q:"How many times does the body of do { } while (false); run?", o:["0","1","Forever","It doesn't compile"], a:1, w:"A do loop runs its body once before testing the condition."},
+{q:"In a C# switch statement, what happens at the end of a case section without break?", o:["It falls through to the next case","It's a compile error unless the section is empty","It returns from the method","It loops back to the switch"], a:1, w:"C# forbids accidental fall-through. Each section must end with break, return, throw or similar. Empty labels can be stacked."},
+{q:"What does continue do inside a for loop?", o:["Leaves the loop","Skips the rest of this pass and moves to the next","Restarts the loop from the beginning","Pauses the program"], a:1, w:"continue jumps to the step (i++) and the next test. break leaves the loop."},
+{q:"Which loop should you use to visit every item in a List without needing the index?", o:["while","do","for","foreach"], a:3, w:"foreach says exactly that: every item, in order, with no index to get wrong."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A times-table grid
+
+Print a 6 × 6 multiplication table with a header row and column, neatly aligned with format widths such as `{value,4}`. Use nested `for` loops.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Times table">
+
+```csharp
+const int N = 6;
+Console.Write("   |");
+for (int c = 1; c <= N; c++) Console.Write($"{c,4}");
+Console.WriteLine();
+Console.WriteLine(new string('-', 4 + 4 * N));
+for (int r = 1; r <= N; r++)
+{
+    Console.Write($"{r,2} |");
+    for (int c = 1; c <= N; c++) Console.Write($"{r * c,4}");
+    Console.WriteLine();
+}
+```
+
+```text
+   |   1   2   3   4   5   6
+----------------------------
+ 1 |   1   2   3   4   5   6
+ 2 |   2   4   6   8  10  12
+ 3 |   3   6   9  12  15  18
+ 4 |   4   8  12  16  20  24
+ 5 |   5  10  15  20  25  30
+ 6 |   6  12  18  24  30  36
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Collatz steps
+
+Start from a number n. If it's even, halve it; if it's odd, make it 3n + 1. Repeat until you reach 1. Count the steps for 6, 7 and 27 with a `while` loop. Which of the three takes longest, and what's the biggest value it reaches?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Collatz">
+
+```csharp
+foreach (long start in new long[] { 6, 7, 27 })
+{
+    long n = start, peak = n;
+    int steps = 0;
+    while (n != 1)
+    {
+        n = n % 2 == 0 ? n / 2 : 3 * n + 1;
+        if (n > peak) peak = n;
+        steps++;
+    }
+    Console.WriteLine($"{start}: {steps} steps, peak {peak}");
+}
+```
+
+```text
+6: 8 steps, peak 16
+7: 16 steps, peak 52
+27: 111 steps, peak 9232
+```
+
+</Run>
+
+27 is famous for this: a small start that climbs past nine thousand before falling back to 1. Nobody has proved that every starting number reaches 1, though every one ever tried does.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Validate a menu choice
+
+Write a `do` loop that keeps asking "Choose 1-3:" until the input is a whole number from 1 to 3, then prints the choice. Feed it `0`, `hello`, `5` and `2`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Menu validation" stdin="0\nhello\n5\n2">
+
+```csharp
+int choice;
+bool valid;
+do
+{
+    Console.Write("Choose 1-3: ");
+    string? text = Console.ReadLine();
+    valid = int.TryParse(text, out choice) && choice >= 1 && choice <= 3;
+    if (!valid) Console.WriteLine($"\"{text}\" isn't 1, 2 or 3.");
+} while (!valid);
+Console.WriteLine($"You chose {choice}.");
+```
+
+```text
+Choose 1-3: "0" isn't 1, 2 or 3.
+Choose 1-3: "hello" isn't 1, 2 or 3.
+Choose 1-3: "5" isn't 1, 2 or 3.
+Choose 1-3: You chose 2.
+```
+
+</Run>
+
+The `&&` chain only checks the range after `TryParse` succeeded, thanks to short-circuiting.
+
+</details>
+</div>

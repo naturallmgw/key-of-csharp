@@ -1,0 +1,509 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Strings and text"
+track: f
+module: f6
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Almost every program reads, builds or prints text. You'll learn why strings never change, the three kinds of string literal, the string methods you'll use every day, StringBuilder for building text in loops, formatting numbers and dates, what culture does to all of that, and what a char really is. The project is a text statistics tool that counts words and sentences and finds the most common words."
+next:
+  href: lessons/linq/
+  label: "Next: LINQ"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A string is frozen
+
+<Fig name="f6-strings" wide caption="A <code>string</code> can never be changed after it's made. Every method that seems to change one, like <code>ToUpper</code>, <code>Replace</code> or <code>+</code>, returns a <b>new</b> string. That makes strings safe to share, but joining many pieces one at a time copies the text again and again. <code>StringBuilder</code> keeps one growing buffer instead." />
+
+Three ideas carry this lesson:
+
+1. **Strings are immutable.** `name.ToUpper()` doesn't change `name`; it returns a new string, and if you don't use the result, nothing happens. This is the most common string bug for beginners.
+2. **Text is a sequence of `char`s, and a `char` is a UTF-16 code unit.** Most characters fit in one `char`, but emoji and some scripts need two. `Length` counts `char`s, not what a reader would call characters.
+3. **Formatting depends on culture unless you say otherwise.** `1234.5.ToString("N2")` gives `1,234.50` in the US and `1.234,50` in Germany. For files and data, use `CultureInfo.InvariantCulture`; for text shown to people, use their culture.
+
+## <span class="sec-tag">The theory</span>Literals, methods, building and formatting
+
+### Three kinds of literal
+
+```csharp
+string a = "Line one\nTab:\there \"quoted\"";     // escapes: \n \t \" \\
+string b = @"C:\Games\Save1.json";                  // verbatim: backslashes are literal
+string c = """
+    {
+      "name": "Ana",
+      "level": 3
+    }
+    """;                                             // raw: no escaping at all, indentation trimmed
+```
+
+Prefix any of them with `$` to interpolate values: `$"Hi {name}, you have {count} messages"`. Inside the braces you can add an alignment and a format: `{price,10:F2}` is right-aligned in 10 characters with two decimals. Raw strings use `$$` when the text contains braces: `$$"""{ "x": {{value}} }"""`.
+
+### Everyday string methods
+
+| Method | What it does |
+|---|---|
+| `Length`, `s[i]` | number of `char`s; the `char` at index `i` |
+| `ToUpper`, `ToLower`, `Trim` | new string in a different case, or without outer spaces |
+| `Contains`, `StartsWith`, `EndsWith`, `IndexOf` | searching |
+| `Substring(start, length)`, `s[2..5]` | a piece of the string |
+| `Replace(old, new)` | every occurrence replaced |
+| `Split(...)`, `string.Join(sep, items)` | text to pieces and back |
+| `PadLeft`, `PadRight` | fixed widths |
+| `string.IsNullOrWhiteSpace(s)` | the right "is it empty?" test |
+
+### Comparing strings
+
+`==` compares the characters, so `"abc" == "abc"` is true even for two different string objects. For case-insensitive comparison, don't lowercase both sides; pass a comparison: `a.Equals(b, StringComparison.OrdinalIgnoreCase)`. Use `Ordinal` comparisons for identifiers, file names and keys, and culture-aware ones only for sorting text for people.
+
+### StringBuilder
+
+`System.Text.StringBuilder` holds a resizable buffer. `Append`, `AppendLine`, `Insert` and `Replace` change it in place, and `ToString()` makes the final string. Use it when you build text in a loop; for a handful of pieces, `+` or interpolation is just as fast and easier to read.
+
+### Formatting numbers and dates
+
+Standard format strings cover most needs: `F2` (fixed, 2 decimals), `N0` (thousands separators), `P1` (percent), `C` (currency, culture-dependent), `X` (hex), `D5` (zero-padded integer), `E3` (scientific). Dates use `yyyy-MM-dd`, `HH:mm` and friends, or standard ones like `"o"` (round-trip ISO 8601). Every `ToString` and `Parse` takes an optional `IFormatProvider`, usually a `CultureInfo`.
+
+<Callout kind="core">
+In memory, a string object is a length followed by its UTF-16 <code>char</code>s, all on the heap. Because strings never change, the runtime can share them freely: every identical string literal in your program points at one <em>interned</em> object. Immutability is also why strings are safe as dictionary keys and across threads. Advanced 10 shows how to slice and parse text with <code>ReadOnlySpan&lt;char&gt;</code> without making new strings at all.
+</Callout>
+
+## <span class="sec-tag">The code</span>Text at work
+
+<Run title="1. Immutability and the three literals">
+
+```csharp
+string name = "ana";
+name.ToUpper();                       // result thrown away: name is unchanged
+Console.WriteLine(name);
+name = name.ToUpper();                // keep the new string
+Console.WriteLine(name);
+
+string escaped = "Tab:\there, quote: \"hi\", backslash: \\";
+string path = @"C:\Games\Save1.json";
+string json = """
+    {
+      "name": "Ana",
+      "level": 3
+    }
+    """;
+Console.WriteLine(escaped);
+Console.WriteLine(path);
+Console.WriteLine(json);
+
+int level = 3;
+string player = "Ana";
+Console.WriteLine($"{player} reached level {level}, {100 - level * 10}% to go");
+Console.WriteLine($$"""{"name": "{{player}}", "level": {{level}}}""");
+```
+
+```text
+ana
+ANA
+Tab:	here, quote: "hi", backslash: \
+C:\Games\Save1.json
+{
+  "name": "Ana",
+  "level": 3
+}
+Ana reached level 3, 70% to go
+{"name": "Ana", "level": 3}
+```
+
+</Run>
+
+<Run title="2. The everyday methods">
+
+```csharp
+string s = "  The Key of C# is sharp  ";
+string t = s.Trim();
+Console.WriteLine($"[{t}] has {t.Length} chars");
+Console.WriteLine(t.ToUpper());
+Console.WriteLine($"Contains \"Key\": {t.Contains("Key")}, starts with \"the\": {t.StartsWith("the")}");
+Console.WriteLine($"ignoring case: {t.StartsWith("the", StringComparison.OrdinalIgnoreCase)}");
+Console.WriteLine($"\"C#\" is at index {t.IndexOf("C#")}");
+Console.WriteLine($"first char '{t[0]}', last char '{t[^1]}'");
+Console.WriteLine($"Substring(4, 3) = {t.Substring(4, 3)}, t[4..7] = {t[4..7]}");
+Console.WriteLine(t.Replace("sharp", "flat"));
+
+string csv = "red,green,,blue";
+string[] parts = csv.Split(',');
+Console.WriteLine($"{parts.Length} parts: [{string.Join("] [", parts)}]");
+string[] clean = csv.Split(',', StringSplitOptions.RemoveEmptyEntries);
+Console.WriteLine($"without empties: {string.Join(" | ", clean)}");
+
+Console.WriteLine("7".PadLeft(3, '0') + " " + "ab".PadRight(5, '.') + "|");
+Console.WriteLine($"empty? {string.IsNullOrWhiteSpace("   ")}");
+Console.WriteLine($"\"abc\" == \"ABC\": {"abc" == "ABC"}, ignoring case: {string.Equals("abc", "ABC", StringComparison.OrdinalIgnoreCase)}");
+```
+
+```text
+[The Key of C# is sharp] has 22 chars
+THE KEY OF C# IS SHARP
+Contains "Key": True, starts with "the": False
+ignoring case: True
+"C#" is at index 11
+first char 'T', last char 'p'
+Substring(4, 3) = Key, t[4..7] = Key
+The Key of C# is flat
+4 parts: [red] [green] [] [blue]
+without empties: red | green | blue
+007 ab...|
+empty? True
+"abc" == "ABC": False, ignoring case: True
+```
+
+</Run>
+
+`t[^1]` means "first from the end", and `t[4..7]` is the range from index 4 up to (not including) 7. Foundations 7 covers indexes and ranges properly.
+
+<Run title="3. StringBuilder versus + in a loop" check="release">
+
+```csharp
+using System.Diagnostics;
+using System.Text;
+
+const int N = 20_000;
+var sw = Stopwatch.StartNew();
+string slow = "";
+for (int i = 0; i < N; i++) slow += i % 10;
+sw.Stop();
+long plusMs = sw.ElapsedMilliseconds;
+
+sw.Restart();
+var sb = new StringBuilder();
+for (int i = 0; i < N; i++) sb.Append(i % 10);
+string fast = sb.ToString();
+sw.Stop();
+
+Console.WriteLine($"same text: {slow == fast}, length {fast.Length}");
+Console.WriteLine($"StringBuilder was faster: {sw.ElapsedMilliseconds < plusMs}");
+
+var report = new StringBuilder();
+report.AppendLine("Scores");
+report.AppendLine("------");
+foreach (var (who, pts) in new[] { ("Ana", 120), ("Bo", 95) })
+    report.Append(who.PadRight(6)).Append(pts).AppendLine();
+report.Replace("Scores", "High scores");
+Console.Write(report);
+```
+
+```text
+same text: True, length 20000
+StringBuilder was faster: True
+High scores
+------
+Ana   120
+Bo    95
+```
+
+</Run>
+
+Timings change from run to run and machine to machine, so the program prints a comparison instead of milliseconds. On a typical laptop the `+` loop takes tens of milliseconds and the `StringBuilder` loop well under one, and the gap grows with the square of `N`.
+
+<Run title="4. Formatting numbers and dates">
+
+```csharp
+using System.Globalization;
+
+double x = 1234567.891;
+Console.WriteLine($"F2  {x:F2}");
+Console.WriteLine($"N0  {x:N0}");
+Console.WriteLine($"E3  {x:E3}");
+Console.WriteLine($"P1  {0.4567:P1}");
+Console.WriteLine($"D5  {42:D5}");
+Console.WriteLine($"X   {255:X} {255:X4}");
+Console.WriteLine($"|{"left",-8}|{"right",8}|{3.14159,8:F2}|");
+
+var when = new DateTime(2026, 3, 14, 15, 9, 26);
+Console.WriteLine(when.ToString("yyyy-MM-dd HH:mm"));
+Console.WriteLine(when.ToString("dddd d MMMM", CultureInfo.InvariantCulture));
+Console.WriteLine(when.ToString("o"));
+
+var us = new CultureInfo("en-US");
+var de = new CultureInfo("de-DE");
+Console.WriteLine($"US {x.ToString("N2", us)}   DE {x.ToString("N2", de)}");
+Console.WriteLine($"parse \"1.5\" as US: {double.Parse("1.5", us)}, as DE: {double.Parse("1,5", de)}");
+```
+
+```text
+F2  1234567.89
+N0  1,234,568
+E3  1.235E+006
+P1  45.7 %
+D5  00042
+X   FF 00FF
+|left    |   right|    3.14|
+2026-03-14 15:09
+Saturday 14 March
+2026-03-14T15:09:26.0000000
+US 1,234,567.89   DE 1.234.567,89
+parse "1.5" as US: 1.5, as DE: 1.5
+```
+
+</Run>
+
+<Run title="5. chars, Unicode and Length">
+
+```csharp
+Console.OutputEncoding = System.Text.Encoding.UTF8;
+
+string word = "café";
+Console.WriteLine($"{word}: Length {word.Length}");
+foreach (char c in word) Console.Write($"{c}={(int)c} ");
+Console.WriteLine();
+
+string emoji = "🎮";
+Console.WriteLine($"{emoji}: Length {emoji.Length} (two UTF-16 chars: a surrogate pair)");
+Console.WriteLine($"text elements: {new System.Globalization.StringInfo(emoji).LengthInTextElements}");
+
+int letters = 0, digits = 0, spaces = 0, other = 0;
+foreach (char c in "Room 101, floor 3!")
+{
+    if (char.IsLetter(c)) letters++;
+    else if (char.IsDigit(c)) digits++;
+    else if (char.IsWhiteSpace(c)) spaces++;
+    else other++;
+}
+Console.WriteLine($"letters {letters}, digits {digits}, spaces {spaces}, other {other}");
+```
+
+```text
+café: Length 4
+c=99 a=97 f=102 é=233 
+🎮: Length 2 (two UTF-16 chars: a surrogate pair)
+text elements: 1
+letters 9, digits 4, spaces 3, other 2
+```
+
+</Run>
+
+<Run title="6. Parsing a line of text">
+
+```csharp
+string line = "  Ana ; 31 ; ana@example.com ; true ";
+string[] f = line.Split(';', StringSplitOptions.TrimEntries);
+string name = f[0];
+int age = int.Parse(f[1]);
+string email = f[2];
+bool active = bool.Parse(f[3]);
+Console.WriteLine($"name={name}, age={age}, email={email}, active={active}");
+
+int at = email.IndexOf('@');
+Console.WriteLine($"user part: {email[..at]}, domain: {email[(at + 1)..]}");
+
+string title = "the lord of the rings";
+string[] words = title.Split(' ');
+for (int i = 0; i < words.Length; i++)
+    words[i] = char.ToUpper(words[i][0]) + words[i][1..];
+Console.WriteLine(string.Join(' ', words));
+```
+
+```text
+name=Ana, age=31, email=ana@example.com, active=True
+user part: ana, domain: example.com
+The Lord Of The Rings
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A text statistics tool
+
+The tool counts characters, words and sentences, finds the longest word and lists the five most common words, ignoring case and punctuation. It uses a `Dictionary<string, int>` to count, which Foundations 7 explains in full.
+
+<Run title="7. Text statistics">
+
+```csharp
+using System.Text;
+
+string text = """
+    It was the best of times, it was the worst of times. It was the age of wisdom,
+    it was the age of foolishness! Was it the epoch of belief? It was.
+    """;
+
+int sentences = 0;
+foreach (char c in text) if (c is '.' or '!' or '?') sentences++;
+
+var counts = new Dictionary<string, int>();
+var current = new StringBuilder();
+string longest = "";
+int words = 0;
+
+void EndWord()
+{
+    if (current.Length == 0) return;
+    string w = current.ToString();
+    current.Clear();
+    words++;
+    if (w.Length > longest.Length) longest = w;
+    counts[w] = counts.GetValueOrDefault(w) + 1;
+}
+
+foreach (char c in text)
+{
+    if (char.IsLetter(c) || c == '\'') current.Append(char.ToLowerInvariant(c));
+    else EndWord();
+}
+EndWord();
+
+Console.WriteLine($"characters: {text.Length}");
+Console.WriteLine($"words: {words}, distinct: {counts.Count}");
+Console.WriteLine($"sentences: {sentences}, words per sentence: {(double)words / sentences:F1}");
+Console.WriteLine($"longest word: {longest}");
+Console.WriteLine("most common:");
+foreach (var (word, n) in counts.OrderByDescending(p => p.Value).ThenBy(p => p.Key).Take(5))
+    Console.WriteLine($"  {word,-6} {new string('#', n)} {n}");
+```
+
+```text
+characters: 145
+words: 32, distinct: 12
+sentences: 4, words per sentence: 8.0
+longest word: foolishness
+most common:
+  it     ###### 6
+  was    ###### 6
+  of     ##### 5
+  the    ##### 5
+  age    ## 2
+```
+
+</Run>
+
+The word splitter is a tiny state machine: letters go into `current`, and any other character ends the word. `GetValueOrDefault(w) + 1` counts a word whether or not it has been seen. The last line uses LINQ to sort and take the top five; you'll learn it properly in Advanced 4.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"string s = \"hi\"; s.ToUpper(); Console.WriteLine(s); What prints?", o:["HI","hi","Hi","Nothing"], a:1, w:"Strings are immutable. ToUpper returns a new string, which was thrown away. Write s = s.ToUpper();."},
+{q:"Which literal needs no escaping for C:\\Temp\\new.txt?", o:["\"C:\\Temp\\new.txt\"","@\"C:\\Temp\\new.txt\"","$\"C:\\Temp\\new.txt\"","'C:\\Temp\\new.txt'"], a:1, w:"A verbatim string (@) treats backslashes literally. In a normal string \\n and \\t would become a newline and a tab."},
+{q:"When should you use StringBuilder?", o:["Always, it's faster","When building a string from many pieces, for example in a loop","Never, + is optimised","Only for strings longer than 100 chars"], a:1, w:"Each + makes a new string and copies everything so far. In a loop that's quadratic; StringBuilder appends to one buffer."},
+{q:"What is \"🎮\".Length?", o:["1","2","4","It doesn't compile"], a:1, w:"Length counts UTF-16 code units. Characters outside the basic plane, like most emoji, take two (a surrogate pair)."},
+{q:"Why pass CultureInfo.InvariantCulture when writing numbers to a data file?", o:["It's faster","So the file reads back the same on any computer, whatever its language settings","It's required by the compiler","It removes decimals"], a:1, w:"Culture decides the decimal separator and grouping. A file written in Germany with 1,5 breaks a reader expecting 1.5."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Initials and a username
+
+From a full name like `"  ada   lovelace king "`, print the initials (`ALK`) and a username made of the first name and the last name's first letter, lower case, with any extra spaces ignored (`adak`).
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Initials and username">
+
+```csharp
+string full = "  ada   lovelace king ";
+string[] names = full.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+string initials = "";
+foreach (string n in names) initials += char.ToUpper(n[0]);
+string user = (names[0] + names[^1][0]).ToLowerInvariant();
+Console.WriteLine($"{initials} {user}");
+```
+
+```text
+ALK adak
+```
+
+</Run>
+
+A few `+` joins are fine here; `StringBuilder` would only pay off for many more pieces.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Caesar cipher
+
+Shift every letter by 3 (`a` becomes `d`, `z` wraps to `c`), keep case, and leave everything else alone. Encrypt `"Hello, World!"`, then decrypt the result with a shift of −3.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Caesar">
+
+```csharp
+using System.Text;
+
+string Shift(string text, int by)
+{
+    var sb = new StringBuilder(text.Length);
+    foreach (char c in text)
+    {
+        if (char.IsAsciiLetter(c))
+        {
+            char a = char.IsUpper(c) ? 'A' : 'a';
+            sb.Append((char)(a + ((c - a + by) % 26 + 26) % 26));
+        }
+        else sb.Append(c);
+    }
+    return sb.ToString();
+}
+
+string secret = Shift("Hello, World!", 3);
+Console.WriteLine(secret);
+Console.WriteLine(Shift(secret, -3));
+```
+
+```text
+Khoor, Zruog!
+Hello, World!
+```
+
+</Run>
+
+`(x % 26 + 26) % 26` keeps the result between 0 and 25 even when `x` is negative, since `%` keeps the sign of its left side.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A receipt
+
+Print a receipt with item names left-aligned in 16 characters, quantities right-aligned in 3, prices right-aligned in 8 with two decimals, a line of dashes, and the total. Use `decimal` and the invariant culture.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Receipt">
+
+```csharp
+using System.Globalization;
+CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+
+var items = new (string Name, int Qty, decimal Price)[]
+{
+    ("Coffee", 2, 3.20m), ("Blueberry muffin", 1, 2.75m), ("Water", 3, 1.10m)
+};
+decimal total = 0;
+foreach (var (name, qty, price) in items)
+{
+    decimal line = qty * price;
+    total += line;
+    Console.WriteLine($"{name,-16} x{qty,2} {line,8:F2}");
+}
+Console.WriteLine(new string('-', 29));
+Console.WriteLine($"{"Total",-20} {total,8:F2}");
+```
+
+```text
+Coffee           x 2     6.40
+Blueberry muffin x 1     2.75
+Water            x 3     3.30
+-----------------------------
+Total                   12.45
+```
+
+</Run>
+
+Setting `CultureInfo.CurrentCulture` once changes the default for every format in the program, which is handy in a small tool.
+
+</details>
+</div>

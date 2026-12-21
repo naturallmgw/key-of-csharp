@@ -1,0 +1,470 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Operators and expressions"
+track: f
+module: f3
+meta: about 45 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "An expression is anything that produces a value, and operators are how you build one: arithmetic, comparisons, logic, and the null-handling operators that modern C# uses everywhere. You'll learn which operator binds tighter, why 7 / 2 is 3, how && can skip work, and what ?? and ?. save you from. The project is a bill splitter that handles tips and rounding."
+next:
+  href: lessons/control-flow/
+  label: "Next: Control flow"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Some operators grab their operands first
+
+<Fig name="f3-precedence" wide caption="Operator precedence, from tightest at the top to loosest at the bottom. Operators higher up take their operands first, so <code>a + b * c</code> means <code>a + (b * c)</code>. Operators on the same level run left to right, except assignment and <code>??</code>, which run right to left." />
+
+Three ideas carry this lesson:
+
+1. **Every expression has a type, and the operands decide it.** `7 / 2` is an `int` divided by an `int`, so the answer is the `int` 3. Make either side a `double` and you get 3.5. Most surprises with operators are really surprises about types.
+2. **Precedence decides the order, brackets override it.** Multiplication happens before addition, comparisons before `&&`, and `&&` before `||`. When an expression mixes several levels, add brackets for the reader even when they aren't needed.
+3. **`&&`, `||`, `?:`, `??` and `?.` can skip work.** They only evaluate their right-hand side when they need to. That makes them safe guards: `list != null && list.Count > 0` never touches `list.Count` when `list` is null.
+
+## <span class="sec-tag">The theory</span>The operators, grouped by job
+
+### Arithmetic
+
+`+ - * /` work as you expect on numbers, with two catches. Integer division throws away the remainder, rounding towards zero, so `7 / 2` is 3 and `-7 / 2` is −3. The remainder operator `%` gives what was thrown away: `7 % 2` is 1, and `-7 % 2` is −1 (the result takes the sign of the left side). `%` is how you test "is even" (`n % 2 == 0`), wrap around a range (`(i + 1) % length`) or split seconds into minutes.
+
+`+` also joins strings: `"Hi " + name`. If either side is a string, the other side is converted with `ToString()`, which is why `"1" + 2 + 3` is `"123"` but `1 + 2 + "3"` is `"33"`: left to right, the first `+` sees two numbers.
+
+### Assignment and increment
+
+`x += 5` means `x = x + 5`, and the same shortcut exists for `-= *= /= %=` and others. `x++` adds one to `x`. Both `x++` and `++x` change `x`; they differ only in the value of the expression itself: `x++` gives the *old* value, `++x` the *new* one. Use them as statements on their own line and the difference never matters.
+
+### Comparison and logic
+
+`== != < > <= >=` produce a `bool`. `!` flips one. `&&` (and) is true only when both sides are; `||` (or) when at least one is. Both *short-circuit*: if the left side of `&&` is false, the right side isn't evaluated at all, because the answer is already known. The single-character `&` and `|` evaluate both sides every time; on `bool` you rarely want them, but on integers they're the bitwise operators.
+
+### Choosing a value
+
+The conditional operator picks one of two values: `condition ? whenTrue : whenFalse`. It's an expression, so it can sit inside other expressions: `$"{count} item{(count == 1 ? "" : "s")}"`.
+
+### Handling null
+
+Reference types such as `string` can hold `null`, meaning "no object". Three operators deal with it in one step:
+
+- `a ?? b` gives `a`, or `b` if `a` is null.
+- `a?.Length` gives `a.Length`, or `null` if `a` is null, instead of crashing.
+- `a ??= b` assigns `b` to `a` only if `a` is currently null.
+
+They chain well: `name?.Trim().ToUpper() ?? "ANONYMOUS"`. Types 9 covers null safety in depth.
+
+### Bitwise operators
+
+On whole numbers, `&` `|` `^` `~` work on each bit, and `<<` `>>` shift bits left or right. `x << 1` doubles `x`, `x >> 1` halves it (rounding down), and `flags & mask` tests whether bits are set. You'll use them for flags, hashing, graphics and file formats.
+
+<Callout kind="core">
+The compiler works out constant expressions itself. <code>60 * 60 * 24</code> becomes <code>86400</code> in the compiled program, so writing the readable version costs nothing. Short-circuiting is also real code, not magic: <code>a &amp;&amp; b</code> is compiled into "test <code>a</code>; if false, jump past the test of <code>b</code>". Core 2 shows the exact IL instructions, a <code>brfalse</code> jump for <code>&amp;&amp;</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Operators at work
+
+<Run title="1. Arithmetic, integer division and remainder">
+
+```csharp
+int a = 7, b = 2;
+Console.WriteLine($"{a} + {b} = {a + b}");
+Console.WriteLine($"{a} - {b} = {a - b}");
+Console.WriteLine($"{a} * {b} = {a * b}");
+Console.WriteLine($"{a} / {b} = {a / b}      (int / int throws the fraction away)");
+Console.WriteLine($"{a} % {b} = {a % b}      (what was thrown away)");
+Console.WriteLine($"{a} / 2.0 = {a / 2.0}");
+Console.WriteLine($"-7 / 2 = {-7 / 2}, -7 % 2 = {-7 % 2}");
+
+int total = 200;
+Console.WriteLine($"{total} minutes = {total / 60} h {total % 60} min");
+
+for (int n = 1; n <= 6; n++)
+    Console.Write(n % 2 == 0 ? $"{n} even  " : $"{n} odd  ");
+Console.WriteLine();
+
+Console.WriteLine("1" + 2 + 3);
+Console.WriteLine(1 + 2 + "3");
+Console.WriteLine(Math.Pow(2, 10) + " " + Math.Sqrt(81) + " " + Math.Abs(-4));
+```
+
+```text
+7 + 2 = 9
+7 - 2 = 5
+7 * 2 = 14
+7 / 2 = 3      (int / int throws the fraction away)
+7 % 2 = 1      (what was thrown away)
+7 / 2.0 = 3.5
+-7 / 2 = -3, -7 % 2 = -1
+200 minutes = 3 h 20 min
+1 odd  2 even  3 odd  4 even  5 odd  6 even  
+123
+33
+1024 9 4
+```
+
+</Run>
+
+<Run title="2. Compound assignment, ++ and --">
+
+```csharp
+int score = 10;
+score += 5;   Console.WriteLine($"+= 5  -> {score}");
+score -= 3;   Console.WriteLine($"-= 3  -> {score}");
+score *= 2;   Console.WriteLine($"*= 2  -> {score}");
+score /= 4;   Console.WriteLine($"/= 4  -> {score}");
+score %= 4;   Console.WriteLine($"%= 4  -> {score}");
+
+int x = 5;
+int a = x++;     // a gets the old value, then x becomes 6
+int b = ++x;     // x becomes 7 first, then b gets 7
+Console.WriteLine($"a = {a}, b = {b}, x = {x}");
+
+int lives = 3;
+lives--;
+Console.WriteLine($"lives left: {lives}");
+```
+
+```text
++= 5  -> 15
+-= 3  -> 12
+*= 2  -> 24
+/= 4  -> 6
+%= 4  -> 2
+a = 5, b = 7, x = 7
+lives left: 2
+```
+
+</Run>
+
+<Run title="3. Comparisons, && and || short-circuiting">
+
+```csharp
+int age = 17;
+bool hasTicket = true;
+Console.WriteLine($"age >= 18: {age >= 18}");
+Console.WriteLine($"can enter: {age >= 18 && hasTicket}");
+Console.WriteLine($"gets discount: {age < 18 || age >= 65}");
+Console.WriteLine($"not adult: {!(age >= 18)}");
+
+bool Check(string label, bool result)
+{
+    Console.WriteLine($"  checking {label}");
+    return result;
+}
+
+Console.WriteLine("false && ...");
+bool r1 = Check("left", false) && Check("right", true);
+Console.WriteLine($"  = {r1}");
+
+Console.WriteLine("true || ...");
+bool r2 = Check("left", true) || Check("right", false);
+Console.WriteLine($"  = {r2}");
+
+Console.WriteLine("false & ... (no short-circuit)");
+bool r3 = Check("left", false) & Check("right", true);
+Console.WriteLine($"  = {r3}");
+
+string? name = null;
+if (name != null && name.Length > 3) Console.WriteLine("long name");
+else Console.WriteLine("no name or a short one, and no crash");
+```
+
+```text
+age >= 18: False
+can enter: False
+gets discount: True
+not adult: True
+false && ...
+  checking left
+  = False
+true || ...
+  checking left
+  = True
+false & ... (no short-circuit)
+  checking left
+  checking right
+  = False
+no name or a short one, and no crash
+```
+
+</Run>
+
+The `&&` and `||` lines only print "checking right" when they need the answer. The last `if` is the classic guard: because `&&` stops at the first `false`, `name.Length` is never read when `name` is null.
+
+<Run title="4. The conditional operator">
+
+```csharp
+foreach (int count in new[] { 0, 1, 5 })
+{
+    string word = count == 1 ? "item" : "items";
+    Console.WriteLine($"{count} {word}");
+}
+
+int hp = 35;
+string state = hp <= 0 ? "dead" : hp < 50 ? "hurt" : "healthy";
+Console.WriteLine($"hp {hp}: {state}");
+
+int a = 8, b = 13;
+Console.WriteLine($"larger of {a} and {b} is {(a > b ? a : b)}, Math.Max agrees: {Math.Max(a, b)}");
+```
+
+```text
+0 items
+1 item
+5 items
+hp 35: hurt
+larger of 8 and 13 is 13, Math.Max agrees: 13
+```
+
+</Run>
+
+Chained conditionals like the `state` line read top to bottom as "if, else if, else". Past two levels, a switch expression (Foundations 4) is clearer.
+
+<Run title="5. ??, ?. and ??=">
+
+```csharp
+string? nickname = null;
+string shown = nickname ?? "Player";
+Console.WriteLine($"shown: {shown}");
+
+string? title = null;
+int? length = title?.Length;          // null instead of a crash
+Console.WriteLine($"length is null: {length is null}");
+Console.WriteLine($"length or 0: {title?.Length ?? 0}");
+
+title = "  key of c#  ";
+Console.WriteLine($"cleaned: [{title?.Trim().ToUpper() ?? "UNTITLED"}]");
+
+List<string>? log = null;
+log ??= new List<string>();           // created only because it was null
+log.Add("started");
+log ??= new List<string>();           // does nothing now
+Console.WriteLine($"log has {log.Count} entry");
+
+string? input = "  ";
+string display = string.IsNullOrWhiteSpace(input) ? "(blank)" : input;
+Console.WriteLine(display);
+```
+
+```text
+shown: Player
+length is null: True
+length or 0: 0
+cleaned: [KEY OF C#]
+log has 1 entry
+(blank)
+```
+
+</Run>
+
+<Run title="6. Bitwise operators and shifts">
+
+```csharp
+int a = 0b1100, b = 0b1010;        // binary literals
+Console.WriteLine($"a      = {Convert.ToString(a, 2).PadLeft(4, '0')}");
+Console.WriteLine($"b      = {Convert.ToString(b, 2).PadLeft(4, '0')}");
+Console.WriteLine($"a & b  = {Convert.ToString(a & b, 2).PadLeft(4, '0')}  (both)");
+Console.WriteLine($"a | b  = {Convert.ToString(a | b, 2).PadLeft(4, '0')}  (either)");
+Console.WriteLine($"a ^ b  = {Convert.ToString(a ^ b, 2).PadLeft(4, '0')}  (one but not both)");
+
+int n = 5;
+Console.WriteLine($"{n} << 1 = {n << 1}, {n} << 3 = {n << 3}, {n} >> 1 = {n >> 1}");
+
+const int CanRead = 1, CanWrite = 2, CanDelete = 4;
+int perms = CanRead | CanWrite;
+Console.WriteLine($"can write? {(perms & CanWrite) != 0}");
+Console.WriteLine($"can delete? {(perms & CanDelete) != 0}");
+perms |= CanDelete;
+perms &= ~CanWrite;               // clear one bit
+Console.WriteLine($"now: read {(perms & CanRead) != 0}, write {(perms & CanWrite) != 0}, delete {(perms & CanDelete) != 0}");
+```
+
+```text
+a      = 1100
+b      = 1010
+a & b  = 1000  (both)
+a | b  = 1110  (either)
+a ^ b  = 0110  (one but not both)
+5 << 1 = 10, 5 << 3 = 40, 5 >> 1 = 2
+can write? True
+can delete? False
+now: read True, write False, delete True
+```
+
+</Run>
+
+Each permission is one bit, so a single `int` stores 32 yes/no answers. Types 6 shows the tidier way to write this with a `[Flags]` enum, which uses exactly these operators underneath.
+
+## <span class="sec-tag">The project</span>A bill splitter with tips and rounding
+
+The splitter reads the bill, the tip percentage and the number of people. It works in `decimal`, rounds each share *up* to the next cent so the group never pays short, and reports what the rounding added.
+
+<Run title="7. The bill splitter" stdin="86.45\n15\n4">
+
+```csharp
+using System.Globalization;
+var inv = CultureInfo.InvariantCulture;
+
+Console.Write("Bill: ");
+decimal bill = decimal.Parse(Console.ReadLine() ?? "0", inv);
+Console.Write("Tip %: ");
+decimal tipPercent = decimal.Parse(Console.ReadLine() ?? "0", inv);
+Console.Write("People: ");
+int people = int.Parse(Console.ReadLine() ?? "1");
+Console.WriteLine();
+
+people = people < 1 ? 1 : people;                  // guard against 0
+decimal tip = Math.Round(bill * tipPercent / 100, 2);
+decimal total = bill + tip;
+decimal exact = total / people;
+decimal share = Math.Ceiling(exact * 100) / 100;    // round up to the next cent
+decimal collected = share * people;
+
+Console.WriteLine($"Tip ({tipPercent}%): {tip}");
+Console.WriteLine($"Total: {total}");
+Console.WriteLine($"Each of {people} pays {share}{(share != exact ? " (rounded up)" : "")}");
+Console.WriteLine($"Collected {collected}, {(collected - total == 0 ? "exactly right" : $"{collected - total} extra for the tip jar")}");
+```
+
+```text
+Bill: Tip %: People: 
+Tip (15%): 12.97
+Total: 99.42
+Each of 4 pays 24.86 (rounded up)
+Collected 99.44, 0.02 extra for the tip jar
+```
+
+</Run>
+
+`Math.Ceiling(exact * 100) / 100` is a common trick: move the decimal point two places, round up to a whole number, move it back. The conditional operator inside the interpolated string decides what to say without an `if`.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What is 17 / 5 in C#, where both are int?", o:["3.4","3","4","It doesn't compile"], a:1, w:"int divided by int is int, and the fraction is thrown away. 17 % 5 gives the 2 that was dropped."},
+{q:"What does 2 + 3 * 4 evaluate to?", o:["20","14","24","9"], a:1, w:"* binds tighter than +, so it's 2 + (3 * 4)."},
+{q:"With string? s = null; what does s?.Length ?? -1 give?", o:["0","-1","It throws NullReferenceException","null"], a:1, w:"s?.Length is null because s is null, and ?? replaces that null with -1."},
+{q:"In A() && B(), when does B() run?", o:["Always","Only when A() returned true","Only when A() returned false","Never"], a:1, w:"&& short-circuits: if A() is false the whole result is false, so B() is skipped."},
+{q:"int x = 5; int y = x++; What are x and y?", o:["x 6, y 6","x 6, y 5","x 5, y 5","x 5, y 6"], a:1, w:"x++ gives the old value (5) to y, then increments x to 6."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Leap years
+
+A year is a leap year if it's divisible by 4, except century years, which must also be divisible by 400. Write the test as one boolean expression using `%`, `&&`, `||` and `!=`, and check it against 1900, 2000, 2024 and 2025. Compare your answer with `DateTime.IsLeapYear`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Leap years in one expression">
+
+```csharp
+bool IsLeap(int y) => y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+
+foreach (int year in new[] { 1900, 2000, 2024, 2025 })
+    Console.WriteLine($"{year}: {IsLeap(year),-5} DateTime agrees: {IsLeap(year) == DateTime.IsLeapYear(year)}");
+```
+
+```text
+1900: False DateTime agrees: True
+2000: True  DateTime agrees: True
+2024: True  DateTime agrees: True
+2025: False DateTime agrees: True
+```
+
+</Run>
+
+The brackets matter: without them, `&&` binds tighter than `||`, and the expression would mean something else.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Wrap around a menu
+
+A menu has 5 items, numbered 0 to 4. Pressing "down" moves to the next item and wraps from 4 back to 0; "up" moves the other way and wraps from 0 to 4. Write both moves using `%` only, with no `if`. Print 7 downs from item 0, then 3 ups.
+
+<details>
+<summary>Show a solution</summary>
+
+Moving up adds `count - 1` instead of subtracting 1, so the left side of `%` never goes negative (remember `-1 % 5` is −1 in C#).
+
+<Run title="Wrapping menu">
+
+```csharp
+const int Count = 5;
+int item = 0;
+for (int i = 0; i < 7; i++) { item = (item + 1) % Count; Console.Write($"{item} "); }
+Console.WriteLine("(down x7)");
+for (int i = 0; i < 3; i++) { item = (item + Count - 1) % Count; Console.Write($"{item} "); }
+Console.WriteLine("(up x3)");
+Console.WriteLine($"-1 % 5 is {-1 % 5}, which is why we add Count - 1 instead");
+```
+
+```text
+1 2 3 4 0 1 2 (down x7)
+1 0 4 (up x3)
+-1 % 5 is -1, which is why we add Count - 1 instead
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Predict, then run
+
+Write down what each line prints, then run it and check. Explain any you got wrong.
+
+```csharp
+Console.WriteLine(10 / 4 * 4);
+Console.WriteLine(10 * 4 / 4);
+Console.WriteLine(10 / 4.0 * 4);
+Console.WriteLine(1 + 2 + "3" + 4 + 5);
+Console.WriteLine(true || false && false);
+int? n = null;
+Console.WriteLine(n + 5 == null);
+```
+
+<details>
+<summary>Show the answers</summary>
+
+<Run title="The answers">
+
+```csharp
+Console.WriteLine(10 / 4 * 4);
+Console.WriteLine(10 * 4 / 4);
+Console.WriteLine(10 / 4.0 * 4);
+Console.WriteLine(1 + 2 + "3" + 4 + 5);
+Console.WriteLine(true || false && false);
+int? n = null;
+Console.WriteLine(n + 5 == null);
+```
+
+```text
+8
+10
+10
+3345
+True
+True
+```
+
+</Run>
+
+- `10 / 4 * 4` is `(10 / 4) * 4` = `2 * 4` = 8: the fraction was lost before the multiply.
+- `10 * 4 / 4` multiplies first: 40 / 4 = 10. Order matters with integer division.
+- `10 / 4.0` is 2.5, so the answer is 10.
+- Left to right: 1 + 2 = 3, then "3" + "3" = "33", then "334", then "3345".
+- `&&` binds tighter: `true || (false && false)` = `true`.
+- Arithmetic with a null `int?` gives null ("lifted" operators), so the comparison is `True`.
+
+</details>
+</div>

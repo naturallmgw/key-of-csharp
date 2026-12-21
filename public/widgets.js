@@ -197,7 +197,7 @@ function runner(el){
   blocks[0].after(bar);
   const [rb,eb,xb]=$$('button',bar),st=$('.rs',bar),ce=$('.ce',bar);
   const src=()=>{const t=codeEl.innerText;return(t&&t.trim()?t:codeEl.textContent).replace(/\u00a0/g,' ')};
-  const link=()=>{const state={sessions:[{id:1,language:CE.lang,source:'// In a .NET project these two lines are added for you.\n'+PRE+'\n'+src(),compilers:[{id:CE.id,options:''}],executors:[{compiler:{id:CE.id,options:'',libs:[]},stdin:el.dataset.stdin||''}]}]};
+  const link=()=>{const state={sessions:[{id:1,language:CE.lang,source:'// In a .NET project these two lines are added for you.\n'+PRE+'\n'+src(),compilers:[{id:CE.id,options:''}],executors:[{compiler:{id:CE.id,options:'',libs:[]},stdin:(el.dataset.stdin||'').replace(/\\n/g,'\n')}]}]};
     ce.href='https://godbolt.org/clientstate/'+btoa(unescape(encodeURIComponent(JSON.stringify(state))));};
   ce.addEventListener('mousedown',link);ce.addEventListener('focus',link);link();
   eb.addEventListener('click',()=>{const on=codeEl.isContentEditable;codeEl.contentEditable=on?'false':'plaintext-only';
@@ -209,7 +209,7 @@ function runner(el){
     rb.disabled=true;st.textContent='Building and running on Compiler Explorer…';out.classList.remove('err');
     try{
       const r=await fetch(`https://godbolt.org/api/compiler/${CE.id}/compile`,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},
-        body:JSON.stringify({source:PRE+src(),lang:CE.lang,allowStoreCodeDebug:false,options:{userArguments:'',executeParameters:{args:[],stdin:el.dataset.stdin||''},compilerOptions:{executorRequest:true},filters:{execute:true},tools:[],libraries:[]}})});
+        body:JSON.stringify({source:PRE+src(),lang:CE.lang,allowStoreCodeDebug:false,options:{userArguments:'',executeParameters:{args:[],stdin:(el.dataset.stdin||'').replace(/\\n/g,'\n')},compilerOptions:{executorRequest:true},filters:{execute:true},tools:[],libraries:[]}})});
       if(!r.ok)throw new Error('HTTP '+r.status);
       const j=await r.json(),t=a=>fixLines((a||[]).map(x=>x.text).join('\n').replace(/\x1b\[[0-9;]*[A-Za-z]/g,''));
       const build=j.buildResult||{},bErr=t(build.stderr)||t(build.stdout);
