@@ -1,0 +1,628 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Coroutines and async in Unity"
+track: u
+module: u3
+meta: about 55 minutes · 3 programs · 5 Unity scripts · 5-question quiz · 3 exercises
+lede: "Games are full of things that take more than one frame: a countdown, a fade, a wave of enemies, a level loading. Unity gives you two ways to write them as straight-line code: coroutines, which are iterators (Advanced 3), and async methods with Awaitable, which are state machines (Core 9). This lesson builds a coroutine scheduler and a frame awaiter in plain C# to show how each works, then writes a countdown, a spawner and a loading screen in Unity, and shows how to stop them safely when an object is destroyed."
+next:
+  href: lessons/jobs-burst-ecs/
+  label: "Next: Jobs, Burst and ECS"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Paused between frames
+
+<Fig name="u3-coroutine" wide caption="A coroutine runs until its next yield, then gives control back to Unity. Next frame (or after the wait it asked for) Unity calls MoveNext and the method carries on from the same line, with its local variables intact." />
+
+Three ideas carry this lesson:
+
+1. **A coroutine is an iterator that Unity drives.** `StartCoroutine` stores your `IEnumerator`; every frame Unity calls `MoveNext()` on it, and what you `yield return` tells Unity when to call it next.
+2. **async/await in Unity is the same idea, written differently.** `await Awaitable.NextFrameAsync()` parks the method and resumes it on the main thread next frame. You get return values, `try`/`catch` and cancellation tokens that coroutines lack.
+3. **Neither is a thread.** Both run on Unity's main thread, a slice per frame. They make waiting easy, not work parallel. Heavy work still blocks the frame unless you move it to a background thread or a job (Applied 4).
+
+## <span class="sec-tag">The theory</span>Coroutines, Awaitable and cancellation
+
+### Coroutines
+
+```csharp
+IEnumerator Countdown()
+{
+    for (int i = 3; i > 0; i--)
+    {
+        label.text = i.ToString();
+        yield return new WaitForSeconds(1);   // resume after one second
+    }
+    label.text = "Go!";
+}
+// started with: StartCoroutine(Countdown());
+```
+
+What you can yield:
+
+| `yield return` | Resumes |
+|---|---|
+| `null` | next frame, after `Update` |
+| `new WaitForSeconds(t)` | after `t` seconds of scaled game time |
+| `new WaitForSecondsRealtime(t)` | after `t` real seconds (ignores pause and slow motion) |
+| `new WaitForFixedUpdate()` | after the next physics step |
+| `new WaitUntil(() => cond)` | the first frame `cond` is true |
+| another `IEnumerator` or `StartCoroutine(...)` | when that coroutine finishes |
+| an `AsyncOperation` | when it's done (scene loads, asset loads) |
+
+Coroutines belong to the `MonoBehaviour` that started them. They stop when that object is destroyed or deactivated, or when you call `StopCoroutine`. They can't return a value, and a `yield` can't appear inside a `try` block that has a `catch`.
+
+### Awaitable
+
+Unity 6 adds `Awaitable`, a Unity-specific awaitable type (pooled, so it's cheap to allocate) with static methods that match the yield table: `NextFrameAsync`, `WaitForSecondsAsync`, `FixedUpdateAsync`, `EndOfFrameAsync`, `FromAsyncOperation`. Two more switch threads: `await Awaitable.BackgroundThreadAsync()` continues on a thread-pool thread, and `await Awaitable.MainThreadAsync()` comes back. Unity installs a `SynchronizationContext` on the main thread (Core 9), so after awaiting an ordinary `Task` you're back on the main thread too.
+
+### Cancellation and lifetime
+
+An async method is *not* owned by a `MonoBehaviour`: if the object is destroyed while it waits, it carries on, and its next touch of `transform` throws. Every `MonoBehaviour` has a `destroyCancellationToken` that's cancelled when it's destroyed. Pass it to every `Awaitable` method, and the waiting method ends with an `OperationCanceledException` instead of running on into a destroyed object. Use `async Awaitable` (or `async Awaitable<T>`) as your return type, and `async void` only for top-level starters like `Start`.
+
+<Callout kind="core">
+<code>StartCoroutine</code> doesn't run your method; calling <code>Countdown()</code> only creates the compiler's iterator object (Core 8). Unity keeps a list of these and, at fixed points in each frame, calls <code>MoveNext</code> on the ones whose wait is over. <code>WaitForSeconds</code> is just a marker object Unity recognises; it has no timer inside. <code>Awaitable</code> works the other way round: your async method calls the awaiter's <code>OnCompleted</code>, which stores the continuation in a Unity queue, and the engine calls it at the right point in the frame. Same scheduling, two different compiler transformations.
+</Callout>
+
+## <span class="sec-tag">The code</span>Both machines, built in plain C#
+
+<Run title="1. A coroutine scheduler">
+
+```csharp
+using System.Collections;
+
+var engine = new MiniEngine();
+engine.StartCoroutine(Countdown());
+engine.StartCoroutine(Blink("enemy", times: 3));
+engine.Run(frames: 12, frameTime: 0.5f);
+
+IEnumerator Countdown()
+{
+    for (int i = 3; i > 0; i--)
+    {
+        Console.WriteLine($"      countdown: {i}");
+        yield return new WaitForSeconds(1);
+    }
+    Console.WriteLine("      countdown: Go!");
+}
+
+IEnumerator Blink(string who, int times)
+{
+    for (int i = 0; i < times; i++)
+    {
+        Console.WriteLine($"      {who} on");
+        yield return null;                            // next frame
+        Console.WriteLine($"      {who} off");
+        yield return null;
+    }
+}
+
+record WaitForSeconds(float Seconds);
+
+class MiniEngine
+{
+    private readonly List<(IEnumerator Routine, float WakeAt)> running = new();
+    private float time;
+
+    public void StartCoroutine(IEnumerator routine) => Step(routine);    // runs up to its first yield now
+
+    private void Step(IEnumerator routine)
+    {
+        if (!routine.MoveNext()) return;                                 // finished
+        float wakeAt = routine.Current is WaitForSeconds w ? time + w.Seconds : time;   // null: next frame
+        running.Add((routine, wakeAt));
+    }
+
+    public void Run(int frames, float frameTime)
+    {
+        for (int f = 1; f <= frames && running.Count > 0; f++)
+        {
+            time += frameTime;
+            Console.WriteLine($"frame {f,2} (t = {time:F1}s)");
+            var due = running.Where(r => r.WakeAt <= time).ToList();
+            running.RemoveAll(r => r.WakeAt <= time);
+            foreach (var (routine, _) in due) Step(routine);
+        }
+    }
+}
+```
+
+```text
+      countdown: 3
+      enemy on
+frame  1 (t = 0.5s)
+      enemy off
+frame  2 (t = 1.0s)
+      countdown: 2
+      enemy on
+frame  3 (t = 1.5s)
+      enemy off
+frame  4 (t = 2.0s)
+      countdown: 1
+      enemy on
+frame  5 (t = 2.5s)
+      enemy off
+frame  6 (t = 3.0s)
+      countdown: Go!
+```
+
+</Run>
+
+That's a working coroutine system in thirty lines. `Countdown` and `Blink` are ordinary iterator methods; the engine calls `MoveNext` on each when it's due and reads `Current` to decide when to wake it next. Unity's version is the same idea, with the waits checked at fixed points in its frame and coroutines tied to the object that started them.
+
+<Run title="2. Coroutines that wait for other coroutines, and stopping one">
+
+```csharp
+using System.Collections;
+
+var engine = new MiniEngine();
+var wave = engine.StartCoroutine(Wave());
+for (int frame = 1; frame <= 6; frame++)
+{
+    Console.WriteLine($"frame {frame}");
+    if (frame == 4) { engine.StopCoroutine(wave); Console.WriteLine("      (player left the area: wave stopped)"); }
+    engine.Tick();
+}
+
+IEnumerator Wave()
+{
+    Console.WriteLine("      wave: start");
+    yield return Spawn("goblin", 2);                  // waits for the nested coroutine to finish
+    yield return Spawn("orc", 3);
+    Console.WriteLine("      wave: done");
+}
+
+IEnumerator Spawn(string kind, int count)
+{
+    for (int i = 1; i <= count; i++)
+    {
+        Console.WriteLine($"      spawn {kind} {i}/{count}");
+        yield return null;
+    }
+}
+
+class MiniEngine
+{
+    // Each running coroutine is a stack: a nested IEnumerator is pushed on top of the one that yielded it.
+    private readonly List<Stack<IEnumerator>> running = new();
+
+    public Stack<IEnumerator> StartCoroutine(IEnumerator routine)
+    {
+        var stack = new Stack<IEnumerator>();
+        stack.Push(routine);
+        running.Add(stack);
+        Advance(stack);
+        return stack;
+    }
+
+    public void StopCoroutine(Stack<IEnumerator> handle) => running.Remove(handle);
+
+    public void Tick()
+    {
+        foreach (var stack in running.ToList()) Advance(stack);
+        running.RemoveAll(s => s.Count == 0);
+    }
+
+    private static void Advance(Stack<IEnumerator> stack)
+    {
+        while (stack.Count > 0)
+        {
+            var top = stack.Peek();
+            if (!top.MoveNext()) { stack.Pop(); continue; }        // finished: resume the caller
+            if (top.Current is IEnumerator nested) { stack.Push(nested); continue; }   // start the nested one now
+            return;                                                // yielded null: wait for the next frame
+        }
+    }
+}
+```
+
+```text
+      wave: start
+      spawn goblin 1/2
+frame 1
+      spawn goblin 2/2
+frame 2
+      spawn orc 1/3
+frame 3
+      spawn orc 2/3
+frame 4
+      (player left the area: wave stopped)
+frame 5
+frame 6
+```
+
+</Run>
+
+`yield return Spawn(...)` hands a whole coroutine back to the scheduler, which runs it to completion before resuming `Wave`. Stopping the outer coroutine in frame 4 also stopped the orc spawner it was waiting on, because they're one stack: the third orc never appeared and the wave never finished. In Unity, destroying or deactivating the object does the same to all its coroutines.
+
+<Run title="3. Async with a frame awaiter and a destroy token">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+var frames = new FrameLoop();
+var destroyed = new CancellationTokenSource();          // Unity's destroyCancellationToken
+var fade = FadeOut(frames, destroyed.Token);
+
+for (int f = 1; f <= 8 && !fade.IsCompleted; f++)
+{
+    Console.WriteLine($"frame {f}");
+    if (f == 4) { destroyed.Cancel(); Console.WriteLine("      (object destroyed)"); }
+    frames.Tick();
+}
+Console.WriteLine($"fade task: {fade.Status}");
+
+static async Task FadeOut(FrameLoop frames, CancellationToken token)
+{
+    try
+    {
+        for (float alpha = 1f; alpha > 0f; alpha -= 0.25f)
+        {
+            Console.WriteLine($"      alpha {alpha:F2}");
+            await frames.NextFrame(token);
+        }
+        Console.WriteLine("      faded out");
+    }
+    catch (OperationCanceledException)
+    {
+        Console.WriteLine("      fade cancelled: no more touching a destroyed object");
+        throw;                                           // let the caller see it was cancelled
+    }
+}
+
+sealed class FrameLoop
+{
+    private readonly List<(Action Resume, CancellationToken Token)> waiting = new();
+    public FrameAwaiter NextFrame(CancellationToken token) => new(this, token);
+    public void Register(Action resume, CancellationToken token) => waiting.Add((resume, token));
+    public void Tick()
+    {
+        var now = waiting.ToArray();
+        waiting.Clear();
+        foreach (var (resume, _) in now) resume();       // GetResult checks the token as each one resumes
+    }
+}
+
+readonly struct FrameAwaiter(FrameLoop loop, CancellationToken token) : INotifyCompletion
+{
+    public FrameAwaiter GetAwaiter() => this;
+    public bool IsCompleted => false;
+    public void OnCompleted(Action continuation) => loop.Register(continuation, token);
+    public void GetResult() => token.ThrowIfCancellationRequested();
+}
+```
+
+```text
+      alpha 1.00
+frame 1
+      alpha 0.75
+frame 2
+      alpha 0.50
+frame 3
+      alpha 0.25
+frame 4
+      (object destroyed)
+      fade cancelled: no more touching a destroyed object
+fade task: Canceled
+```
+
+</Run>
+
+Without the token, `FadeOut` would have kept running after the object was destroyed. With it, the await that resumes after destruction throws `OperationCanceledException`, the `catch` (or a `finally`) can clean up, and the method ends. `Awaitable.NextFrameAsync(destroyCancellationToken)` behaves the same way in Unity.
+
+## <span class="sec-tag">The project</span>A countdown, a spawner and a loading screen three ways
+
+### The countdown: Update timer, coroutine, async
+
+The same behaviour three ways. Each shows 3, 2, 1, Go! a second apart on a TextMeshPro label.
+
+```csharp unity
+using TMPro;
+using UnityEngine;
+
+// 1. A timer in Update: no special machinery, but the logic is spread across frames by hand.
+public class CountdownUpdate : MonoBehaviour
+{
+    [SerializeField] private TMP_Text label;
+    private float timeLeft = 3f;
+    private int shown = -1;
+
+    void Update()
+    {
+        if (timeLeft <= -1f) return;
+        timeLeft -= Time.deltaTime;
+        int whole = Mathf.CeilToInt(timeLeft);
+        if (whole == shown) return;
+        shown = whole;
+        label.text = whole > 0 ? whole.ToString() : "Go!";
+        if (whole <= 0) timeLeft = -1f;
+    }
+}
+```
+
+```csharp unity
+using System.Collections;
+using TMPro;
+using UnityEngine;
+
+// 2. A coroutine: reads top to bottom. Stops by itself if the object is destroyed.
+public class CountdownCoroutine : MonoBehaviour
+{
+    [SerializeField] private TMP_Text label;
+    private readonly WaitForSeconds oneSecond = new WaitForSeconds(1f);
+
+    IEnumerator Start()
+    {
+        for (int i = 3; i > 0; i--)
+        {
+            label.text = i.ToString();
+            yield return oneSecond;
+        }
+        label.text = "Go!";
+    }
+}
+```
+
+```csharp unity
+using TMPro;
+using UnityEngine;
+
+// 3. Async with Awaitable: reads top to bottom, can return values and use try/finally.
+public class CountdownAsync : MonoBehaviour
+{
+    [SerializeField] private TMP_Text label;
+
+    async void Start()
+    {
+        try
+        {
+            for (int i = 3; i > 0; i--)
+            {
+                label.text = i.ToString();
+                await Awaitable.WaitForSecondsAsync(1f, destroyCancellationToken);
+            }
+            label.text = "Go!";
+        }
+        catch (System.OperationCanceledException)
+        {
+            // The object was destroyed mid-countdown: nothing more to do.
+        }
+    }
+}
+```
+
+For a simple timer, any of the three is fine. The coroutine is the classic Unity answer; the async version earns its place when you need a result back or several steps that can fail.
+
+### The spawner: a coroutine of waves
+
+```csharp unity
+using System.Collections;
+using UnityEngine;
+
+public class WaveSpawner : MonoBehaviour
+{
+    [System.Serializable]
+    public class Wave { public GameObject prefab; public int count = 5; public float gap = 0.5f; }
+
+    [SerializeField] private Wave[] waves;
+    [SerializeField] private Transform[] spawnPoints;
+    [SerializeField] private float pauseBetweenWaves = 3f;
+
+    private int alive;
+
+    IEnumerator Start()
+    {
+        for (int w = 0; w < waves.Length; w++)
+        {
+            Debug.Log($"Wave {w + 1}");
+            yield return SpawnWave(waves[w]);                       // nested coroutine, as in program 2
+            yield return new WaitUntil(() => alive == 0);           // wait until the player clears it
+            yield return new WaitForSeconds(pauseBetweenWaves);
+        }
+        Debug.Log("All waves cleared");
+    }
+
+    IEnumerator SpawnWave(Wave wave)
+    {
+        var gap = new WaitForSeconds(wave.gap);
+        for (int i = 0; i < wave.count; i++)
+        {
+            Transform point = spawnPoints[i % spawnPoints.Length];
+            Instantiate(wave.prefab, point.position, point.rotation);
+            alive++;
+            yield return gap;
+        }
+    }
+
+    public void EnemyDied() => alive--;                             // called by each enemy when it dies
+}
+```
+
+### The loading screen: async with progress
+
+```csharp unity
+using TMPro;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using UnityEngine.UI;
+
+public class LoadingScreen : MonoBehaviour
+{
+    [SerializeField] private Slider progressBar;
+    [SerializeField] private TMP_Text status;
+
+    public async void Load(string sceneName)
+    {
+        gameObject.SetActive(true);
+        AsyncOperation op = SceneManager.LoadSceneAsync(sceneName);
+        op.allowSceneActivation = false;                    // load in the background, switch when we say
+
+        while (op.progress < 0.9f)                          // Unity reports 0.9 when loading is done
+        {
+            progressBar.value = op.progress / 0.9f;
+            status.text = $"Loading {op.progress / 0.9f:P0}";
+            await Awaitable.NextFrameAsync(destroyCancellationToken);
+        }
+
+        progressBar.value = 1f;
+        status.text = "Ready";
+        await Awaitable.WaitForSecondsAsync(0.5f, destroyCancellationToken);   // let the player see 100%
+        op.allowSceneActivation = true;                     // now switch scenes
+    }
+}
+```
+
+`LoadSceneAsync` loads on a background thread inside the engine; your code only polls `progress` once a frame on the main thread. `allowSceneActivation = false` holds the new scene back at 90% until you're ready, which is how loading screens show a final "100%" or wait for a key press. (These scripts were compiled against a model of the Unity API, not run in Unity; Play Mode, the companion site, builds a main menu and loading screen in a real project.)
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does calling StartCoroutine(Countdown()) do?", o:["Runs Countdown on a new thread","Runs it until the first yield, then Unity resumes it on later frames","Runs it completely, right away","Schedules it for the next scene"], a:1, w:"Countdown() just creates the iterator; Unity calls MoveNext on it over time."},
+{q:"What does yield return null mean in a coroutine?", o:["Stop the coroutine","Resume next frame","Return null to the caller","Wait one second"], a:1, w:"yield break stops it; null just skips to the next frame."},
+{q:"Why pass destroyCancellationToken to Awaitable methods?", o:["To make them faster","So the async method stops when the object is destroyed, instead of touching a destroyed object","It's required by the compiler","To run them on a background thread"], a:1, w:"Async methods aren't owned by the MonoBehaviour the way coroutines are."},
+{q:"Do coroutines run in parallel with the rest of the game?", o:["Yes, on worker threads","No, they run on the main thread, a piece per frame","Only in builds","Only on mobile"], a:1, w:"They make waiting easy, not work parallel."},
+{q:"Something a coroutine can't do but an async method can:", o:["Wait for a frame","Return a value to its caller","Wait for seconds","Be stopped"], a:1, w:"async Awaitable<T> can return T; coroutines can only yield instructions to the scheduler."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>WaitUntil
+
+Add a `WaitUntil(Func<bool>)` record to program 1's engine: a coroutine that yields one wakes on the first frame its condition is true. Use it to wait until a `score` variable reaches 30, while another coroutine adds 10 to the score every frame.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="WaitUntil">
+
+```csharp
+using System.Collections;
+
+int score = 0;
+var engine = new MiniEngine();
+engine.StartCoroutine(Scorer());
+engine.StartCoroutine(Door());
+engine.Run(frames: 6);
+
+IEnumerator Scorer() { while (true) { score += 10; Console.WriteLine($"      score {score}"); yield return null; } }
+
+IEnumerator Door()
+{
+    Console.WriteLine("      door: waiting for 30 points");
+    yield return new WaitUntil(() => score >= 30);
+    Console.WriteLine("      door: open!");
+}
+
+record WaitUntil(Func<bool> Condition);
+
+class MiniEngine
+{
+    private readonly List<IEnumerator> running = new();
+    public void StartCoroutine(IEnumerator r) { if (r.MoveNext()) running.Add(r); }
+    public void Run(int frames)
+    {
+        for (int f = 1; f <= frames; f++)
+        {
+            Console.WriteLine($"frame {f}");
+            foreach (var r in running.ToList())
+            {
+                if (r.Current is WaitUntil w && !w.Condition()) continue;   // still waiting
+                if (!r.MoveNext()) running.Remove(r);
+            }
+        }
+    }
+}
+```
+
+```text
+      score 10
+      door: waiting for 30 points
+frame 1
+      score 20
+frame 2
+      score 30
+      door: open!
+frame 3
+      score 40
+frame 4
+      score 50
+frame 5
+      score 60
+frame 6
+      score 70
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An async method that returns a value
+
+Write an `async Awaitable<bool>` method `ConfirmAsync` that shows a dialog and waits until the player clicks Yes or No, then returns the answer. Use a `AwaitableCompletionSource<bool>` (Unity's version of `TaskCompletionSource`, Core 9).
+
+<details>
+<summary>Show a solution</summary>
+
+```csharp
+public class ConfirmDialog : MonoBehaviour
+{
+    [SerializeField] private Button yes, no;
+    private AwaitableCompletionSource<bool> answer;
+
+    void Awake()
+    {
+        yes.onClick.AddListener(() => answer?.TrySetResult(true));
+        no.onClick.AddListener(() => answer?.TrySetResult(false));
+        gameObject.SetActive(false);
+    }
+
+    public async Awaitable<bool> ConfirmAsync()
+    {
+        answer = new AwaitableCompletionSource<bool>();
+        gameObject.SetActive(true);
+        bool result = await answer.Awaitable;
+        gameObject.SetActive(false);
+        return result;
+    }
+}
+
+// elsewhere: if (await dialog.ConfirmAsync()) QuitToMenu();
+```
+
+This is something coroutines can't express cleanly: the caller gets the answer as a return value, in the middle of an `if`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Heavy work without a hitch
+
+Generating a 512×512 noise map takes 80 ms, which freezes the game for several frames. Sketch how to do it without a hitch using `Awaitable`.
+
+<details>
+<summary>Show the answer</summary>
+
+```csharp
+async Awaitable<float[]> BuildMapAsync(int size)
+{
+    await Awaitable.BackgroundThreadAsync();        // now on a thread-pool thread
+    var map = new float[size * size];
+    for (int i = 0; i < map.Length; i++) map[i] = Noise(i % size, i / size);   // plain C# only: no Unity API here
+    await Awaitable.MainThreadAsync();              // back to the main thread
+    return map;                                     // safe to create a Texture2D from it now
+}
+```
+
+Most Unity APIs (transforms, textures, game objects) may only be used from the main thread, so do pure calculation on the background thread and switch back before touching the engine. For heavy work every frame, the job system (Applied 4) is the better tool.
+
+</details>
+</div>

@@ -1,0 +1,562 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Jobs, Burst and ECS"
+track: u
+module: u4
+meta: about 60 minutes · 4 programs · 4 Unity scripts · 5-question quiz · 3 exercises
+lede: "A MonoBehaviour per object is easy to write and slow at scale: ten thousand objects means ten thousand Update calls, ten thousand objects scattered across memory, and one CPU core doing all of it. Unity's data-oriented stack fixes each of those: ECS packs data into arrays, the job system spreads work across cores, and Burst compiles it to fast native code with SIMD. This lesson measures each effect in plain C#, then moves ten thousand objects three ways in Unity."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Layout is speed
+
+<Fig name="u4-layout" wide caption="On the left, each object is a separate heap allocation with its data mixed in with everything else it owns. On the right, an ECS chunk stores every entity's Position together and every Velocity together, so a loop reads memory in order and can process several values per instruction." />
+
+Three ideas carry this lesson:
+
+1. **Memory, not arithmetic, is usually the bottleneck.** Adding two vectors takes a nanosecond; fetching an object that isn't in the CPU cache can take a hundred. Data that sits side by side in arrays is fetched in big, predictable blocks (Core 3, Advanced 10).
+2. **Jobs use every core, safely.** A job is a struct with an `Execute` method and the data it may touch, declared up front. Because Unity knows what each job reads and writes, it can run jobs on worker threads and refuse to schedule two that would race.
+3. **Burst turns job code into fast native code.** It compiles a restricted subset of C# (structs, native containers, no managed objects) with LLVM, and vectorises loops so one instruction handles 4 or 8 floats.
+
+## <span class="sec-tag">The theory</span>The data-oriented stack
+
+### Native containers
+
+`NativeArray<T>` (and `NativeList`, `NativeHashMap`, ...) hold unmanaged structs in memory outside the managed heap. The GC never sees them, so they cost nothing to keep and can be shared with jobs. You choose an allocator: `Allocator.Temp` for this frame, `TempJob` for a few frames, `Persistent` for long-lived data. You must `Dispose` them; in the Editor, Unity reports leaks.
+
+### Jobs
+
+```csharp
+[BurstCompile]
+struct MoveJob : IJobParallelFor
+{
+    public NativeArray<float3> Positions;              // read and written
+    [ReadOnly] public NativeArray<float3> Velocities;  // only read
+    public float DeltaTime;
+
+    public void Execute(int i) => Positions[i] += Velocities[i] * DeltaTime;
+}
+
+var handle = new MoveJob { Positions = pos, Velocities = vel, DeltaTime = Time.deltaTime }
+    .Schedule(pos.Length, innerloopBatchCount: 64);   // split into batches of 64 across worker threads
+handle.Complete();                                     // wait before reading Positions on the main thread
+```
+
+The *safety system* checks, in the Editor, that a job only writes to index `i` in a parallel-for, that no two scheduled jobs write the same container unless one depends on the other's `JobHandle`, and that the main thread doesn't touch a container a running job owns. Those checks turn data races (Core 10) into immediate, readable errors.
+
+### Burst
+
+`[BurstCompile]` on a job struct makes Burst compile its `Execute` to native code. Inside, you may use structs, native containers, `Unity.Mathematics` types (`float3`, `quaternion`, `math.sin`) and static read-only data; you may not use classes, strings, managed arrays or `try`/`catch`. In return, typical numeric code runs many times faster than the same C# under Mono or IL2CPP, and loops over `float3` arrays are vectorised automatically.
+
+### ECS (Entities)
+
+In ECS an **entity** is just an id. **Components** are small structs (`IComponentData`) like `LocalTransform` or `Speed`. Entities with the same set of components share an **archetype**, and their components are stored in 16 KB **chunks**, one array per component type. **Systems** (`ISystem`) run every frame and query for entities with certain components, typically by scheduling a Burst-compiled `IJobEntity` over all matching chunks. You author scenes with normal GameObjects in a *subscene*, and a **baker** converts them into entities.
+
+You don't have to go all the way. Many games use jobs and Burst from ordinary MonoBehaviours for their hot loops, and keep GameObjects for everything else.
+
+<Callout kind="core">
+A cache line is 64 bytes: sixteen floats. Reading one <code>float</code> from memory fetches its whole line, and the CPU's prefetcher notices a forward scan and starts fetching the next lines before you ask. A loop over a packed <code>float3[]</code> uses every byte it fetches. A loop over objects uses perhaps 12 bytes of each 64-byte fetch (the position) and jumps to an unpredictable address for the next object, so the prefetcher can't help. That one difference, more than threads or SIMD, is why ECS exists.
+</Callout>
+
+## <span class="sec-tag">The code</span>The three effects, measured
+
+These are plain .NET programs, so they show the effect of layout, threads and SIMD on this runtime's JIT, not Burst's exact numbers. Timings were measured on a 4-core cloud machine; yours will differ, but the ratios are what matter.
+
+<Run title="1. Objects vs arrays" check="skip release nowarn">
+
+```csharp
+using System.Diagnostics;
+
+const int N = 1_000_000;
+var rng = new Random(1);
+
+// Objects created in a shuffled order, the way a long-running game scatters them through the heap.
+var objects = new ParticleObject[N];
+foreach (int i in Enumerable.Range(0, N).OrderBy(_ => rng.Next()))
+    objects[i] = new ParticleObject { Name = $"p{i}", X = i, VX = 1 };
+
+var structs = new ParticleStruct[N];
+for (int i = 0; i < N; i++) structs[i] = new ParticleStruct { X = i, VX = 1 };
+
+float[] xs = new float[N], vxs = new float[N];           // structure of arrays: what ECS does
+for (int i = 0; i < N; i++) { xs[i] = i; vxs[i] = 1; }
+
+const float dt = 0.016f;
+Time("array of objects", () => { foreach (var p in objects) p.X += p.VX * dt; });
+Time("array of structs", () => { for (int i = 0; i < structs.Length; i++) structs[i].X += structs[i].VX * dt; });
+Time("arrays of floats", () => { for (int i = 0; i < xs.Length; i++) xs[i] += vxs[i] * dt; });
+
+static void Time(string name, Action frame)
+{
+    for (int i = 0; i < 3; i++) frame();
+    var ms = new List<double>();
+    for (int i = 0; i < 21; i++) { long t = Stopwatch.GetTimestamp(); frame(); ms.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+    ms.Sort();
+    Console.WriteLine($"{name,-18} {ms[10],6:F2} ms per frame for {N:N0} particles");
+}
+
+class ParticleObject { public string Name = ""; public float X, Y, Z, VX, VY, VZ; public int Health = 100; public bool Visible = true; }
+struct ParticleStruct { public float X, Y, Z, VX, VY, VZ; }
+```
+
+```text
+array of objects     8.95 ms per frame for 1,000,000 particles
+array of structs     1.23 ms per frame for 1,000,000 particles
+arrays of floats     0.94 ms per frame for 1,000,000 particles
+```
+
+</Run>
+
+The same arithmetic on the same million particles took about 9 ms when each particle was its own object and about 1 ms from arrays. That's close to ten times, and none of it came from doing less arithmetic: it's all memory. The objects were scattered by their shuffled creation order and each one drags its name, health and other fields into the cache. The struct array also carries `Y` and `Z`, which this loop doesn't need, so it's a little slower than the pure float arrays that ECS uses.
+
+<Run title="2. Spreading the work across cores, without races" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+const int N = 1_000_000;
+float[] angle = new float[N], x = new float[N], z = new float[N];
+for (int i = 0; i < N; i++) angle[i] = i * 0.001f;
+const float dt = 0.016f;
+
+Time("one thread", () => Spin(0, N));
+Time("parallel batches", () =>
+    Parallel.For(0, (N + 4095) / 4096, b => Spin(b * 4096, Math.Min(N, (b + 1) * 4096))));   // like innerloopBatchCount
+
+void Spin(int from, int to)
+{
+    for (int i = from; i < to; i++)                       // each index is written by exactly one batch
+    {
+        angle[i] += dt;
+        x[i] = MathF.Cos(angle[i]);
+        z[i] = MathF.Sin(angle[i]);
+    }
+}
+
+// A race: every batch adds into the same variable.
+long racy = 0;
+Parallel.For(0, 1000, b => { for (int i = 0; i < 1000; i++) racy++; });
+// The job-system way: each batch writes only its own slot, then one step combines them.
+long[] partial = new long[1000];
+Parallel.For(0, 1000, b => { for (int i = 0; i < 1000; i++) partial[b]++; });
+Console.WriteLine($"shared counter: {racy:N0}; own slot per batch: {partial.Sum():N0} (expected 1,000,000)");
+
+static void Time(string name, Action frame)
+{
+    for (int i = 0; i < 3; i++) frame();
+    var ms = new List<double>();
+    for (int i = 0; i < 21; i++) { long t = Stopwatch.GetTimestamp(); frame(); ms.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+    ms.Sort();
+    Console.WriteLine($"{name,-17} {ms[10],6:F2} ms, {Environment.ProcessorCount} cores available");
+}
+```
+
+```text
+one thread         11.53 ms, 4 cores available
+parallel batches    6.44 ms, 4 cores available
+shared counter: 778,641; own slot per batch: 1,000,000 (expected 1,000,000)
+```
+
+</Run>
+
+On this shared 4-core cloud machine, the parallel version was 6.4 ms against 11.5 ms on one thread, about 1.8 times faster, not 4; on other runs it was anywhere from slightly slower to twice as fast. Splitting work has a cost, the cores share memory bandwidth, and a laptop or cloud machine's cores are rarely all free. Parallelism pays off when each batch has real work in it, which is why Unity's `innerloopBatchCount` exists. The counters show the rule the job system enforces: the shared counter lost updates (Core 10), while writing only to your own slot and combining afterwards was exact.
+
+<Run title="3. SIMD: several floats per instruction" check="skip release">
+
+```csharp
+using System.Diagnostics;
+using System.Numerics;
+
+const int N = 4_000_000;
+float[] xs = new float[N], vxs = new float[N];
+for (int i = 0; i < N; i++) { xs[i] = i; vxs[i] = 1; }
+const float dt = 0.016f;
+
+Console.WriteLine($"Vector<float> holds {Vector<float>.Count} floats on this CPU");
+
+Time("scalar loop", () => { for (int i = 0; i < N; i++) xs[i] += vxs[i] * dt; });
+Time("Vector<float>", () =>
+{
+    int width = Vector<float>.Count, i = 0;
+    var step = new Vector<float>(dt);
+    for (; i <= N - width; i += width)
+    {
+        var x = new Vector<float>(xs, i);
+        var v = new Vector<float>(vxs, i);
+        (x + v * step).CopyTo(xs, i);                     // one instruction does 'width' floats
+    }
+    for (; i < N; i++) xs[i] += vxs[i] * dt;               // the few left over
+});
+
+static void Time(string name, Action frame)
+{
+    for (int i = 0; i < 3; i++) frame();
+    var ms = new List<double>();
+    for (int i = 0; i < 21; i++) { long t = Stopwatch.GetTimestamp(); frame(); ms.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+    ms.Sort();
+    Console.WriteLine($"{name,-14} {ms[10],6:F2} ms per frame");
+}
+```
+
+```text
+Vector<float> holds 8 floats on this CPU
+scalar loop      3.93 ms per frame
+Vector<float>    1.61 ms per frame
+```
+
+</Run>
+
+With `Vector<float>`, one instruction added eight floats, and the loop ran about 2.4 times faster. Not 8 times, because this loop spends most of its time waiting for 32 MB of memory to arrive, which SIMD can't speed up. The .NET JIT generally doesn't vectorise a plain loop by itself, so in .NET you write `Vector<T>` code by hand when it matters. Burst does vectorise loops over `float3` and `float4` arrays automatically, which is a large part of its speed.
+
+## <span class="sec-tag">The project</span>Move ten thousand objects at a steady frame rate
+
+First, the whole effect in one program: "game objects" that each have their own `Update` method called through a base class (like MonoBehaviours), against one system that updates the same data from packed arrays, on one thread and then on all cores. Each object spins in a circle, which needs a `sin` and a `cos` per object per frame. It runs at ten thousand objects and at two hundred thousand, because the answer depends on the size.
+
+<Run title="4. Ten thousand Updates vs one system" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+const float dt = 1f / 60;
+Console.WriteLine($"{"objects",9}  {"own Update",11}  {"arrays, 1 thread",17}  {"arrays, parallel",17}");
+foreach (int n in new[] { 10_000, 200_000 })
+{
+    // The MonoBehaviour way: one object per thing, created in a shuffled order like a long-running game.
+    var rng = new Random(n);
+    var behaviours = new Behaviour[n];
+    foreach (int i in Enumerable.Range(0, n).OrderBy(_ => rng.Next())) behaviours[i] = new Spinner(i);
+
+    var sys = new SpinSystem(n);
+    double a = Measure(() => { foreach (var b in behaviours) b.Update(dt); });
+    double b = Measure(() => sys.Update(dt, parallel: false));
+    double c = Measure(() => sys.Update(dt, parallel: true));
+    Console.WriteLine($"{n,9:N0}  {a,8:F3} ms  {b,14:F3} ms  {c,14:F3} ms");
+}
+
+static double Measure(Action frame)
+{
+    for (int i = 0; i < 30; i++) frame();
+    var ms = new List<double>();
+    for (int i = 0; i < 61; i++) { long t = Stopwatch.GetTimestamp(); frame(); ms.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+    ms.Sort();
+    return ms[30];
+}
+
+abstract class Behaviour { public abstract void Update(float dt); }
+
+sealed class Spinner(int seed) : Behaviour
+{
+    public string Name = $"cube {seed}";                 // objects carry more than the loop needs
+    public float X, Z, Angle = seed * 0.01f, Radius = 1 + seed % 7, Speed = 1 + seed % 3;
+    public bool Visible = true;
+    public override void Update(float dt)
+    {
+        Angle += Speed * dt;
+        X = MathF.Cos(Angle) * Radius;
+        Z = MathF.Sin(Angle) * Radius;
+    }
+}
+
+sealed class SpinSystem
+{
+    private readonly float[] x, z, angle, radius, speed;
+    public SpinSystem(int n)
+    {
+        x = new float[n]; z = new float[n]; angle = new float[n]; radius = new float[n]; speed = new float[n];
+        for (int i = 0; i < n; i++) { angle[i] = i * 0.01f; radius[i] = 1 + i % 7; speed[i] = 1 + i % 3; }
+    }
+
+    public void Update(float dt, bool parallel)
+    {
+        if (!parallel) { Run(0, x.Length, dt); return; }
+        Parallel.For(0, (x.Length + 2047) / 2048, b => Run(b * 2048, Math.Min(x.Length, (b + 1) * 2048), dt));
+    }
+
+    private void Run(int from, int to, float dt)
+    {
+        for (int i = from; i < to; i++)
+        {
+            angle[i] += speed[i] * dt;
+            x[i] = MathF.Cos(angle[i]) * radius[i];
+            z[i] = MathF.Sin(angle[i]) * radius[i];
+        }
+    }
+}
+```
+
+```text
+  objects   own Update   arrays, 1 thread   arrays, parallel
+   10,000     0.103 ms           0.087 ms           0.197 ms
+  200,000     9.252 ms           2.796 ms           1.508 ms
+```
+
+</Run>
+
+At ten thousand objects, all three take about a tenth of a millisecond, under 1% of a 16.7 ms frame, and the parallel version is actually the slowest, because handing work to other threads costs more than the work itself. At two hundred thousand, layout and threads both matter: the scattered objects took 9.3 ms, more than half a frame, packed arrays 2.8 ms on one thread and 1.5 ms across the cores. In Unity, ten thousand MonoBehaviours cost a good deal more than this program shows, because every `Update` is a call from the engine's C++ into C#, and every transform write goes back into the engine. That per-object overhead is exactly what Ways 2 and 3 below remove.
+
+Now the same thing in Unity, three ways. Each spins ten thousand cubes around their starting points.
+
+**Way 1: a MonoBehaviour on every cube.** Simple, and fine for a few hundred objects. At ten thousand, the Update calls and the transform writes, all on the main thread, cost most of the frame.
+
+```csharp unity
+using UnityEngine;
+
+public class SpinnerBehaviour : MonoBehaviour
+{
+    [SerializeField] private float radius = 3f, speed = 1f;
+    private Vector3 centre;
+    private float angle;
+
+    void Start() { centre = transform.position; angle = Random.value * Mathf.PI * 2; }
+
+    void Update()
+    {
+        angle += speed * Time.deltaTime;
+        transform.position = centre + new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle)) * radius;
+    }
+}
+```
+
+**Way 2: one manager, a Burst job over all the transforms.** The cubes are still ordinary GameObjects, but one script moves them all with `IJobParallelForTransform`, which writes transforms from worker threads.
+
+```csharp unity
+using Unity.Burst;
+using Unity.Collections;
+using Unity.Jobs;
+using UnityEngine;
+using UnityEngine.Jobs;
+
+public class SpinManager : MonoBehaviour
+{
+    [SerializeField] private GameObject cubePrefab;
+    [SerializeField] private int count = 10_000;
+
+    private TransformAccessArray transforms;
+    private NativeArray<Vector3> centres;
+    private NativeArray<float> angles;
+    private JobHandle handle;
+
+    void Start()
+    {
+        transforms = new TransformAccessArray(count);
+        centres = new NativeArray<Vector3>(count, Allocator.Persistent);
+        angles = new NativeArray<float>(count, Allocator.Persistent);
+        for (int i = 0; i < count; i++)
+        {
+            var pos = new Vector3(i % 100 * 4f, 0, i / 100 * 4f);
+            transforms.Add(Instantiate(cubePrefab, pos, Quaternion.identity).transform);
+            centres[i] = pos;
+            angles[i] = i * 0.1f;
+        }
+    }
+
+    void Update()
+    {
+        handle = new SpinJob { Centres = centres, Angles = angles, DeltaTime = Time.deltaTime, Radius = 1.5f }
+            .Schedule(transforms);
+    }
+
+    void LateUpdate() => handle.Complete();          // finish before rendering reads the transforms
+
+    void OnDestroy()
+    {
+        handle.Complete();
+        transforms.Dispose(); centres.Dispose(); angles.Dispose();   // native memory: free it yourself
+    }
+
+    [BurstCompile]
+    struct SpinJob : IJobParallelForTransform
+    {
+        [ReadOnly] public NativeArray<Vector3> Centres;
+        public NativeArray<float> Angles;
+        public float DeltaTime, Radius;
+
+        public void Execute(int i, TransformAccess transform)
+        {
+            float a = Angles[i] + DeltaTime;
+            Angles[i] = a;
+            transform.position = Centres[i] + new Vector3(Mathf.Cos(a), 0, Mathf.Sin(a)) * Radius;
+        }
+    }
+}
+```
+
+**Way 3: ECS.** No GameObjects at run time: each cube is an entity with `LocalTransform` and a `Spin` component, baked from a prefab, and a system schedules a Burst-compiled `IJobEntity` over every matching chunk on all cores. This needs the Entities and Entities Graphics packages and a subscene.
+
+```csharp unity
+using Unity.Entities;
+using Unity.Mathematics;
+using UnityEngine;
+
+public struct Spin : IComponentData
+{
+    public float3 Centre;
+    public float Angle, Radius, Speed;
+}
+
+// Put this on the cube prefab inside a subscene; the baker turns it into components.
+public class SpinAuthoring : MonoBehaviour
+{
+    public float radius = 1.5f, speed = 1f;
+
+    class SpinBaker : Baker<SpinAuthoring>
+    {
+        public override void Bake(SpinAuthoring authoring)
+        {
+            Entity entity = GetEntity(TransformUsageFlags.Dynamic);
+            AddComponent(entity, new Spin { Centre = authoring.transform.position, Radius = authoring.radius, Speed = authoring.speed });
+        }
+    }
+}
+```
+
+```csharp unity
+using Unity.Burst;
+using Unity.Entities;
+using Unity.Mathematics;
+using Unity.Transforms;
+
+[BurstCompile]
+public partial struct SpinSystem : ISystem
+{
+    [BurstCompile]
+    public void OnUpdate(ref SystemState state)
+    {
+        new SpinJob { DeltaTime = SystemAPI.Time.DeltaTime }.ScheduleParallel();
+    }
+}
+
+[BurstCompile]
+public partial struct SpinJob : IJobEntity
+{
+    public float DeltaTime;
+
+    // Called once per entity that has both components; Unity generates the chunk loop.
+    void Execute(ref LocalTransform transform, ref Spin spin)
+    {
+        spin.Angle += spin.Speed * DeltaTime;
+        transform.Position = spin.Centre + new float3(math.cos(spin.Angle), 0, math.sin(spin.Angle)) * spin.Radius;
+    }
+}
+```
+
+Which to choose: start with Way 1. When the Profiler shows a hot loop over many objects, Way 2 gets most of the speed while keeping your GameObjects, prefabs and tools. Way 3 is for games built around very large numbers of similar things (crowds, bullets, simulations), where its performance and its scale are worth learning a different way of structuring the whole game. These scripts were compiled against a model of the Unity and DOTS APIs, not run in Unity, so measure the three in your own project's Profiler.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why is a loop over a packed float array faster than a loop over objects?", o:["Floats are smaller than objects","It reads memory in order, using every byte fetched, so the prefetcher keeps the cache full","Objects are garbage collected","Arrays are compiled differently"], a:1, w:"Cache misses, not arithmetic, dominate a loop over scattered objects."},
+{q:"What does [ReadOnly] on a job field do?", o:["Makes it const","Tells the safety system the job only reads it, so other jobs may read it at the same time","Copies the data","Makes it faster to allocate"], a:1, w:"Declaring access lets Unity run jobs in parallel without races."},
+{q:"Which of these can Burst-compiled job code use?", o:["A List<T> of classes","NativeArray<float3> and Unity.Mathematics","string concatenation","try/catch"], a:1, w:"Burst works on structs and native containers, not managed objects."},
+{q:"In ECS, where is a component's data stored?", o:["In a MonoBehaviour","In chunks, one array per component type, shared by entities of the same archetype","On the GameObject","In a ScriptableObject"], a:1, w:"That layout is what makes queries over many entities fast."},
+{q:"You schedule a job that writes positions. When may the main thread read them?", o:["Immediately","After calling Complete() on the job's handle","Next scene","Never"], a:1, w:"The safety system throws if you touch a container a running job owns."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Find the race
+
+This job is meant to count how many particles are below the ground. Why will Unity's safety system reject it, and how do you fix it?
+
+```csharp
+[BurstCompile]
+struct CountBelow : IJobParallelFor
+{
+    [ReadOnly] public NativeArray<float3> Positions;
+    public NativeArray<int> Count;          // one element
+    public void Execute(int i) { if (Positions[i].y < 0) Count[0]++; }
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+A parallel-for job may only write to index `i` of a container. `Count[0]++` from every worker is exactly program 2's shared counter, so the safety system throws as soon as you schedule it. Fixes: write a `bool` or `int` per particle (`Below[i] = Positions[i].y < 0 ? 1 : 0`) and sum them in a second, single-threaded `IJob`; or use a `NativeArray<int>` of per-batch partial sums; or, simplest, run the counting as a plain `IJob` on one worker, since counting a million values is fast in Burst anyway.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Struct of arrays by hand
+
+Take program 1's `ParticleObject` and write the structure-of-arrays version for X, Y, Z positions and velocities, with a method that moves all particles and another that returns the index of the highest particle. Check both against the object version on 1,000 particles.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Structure of arrays" check="nowarn">
+
+```csharp
+var rng = new Random(5);
+var objs = Enumerable.Range(0, 1000).Select(_ => new P { Y = rng.Next(100), VY = rng.Next(-5, 6) }).ToArray();
+var soa = new Particles(objs.Length);
+for (int i = 0; i < objs.Length; i++) { soa.Y[i] = objs[i].Y; soa.VY[i] = objs[i].VY; }
+
+for (int frame = 0; frame < 10; frame++)
+{
+    foreach (var p in objs) p.Y += p.VY * 0.1f;
+    soa.Move(0.1f);
+}
+int a = Array.IndexOf(objs, objs.MaxBy(p => p.Y)), b = soa.Highest();
+Console.WriteLine($"highest particle: objects say {a}, arrays say {b}, Y = {soa.Y[b]:F1}");
+
+class P { public float X, Y, Z, VX, VY, VZ; }
+
+class Particles(int n)
+{
+    public readonly float[] X = new float[n], Y = new float[n], Z = new float[n];
+    public readonly float[] VX = new float[n], VY = new float[n], VZ = new float[n];
+
+    public void Move(float dt)
+    {
+        for (int i = 0; i < X.Length; i++) { X[i] += VX[i] * dt; Y[i] += VY[i] * dt; Z[i] += VZ[i] * dt; }
+    }
+
+    public int Highest()
+    {
+        int best = 0;
+        for (int i = 1; i < Y.Length; i++) if (Y[i] > Y[best]) best = i;   // reads only the Y array
+        return best;
+    }
+}
+```
+
+```text
+highest particle: objects say 25, arrays say 25, Y = 104.0
+```
+
+</Run>
+
+`Highest` touches only the `Y` array, four bytes per particle, where the object version drags every particle's whole object through the cache.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Pick the tool
+
+For each, would you use plain MonoBehaviours, jobs and Burst from a MonoBehaviour, or ECS?
+
+1. A player character, a camera and a few doors.
+2. Pathfinding for 300 enemies once a second, which takes 30 ms.
+3. A city builder with 200,000 simulated citizens.
+
+<details>
+<summary>Show the answer</summary>
+
+1. **MonoBehaviours.** A handful of objects; clarity matters more than nanoseconds.
+2. **Jobs and Burst** from the enemy manager: schedule the pathfinding as a Burst job (or one job per enemy batch) so it runs on worker threads instead of freezing a frame. The enemies can stay GameObjects.
+3. **ECS.** That many similar, simulated things is exactly what chunked storage, systems and Burst jobs are built for.
+
+</details>
+</div>

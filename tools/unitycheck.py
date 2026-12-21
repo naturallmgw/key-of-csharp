@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the Unity scripts in a lesson against tools/stubs/Unity.cs (a model of the Unity API).
+"""Compile the Unity scripts in a lesson against tools/stubs/*.cs (a model of the Unity API and the DOTS packages).
 
   python3 tools/unitycheck.py unity-basics ...
 
@@ -26,7 +26,7 @@ for slug in sys.argv[1:]:
     work = pathlib.Path(tempfile.gettempdir()) / f'koc-unity-{slug}'
     shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
     (work / 'Check.csproj').write_text(CSPROJ)
-    shutil.copy(STUB, work / 'Stub.cs')
+    for stub in sorted(STUB.parent.glob('*.cs')): shutil.copy(stub, work / stub.name)
     for i, b in enumerate(blocks): (work / f'Script{i + 1}.cs').write_text(b)
     r = subprocess.run(['dotnet', 'build', '-nologo', '-v', 'q', '-clp:NoSummary'], cwd=work, capture_output=True, text=True)
     errs = sorted(set(l.strip().replace(str(work) + '/', '') for l in r.stdout.splitlines() if ': error' in l or ': warning' in l))
