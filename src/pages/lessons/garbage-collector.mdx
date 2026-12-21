@@ -1,0 +1,405 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The garbage collector"
+track: k
+module: k5
+meta: about 55 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "You allocate; the garbage collector cleans up. Knowing how it does that explains why allocation in .NET is almost free, why some programs stutter and others don't, and which kinds of objects cost the most. You'll see allocation as a pointer bump, mark and compact, generations 0, 1 and 2, the large and pinned object heaps, workstation and server modes, then make a program pause and make it stop."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Most objects die young
+
+<Fig name="k5-gc" wide caption="New objects go into generation 0, which is collected often and quickly. Survivors are promoted to gen 1, then gen 2, which is collected rarely. Big objects go straight to the large object heap." />
+
+Three ideas carry this lesson:
+
+1. **Allocation is cheap; survival is expensive.** Allocating is bumping a pointer. Collecting garbage costs almost nothing for objects that are already dead: the GC only does work for objects that are still alive.
+2. **The generational bet.** Most objects die within microseconds (a string built for one log line, an iterator, a temporary list). Collecting the young generation often, and the old one rarely, makes the common case fast.
+3. **Pauses come from survivors and gen 2.** Code that allocates lots of objects that live for a while, then die (caches without limits, buffers held a bit too long), forces expensive full collections. That's what causes stutters in games and latency spikes in servers.
+
+## <span class="sec-tag">The theory</span>How the GC works
+
+### Allocation
+
+Each thread gets an *allocation context*: a small chunk of gen 0 memory. `new` writes the object at the current pointer and moves the pointer forward; that's a handful of instructions, usually faster than C's `malloc`. When the chunk runs out, the thread gets another. When gen 0's budget is used up, a collection starts.
+
+### Mark, then compact
+
+1. **Suspend** managed threads at safe points.
+2. **Mark**: starting from *roots* (local variables on every thread's stack, static fields, GC handles), follow every reference and mark what's reachable. Everything unmarked is garbage.
+3. **Plan and compact**: slide surviving objects together, updating every reference to them. This removes fragmentation, which is what keeps allocation a simple pointer bump.
+4. **Promote** the survivors to the next generation, and **resume** threads.
+
+For gen 0 the GC doesn't trace the whole heap: older objects that point at young ones are recorded by a *write barrier* (a few instructions added to every reference-field store) in a *card table*, which the GC scans as extra roots.
+
+### Generations and heaps
+
+| Area | Holds | Collected |
+|---|---|---|
+| Gen 0 | new objects | very often; usually well under a millisecond |
+| Gen 1 | survivors of one gen 0 collection | a buffer between young and old |
+| Gen 2 | long-lived objects | rarely; a full GC also collects gen 0 and 1 |
+| Large object heap (LOH) | objects of 85,000 bytes or more | with gen 2; not compacted by default (copying them is expensive) |
+| Pinned object heap (POH) | arrays allocated with `GC.AllocateArray(pinned: true)` | with gen 2; never moved, so safe to hand to native code |
+
+### Modes
+
+- **Workstation GC**: one heap, collections run on the thread that triggered them. Default for apps.
+- **Server GC**: one heap and GC thread per core, much higher throughput, more memory. Default for ASP.NET Core.
+- **Concurrent / background GC**: gen 2 is mostly marked while your threads keep running, so full collections pause for much less time. On by default.
+- **DATAS** (.NET 9+ default with Server GC): adapts the number of heaps to the load, so small services don't use more memory than needed.
+
+<Callout kind="core">
+"Stop the world" sounds dramatic, but a gen 0 collection of a few megabytes with few survivors typically pauses for tens to hundreds of microseconds. The expensive parts are tracing and copying live objects, and with background GC, most of gen 2's marking happens while your code runs. The write barrier is the price paid by every program: each time you store a reference into a field, a few extra instructions record it if an old object now points at a young one. That's why the JIT avoids barriers when it can prove they're unnecessary (storing null, or into a stack-only struct), and why arrays of references are slightly slower to fill than arrays of ints.
+</Callout>
+
+## <span class="sec-tag">The code</span>Watching the GC
+
+Collection counts and timings depend on the machine and the GC's tuning, so several programs show output from a real run; yours will differ in the numbers but not the story.
+
+<Run title="1. Generations and promotion">
+
+```csharp
+var survivor = new object();
+Console.WriteLine($"new object: generation {GC.GetGeneration(survivor)}");
+
+GC.Collect(0);
+Console.WriteLine($"after a gen 0 collection: generation {GC.GetGeneration(survivor)}");
+
+GC.Collect(1);
+Console.WriteLine($"after a gen 1 collection: generation {GC.GetGeneration(survivor)}");
+
+GC.Collect();
+Console.WriteLine($"after a full collection: generation {GC.GetGeneration(survivor)} (the highest is {GC.MaxGeneration})");
+
+var big = new byte[85_000];
+var small = new byte[84_000];
+Console.WriteLine($"byte[85000] starts in generation {GC.GetGeneration(big)} (the large object heap counts as gen 2)");
+Console.WriteLine($"byte[84000] starts in generation {GC.GetGeneration(small)}");
+GC.KeepAlive(survivor);
+```
+
+```text
+new object: generation 0
+after a gen 0 collection: generation 1
+after a gen 1 collection: generation 2
+after a full collection: generation 2 (the highest is 2)
+byte[85000] starts in generation 2 (the large object heap counts as gen 2)
+byte[84000] starts in generation 0
+```
+
+</Run>
+
+An object that survives is promoted, one generation per collection, until it reaches gen 2 and stays there. The 85,000-byte rule counts the whole object, header included, so `byte[84000]` is still small.
+
+<Run title="2. Allocation is cheap, dead objects are free" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+const int N = 10_000_000;
+int gen0 = GC.CollectionCount(0);
+var sw = Stopwatch.StartNew();
+long sum = 0;
+for (int i = 0; i < N; i++)
+{
+    var p = new Point(i, i + 1);          // a new 32-byte object every time, garbage immediately
+    sum += p.X + p.Y;
+}
+sw.Stop();
+
+Console.WriteLine($"{N:N0} objects in {sw.ElapsedMilliseconds} ms ({sw.Elapsed.TotalNanoseconds / N:0.0} ns each)");
+Console.WriteLine($"gen 0 collections: {GC.CollectionCount(0) - gen0}");
+Console.WriteLine($"total time the GC paused us: {GC.GetTotalPauseDuration().TotalMilliseconds:0.0} ms");
+Console.WriteLine(sum);
+
+class Point(long x, long y) { public long X = x, Y = y; }
+```
+
+```text
+10,000,000 objects in 128 ms (12.8 ns each)
+gen 0 collections: 2
+total time the GC paused us: 0.6 ms
+100000000000000
+```
+
+</Run>
+
+Ten million allocations, 320 MB of garbage, and the GC paused us for under a millisecond in total, because almost nothing survives. Gen 0's budget is sized to the CPU's cache, often tens of megabytes, so only a handful of collections were needed. Short-lived garbage is the GC's best case.
+
+<Run title="3. What survives is what costs" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+(double ms, int gen1, int gen2, double pause) Run(int keepEvery)
+{
+    var keep = new Queue<byte[]>();
+    int b1 = GC.CollectionCount(1), b2 = GC.CollectionCount(2);
+    var pauseBefore = GC.GetTotalPauseDuration();
+    var sw = Stopwatch.StartNew();
+    for (int i = 0; i < 5_000_000; i++)
+    {
+        var buffer = new byte[100];
+        if (keepEvery > 0 && i % keepEvery == 0)
+        {
+            keep.Enqueue(buffer);                              // some objects live on for a while...
+            if (keep.Count > 200_000) keep.Dequeue();          // ...then die
+        }
+    }
+    return (sw.Elapsed.TotalMilliseconds, GC.CollectionCount(1) - b1, GC.CollectionCount(2) - b2,
+            (GC.GetTotalPauseDuration() - pauseBefore).TotalMilliseconds);
+}
+
+Run(0); GC.Collect();
+foreach (var (label, keep) in new[] { ("nothing survives", 0), ("1 in 20 survives", 20), ("1 in 4 survives", 4) })
+{
+    var r = Run(keep);
+    GC.Collect();
+    Console.WriteLine($"{label,-17} {r.ms,5:0} ms total, gen 1: {r.gen1}, gen 2: {r.gen2}, paused {r.pause,6:0.0} ms");
+}
+```
+
+```text
+nothing survives     89 ms total, gen 1: 0, gen 2: 0, paused    0.6 ms
+1 in 20 survives    318 ms total, gen 1: 4, gen 2: 1, paused  205.9 ms
+1 in 4 survives     593 ms total, gen 1: 4, gen 2: 1, paused  441.6 ms
+```
+
+</Run>
+
+Five million allocations every time. The only difference is how many live long enough to be promoted before they die, and the time spent paused climbs from almost nothing to most of the run. Mid-life objects, which survive into gen 1 or 2 and then die, are the GC's worst case.
+
+<Run title="4. Roots: what keeps objects alive">
+
+```csharp
+var weakLocal = MakeWeak();
+var cache = new List<object>();
+var weakCached = MakeWeakAndKeep(cache);
+Holder.Static = new byte[1000];
+var weakStatic = new WeakReference(Holder.Static);
+
+GC.Collect();
+GC.WaitForPendingFinalizers();
+GC.Collect();
+
+Console.WriteLine($"object only a dead local pointed to: alive = {weakLocal.IsAlive}");
+Console.WriteLine($"object kept in a list we still hold: alive = {weakCached.IsAlive}");
+Console.WriteLine($"object in a static field:            alive = {weakStatic.IsAlive}");
+Console.WriteLine($"cache size {cache.Count}");
+
+static WeakReference MakeWeak() => new(new byte[1000]);
+static WeakReference MakeWeakAndKeep(List<object> keep) { var o = new byte[1000]; keep.Add(o); return new WeakReference(o); }
+
+static class Holder { public static object? Static; }
+```
+
+```text
+object only a dead local pointed to: alive = False
+object kept in a list we still hold: alive = True
+object in a static field:            alive = True
+cache size 1
+```
+
+</Run>
+
+A `WeakReference` points at an object without keeping it alive, which lets us ask the GC what it decided. Locals of finished methods aren't roots; statics and anything reachable from a live object are. Every memory leak in .NET is an object still reachable from a root you forgot about: a static list, an event handler (Advanced 2), a cache.
+
+<Run title="5. The GC's own report" check="skip release">
+
+```csharp
+var junk = new List<byte[]>();
+for (int i = 0; i < 200_000; i++)
+{
+    junk.Add(new byte[200]);
+    if (junk.Count > 20_000) junk.Clear();
+}
+GC.Collect();
+
+GCMemoryInfo info = GC.GetGCMemoryInfo(GCKind.Any);
+Console.WriteLine($"GC mode: {(System.Runtime.GCSettings.IsServerGC ? "server" : "workstation")}, concurrent {System.Runtime.GCSettings.LatencyMode}");
+Console.WriteLine($"heap size after last GC: {info.HeapSizeBytes / 1024} KB");
+Console.WriteLine($"memory committed: {info.TotalCommittedBytes / 1024} KB");
+Console.WriteLine($"collections so far: gen0 {GC.CollectionCount(0)}, gen1 {GC.CollectionCount(1)}, gen2 {GC.CollectionCount(2)}");
+Console.WriteLine($"last GC was generation {info.Generation}, paused for {info.PauseDurations[0].TotalMicroseconds:0} us");
+Console.WriteLine($"percent of time spent paused for GC: {info.PauseTimePercentage:0.00}%");
+Console.WriteLine($"total allocated by this program: {GC.GetTotalAllocatedBytes() / 1024 / 1024} MB");
+```
+
+```text
+GC mode: workstation, concurrent Interactive
+heap size after last GC: 46 KB
+memory committed: 44632 KB
+collections so far: gen0 1, gen1 1, gen2 1
+last GC was generation 2, paused for 1122 us
+percent of time spent paused for GC: 2.03%
+total allocated by this program: 43 MB
+```
+
+</Run>
+
+`GC.GetGCMemoryInfo` is what monitoring tools read. On a server, the counters from Core 12 (`dotnet-counters`) show the same numbers live: "% time in GC", "gen 0/1/2 count", "allocation rate".
+
+## <span class="sec-tag">The project</span>Make a program pause, then make it stop
+
+A simulated game keeps a history of recent events for a replay feature. The first version stores each event as a separate object in a big list, keeps them for a few seconds of game time, and drops the oldest. Events live long enough to reach gen 2, then die: the worst pattern. The second version stores events as structs in a preallocated ring buffer: no per-event objects at all.
+
+<Run title="6. Stutter hunt" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+Measure("objects in a list", new ListHistory());
+Measure("structs in a ring ", new RingHistory());
+
+static void Measure(string label, IHistory history)
+{
+    GC.Collect();
+    int gen2 = GC.CollectionCount(2);
+    var pauseBefore = GC.GetTotalPauseDuration();
+    double worstFrame = 0;
+    var sw = new Stopwatch();
+    for (int frame = 0; frame < 600; frame++)                // ten seconds at 60 frames a second
+    {
+        sw.Restart();
+        for (int e = 0; e < 2000; e++)
+            history.Record(frame, e, e * 0.5f);              // 2,000 events per frame
+        worstFrame = Math.Max(worstFrame, sw.Elapsed.TotalMilliseconds);
+    }
+    Console.WriteLine($"{label}: gen 2 collections {GC.CollectionCount(2) - gen2,3}, GC paused {(GC.GetTotalPauseDuration() - pauseBefore).TotalMilliseconds,6:0.0} ms, worst frame {worstFrame,5:0.0} ms, kept {history.Count:N0}");
+}
+
+interface IHistory { void Record(int frame, int id, float value); int Count { get; } }
+
+sealed class EventObj(int frame, int id, float value) { public int Frame = frame, Id = id; public float Value = value; }
+
+sealed class ListHistory : IHistory
+{
+    private readonly List<EventObj> events = new();
+    public int Count => events.Count;
+    public void Record(int frame, int id, float value)
+    {
+        events.Add(new EventObj(frame, id, value));          // one object per event...
+        if (events.Count > 300_000) events.RemoveRange(0, 100_000);   // ...kept for a few seconds, then dropped
+    }
+}
+
+struct EventVal { public int Frame, Id; public float Value; }
+
+sealed class RingHistory : IHistory
+{
+    private readonly EventVal[] events = new EventVal[300_000];   // allocated once
+    private int next, count;
+    public int Count => count;
+    public void Record(int frame, int id, float value)
+    {
+        events[next] = new EventVal { Frame = frame, Id = id, Value = value };   // overwrite in place
+        next = (next + 1) % events.Length;
+        count = Math.Min(count + 1, events.Length);
+    }
+}
+```
+
+```text
+objects in a list: gen 2 collections   1, GC paused    4.2 ms, worst frame   9.4 ms, kept 300,000
+structs in a ring : gen 2 collections   0, GC paused    0.0 ms, worst frame   0.4 ms, kept 300,000
+```
+
+</Run>
+
+Both versions keep the same number of events. The list version creates 1.2 million objects that live for seconds; the GC has to trace them, copy them through the generations, and run full collections to free them, and the worst frame shows it. The ring buffer allocates one array at startup and never again. This is the same fix Unity developers apply with object pools (Applied 2), and server developers with `ArrayPool` (Advanced 10).
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why is allocating a small object in .NET so cheap?", o:["It uses malloc","It's a pointer bump in the thread's gen 0 allocation context","Objects are free","The JIT removes all allocations"], a:1, w:"The cost is paid later, and only for objects that survive."},
+{q:"What does the GC treat as roots?", o:["Every object","Local variables on thread stacks, static fields, and GC handles","Only static fields","Objects in gen 2"], a:1, w:"Anything reachable from a root is alive; the rest is garbage."},
+{q:"Which allocation pattern costs the GC most?", o:["Many tiny objects that die immediately","Objects that live long enough to be promoted, then die","One big array kept forever","Structs on the stack"], a:1, w:"Survivors are traced and copied, and promoting garbage into gen 2 forces full collections."},
+{q:"Where does a new byte[100_000] go?", o:["Gen 0","The stack","The large object heap","The pinned object heap"], a:2, w:"Objects of 85,000 bytes or more go to the LOH, which is collected with gen 2."},
+{q:"What does background (concurrent) GC improve?", o:["Allocation speed","Gen 2 pause times, by marking while your threads keep running","Gen 0 speed","Memory use"], a:1, w:"Full collections still happen, but most of their work runs alongside your code."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Count the collections
+
+Write a program that builds a 1 MB string by appending one character at a time with `+=`, then the same string with a `StringBuilder`. Print the bytes allocated and gen 0 collections for each.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="String building and the GC" check="skip release">
+
+```csharp
+using System.Text;
+
+(long bytes, int gcs) Measure(Func<string> build)
+{
+    int gen0 = GC.CollectionCount(0);
+    long before = GC.GetAllocatedBytesForCurrentThread();
+    string s = build();
+    long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+    return (bytes, GC.CollectionCount(0) - gen0);
+}
+
+var concat = Measure(() => { string s = ""; for (int i = 0; i < 20_000; i++) s += 'x'; return s; });
+var builder = Measure(() => { var sb = new StringBuilder(); for (int i = 0; i < 20_000; i++) sb.Append('x'); return sb.ToString(); });
+
+Console.WriteLine($"+= : {concat.bytes / 1024 / 1024,4} MB allocated, {concat.gcs} gen 0 collections");
+Console.WriteLine($"StringBuilder: {builder.bytes / 1024,4} KB allocated, {builder.gcs} gen 0 collections");
+```
+
+```text
++= :  381 MB allocated, 2 gen 0 collections
+StringBuilder:   87 KB allocated, 0 gen 0 collections
+```
+
+</Run>
+
+Each `+=` copies the whole string so far into a new one: 20,000 appends allocate about 400 MB in total, nearly all of it instant garbage. `StringBuilder` grows a buffer and copies once at the end.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Find the leak
+
+A web service's memory grows by 50 MB an hour and never comes back down, and gen 2 collections are getting slower. Name three likely causes and how you'd confirm each.
+
+<details>
+<summary>Show the answer</summary>
+
+- **An unbounded cache** (a static `Dictionary` that only ever grows). Confirm with a heap snapshot (`dotnet-gcdump`, Core 12): the largest retained set traces back to the dictionary. Fix with a size limit or `MemoryCache` with expiry.
+- **Event handlers on a long-lived object** (Advanced 2): each request's object subscribes to a singleton's event and never unsubscribes. The heap snapshot shows the singleton's delegate list holding thousands of request objects.
+- **Something kept in a static or a long-lived collection by accident**, such as request objects captured by a lambda stored in a static list or a timer callback that's never disposed. The path-to-root view in the snapshot names the field.
+
+In every case the GC is working correctly: it can't free what's still reachable.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Pinned buffers
+
+A network library hands a buffer to native code for an asynchronous receive that completes later. Why is pinning with `fixed` the wrong tool, and what should it use?
+
+<details>
+<summary>Show the answer</summary>
+
+`fixed` pins only for the length of the block; once the method returns, the GC may move the array while the native code is still writing into it, corrupting memory. A long-lived `GCHandle.Alloc(buffer, GCHandleType.Pinned)` works but leaves an immovable object in the middle of gen 0 or 1, which fragments the heap and hurts every collection.
+
+The modern answer is to allocate the buffer on the pinned object heap, `GC.AllocateArray<byte>(size, pinned: true)`, and reuse it. Objects there never move, and because they live in their own area, they don't fragment the rest of the heap. `Socket` and the pipelines library use this approach.
+
+</details>
+</div>

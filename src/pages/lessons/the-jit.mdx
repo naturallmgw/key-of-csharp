@@ -1,0 +1,388 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The JIT compiler"
+track: k
+module: k4
+meta: about 55 minutes · 5 programs · 5-question quiz · 3 exercises
+lede: "The JIT (just-in-time compiler) turns IL into machine code while your program runs. It compiles each method the first time it's called, quickly and roughly, then watches which methods are hot and recompiles those with every optimisation it knows, using what it learned about how your program really behaves. You'll see tiered compilation happen, measure inlining, devirtualisation and bounds-check removal, compare ReadyToRun and Native AOT, and read the machine code the JIT produces."
+next:
+  href: lessons/garbage-collector/
+  label: "Next: The garbage collector"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Compile fast, then compile well
+
+<Fig name="k4-jit" wide caption="A method starts at Tier 0: compiled in a hurry, no optimisation, with a call counter. If it gets hot, it's recompiled with instrumentation, then at Tier 1 with full optimisation guided by the profile it recorded." />
+
+Three ideas carry this lesson:
+
+1. **Startup and peak speed pull in different directions.** Optimising every method before running it would make programs start slowly; never optimising would make them run slowly. Tiered compilation does both: cheap code first, good code for what turns out to matter.
+2. **The JIT knows things a normal compiler can't.** It sees the exact CPU (so it can use AVX-512 if present), the values of `static readonly` fields, and, with dynamic PGO, which types and branches actually occur. It uses all of it.
+3. **You can see what it does.** Timings show the effects; `DOTNET_JitDisasm` and Compiler Explorer show the machine code itself.
+
+## <span class="sec-tag">The theory</span>How methods become machine code
+
+### Tiers
+
+- **Tier 0**: the first call compiles the method with almost no optimisation (minopts). It's fast to produce, and each call is counted.
+- **Instrumented Tier 0**: after about 30 calls the method is recompiled with probes that record which types and branches occur. This is dynamic profile-guided optimisation (PGO), on by default since .NET 8.
+- **Tier 1**: after more calls, a background thread recompiles it with full optimisation, using the profile, and swaps the new code in. Calls already in progress finish on the old code.
+- **OSR** (on-stack replacement): a method that's called once but loops forever (like `Main` with a game loop) would never be recompiled by counting calls. The JIT puts patchpoints in loops; when one gets hot, it jumps into optimised code in the middle of the running method.
+
+Methods with loops used to skip Tier 0; with OSR they no longer need to.
+
+### Optimisations worth knowing
+
+| Optimisation | What it does | What helps it |
+|---|---|---|
+| Inlining | copies a small method's body into the caller, removing the call | small methods; `[MethodImpl(AggressiveInlining)]` as a hint |
+| Devirtualisation | turns a virtual or interface call into a direct one | `sealed` classes; PGO guesses the usual type and adds a fast path |
+| Bounds-check elimination | removes `index < length` checks it can prove are safe | loops written as `i < array.Length`, spans |
+| Constant folding | computes expressions at compile time, including `static readonly` values | `static readonly` config read once at startup |
+| Loop cloning, hoisting | moves work out of loops, makes a fast copy of the loop | simple loops |
+| Vectorisation (via the libraries) | processes 16-64 bytes per instruction | using `Span`, `Vector<T>`, built-in methods |
+| Escape analysis (.NET 10) | puts objects that never leave a method on the stack | small objects and delegates used locally |
+
+### Ahead-of-time options
+
+- **ReadyToRun** stores precompiled code in the DLL. Startup is faster because the JIT isn't needed at first; hot methods are still re-JITted at Tier 1. The base class library ships this way.
+- **Native AOT** compiles everything at publish time. No JIT exists at run time, so no tiering and no PGO, but startup is instant and memory is small.
+
+<Callout kind="core">
+RyuJIT works in phases: import the IL into a tree-shaped intermediate form, inline, build a flow graph, convert to SSA form, run value numbering (which finds equal expressions and removes redundant checks), assign registers with a linear-scan allocator, and emit machine code. Tier 0 skips almost all of that, which is why it's so quick. A method's code is reached through an indirection cell, so swapping Tier 0 for Tier 1 code is one pointer update. <code>static readonly</code> fields become true constants only at Tier 1, because by then the class constructor has already run.
+</Callout>
+
+## <span class="sec-tag">The code</span>Watching the JIT
+
+Most of these programs time things, so exact numbers depend on the machine. The output shown is from a real Release run on a Linux x64 machine; your ratios will be in the same direction. They're built in Release mode: in Debug, the JIT doesn't optimise at all.
+
+<Run title="1. Tier 0 then Tier 1" check="skip release">
+
+```csharp
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+long sink = 0;
+for (int batch = 1; batch <= 6; batch++)
+{
+    long compiledBefore = System.Runtime.JitInfo.GetCompiledMethodCount();
+    var sw = Stopwatch.StartNew();
+    for (int i = 0; i < 20_000; i++) sink += Work(i);
+    double us = sw.Elapsed.TotalMicroseconds;
+    long compiled = System.Runtime.JitInfo.GetCompiledMethodCount() - compiledBefore;
+    Console.WriteLine($"batch {batch}: {us,7:0} us, methods compiled during the batch: {compiled}");
+    Thread.Sleep(150);                    // give the background compiler time to finish Tier 1
+}
+Console.WriteLine(sink);
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static long Work(int n)
+{
+    long x = n;
+    for (int k = 0; k < 20; k++) x = (x * 31 + k) % 1_000_003;
+    return x;
+}
+```
+
+```text
+batch 1:   18268 us, methods compiled during the batch: 2
+batch 2:    2901 us, methods compiled during the batch: 0
+batch 3:    2598 us, methods compiled during the batch: 0
+batch 4:    1479 us, methods compiled during the batch: 1
+batch 5:     977 us, methods compiled during the batch: 0
+batch 6:    1161 us, methods compiled during the batch: 0
+60013198176
+```
+
+</Run>
+
+The first batch runs Tier 0 code. Over the next batches the method is recompiled (instrumented, then Tier 1), and from then on each batch is several times faster for the same work. Benchmarks that don't warm up measure Tier 0 code by mistake; that's one reason BenchmarkDotNet exists (Core 12).
+
+<Run title="2. Inlining" check="skip release">
+
+```csharp
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+const int N = 50_000_000;
+double Time(Func<long> f) { f(); f(); var sw = Stopwatch.StartNew(); f(); return sw.Elapsed.TotalMilliseconds; }
+
+double inlined = Time(() => { long s = 0; for (int i = 0; i < N; i++) s += AddInline(i, 1); return s; });
+double notInlined = Time(() => { long s = 0; for (int i = 0; i < N; i++) s += AddNoInline(i, 1); return s; });
+
+Console.WriteLine($"inlined:     {inlined,6:0} ms");
+Console.WriteLine($"not inlined: {notInlined,6:0} ms ({notInlined / inlined:0.0}x slower)");
+
+[MethodImpl(MethodImplOptions.AggressiveInlining)] static long AddInline(long a, long b) => a + b;
+[MethodImpl(MethodImplOptions.NoInlining)] static long AddNoInline(long a, long b) => a + b;
+```
+
+```text
+inlined:         19 ms
+not inlined:     60 ms (3.2x slower)
+```
+
+</Run>
+
+A call costs a few nanoseconds: save registers, jump, set up a frame, return. Inlining removes that and, more importantly, lets the optimiser see across the boundary (here it can keep everything in registers). The JIT inlines small methods on its own; `AggressiveInlining` is a hint for borderline cases, `NoInlining` an order.
+
+<Run title="3. Devirtualisation: sealed and guarded" check="skip release">
+
+```csharp
+using System.Diagnostics;
+
+Shape[] shapes = Enumerable.Range(0, 1000).Select(i => (Shape)new Circle(i)).ToArray();
+Circle[] circles = shapes.Cast<Circle>().ToArray();
+
+double Time(Func<double> f) { for (int w = 0; w < 50; w++) f(); var sw = Stopwatch.StartNew(); for (int r = 0; r < 2000; r++) f(); return sw.Elapsed.TotalMilliseconds; }
+
+double viaBase = Time(() => { double s = 0; foreach (var sh in shapes) s += sh.Area(); return s; });
+double viaSealed = Time(() => { double s = 0; foreach (var c in circles) s += c.Area(); return s; });
+
+Console.WriteLine($"virtual call through Shape:  {viaBase,6:0.0} ms");
+Console.WriteLine($"call on sealed Circle:       {viaSealed,6:0.0} ms");
+Console.WriteLine("PGO saw that every Shape was a Circle and added a fast path, so the gap is small.");
+
+abstract class Shape { public abstract double Area(); }
+sealed class Circle(double r) : Shape { public override double Area() => 3.14159 * r * r; }
+```
+
+```text
+virtual call through Shape:    38.3 ms
+call on sealed Circle:         35.4 ms
+PGO saw that every Shape was a Circle and added a fast path, so the gap is small.
+```
+
+</Run>
+
+Calling through `Circle`, which is `sealed`, the JIT knows exactly which `Area` runs, so it calls it directly and inlines it. Calling through `Shape` would normally need the method-table lookup from Core 7, but dynamic PGO recorded that every object was a `Circle` and compiled "if it's a Circle, run Circle.Area inline; otherwise do the virtual call". Mark classes `sealed` when you don't intend them to be inherited from; it's free information for the JIT.
+
+<Run title="4. Bounds checks" check="skip release">
+
+```csharp
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+int[] data = Enumerable.Range(0, 10_000).ToArray();
+int n = data.Length;
+double Time(Func<long> f) { for (int w = 0; w < 50; w++) f(); var sw = Stopwatch.StartNew(); for (int r = 0; r < 5000; r++) f(); return sw.Elapsed.TotalMilliseconds; }
+
+double provable = Time(() => SumLength(data));
+double unknown = Time(() => SumCount(data, n));
+double span = Time(() => SumSpan(data));
+
+Console.WriteLine($"i < data.Length : {provable,6:0.0} ms   (checks removed)");
+Console.WriteLine($"i < count       : {unknown,6:0.0} ms   (a check on every access)");
+Console.WriteLine($"foreach on span : {span,6:0.0} ms");
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static long SumLength(int[] a) { long s = 0; for (int i = 0; i < a.Length; i++) s += a[i]; return s; }
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static long SumCount(int[] a, int count) { long s = 0; for (int i = 0; i < count; i++) s += a[i]; return s; }
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static long SumSpan(ReadOnlySpan<int> a) { long s = 0; foreach (int x in a) s += x; return s; }
+```
+
+```text
+i < data.Length :   47.3 ms   (checks removed)
+i < count       :   50.7 ms   (a check on every access)
+foreach on span :   48.2 ms
+```
+
+</Run>
+
+When the loop runs to `a.Length`, the JIT proves `a[i]` is always in range and drops the check. With an unrelated `count`, it has to check every time (or clone the loop with one check up front, which it often does). The differences here are small on a modern CPU because the checks are predicted perfectly, but in tight numeric code they add up and they block vectorisation.
+
+<Run title="5. static readonly becomes a constant">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+Console.WriteLine($"logging enabled: {Config.Verbose}");
+long total = 0;
+for (int i = 0; i < 1000; i++) total += Compute(i);
+Console.WriteLine(total);
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static long Compute(int x)
+{
+    if (Config.Verbose) Console.WriteLine($"computing {x}");   // at Tier 1, this whole branch disappears
+    return x * 2L;
+}
+
+static class Config
+{
+    public static readonly bool Verbose = Environment.GetEnvironmentVariable("APP_VERBOSE") == "1";
+}
+```
+
+```text
+logging enabled: False
+999000
+```
+
+</Run>
+
+`Verbose` is read from the environment once, at startup. By the time `Compute` is recompiled at Tier 1 the class constructor has run, so the JIT treats `Verbose` as the constant `false` and deletes the `if` entirely. A `static readonly` feature flag costs nothing once the program is warm; a plain `static` field (which could change) would be checked every time.
+
+## <span class="sec-tag">The project</span>Watch a method get recompiled
+
+On your own computer, the runtime will print the machine code it generates for any method you name. This program calls a small method enough times to get it promoted:
+
+```csharp
+using System.Runtime.CompilerServices;
+
+int total = 0;
+for (int round = 0; round < 5; round++)
+{
+    for (int i = 0; i < 1000; i++) total += Square(i);
+    Thread.Sleep(200);
+}
+Console.WriteLine(total);
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static int Square(int n) => n * n;
+```
+
+Run it with the JIT's disassembly switched on (PowerShell: `$env:DOTNET_JitDisasm="*Square*"; dotnet run -c Release`):
+
+```text
+DOTNET_JitDisasm="*Square*" dotnet run -c Release
+```
+
+It prints `Square` three times, once per compilation:
+
+```text
+; Assembly listing for method Program:<<Main>$>g__Square|0_0(int):int (Tier0)
+; Tier0 code
+; rbp based frame
+; compiling with minopt
+
+G_M000_IG01:
+       push     rbp
+       sub      rsp, 16
+       lea      rbp, [rsp+0x10]
+       mov      dword ptr [rbp-0x04], edi
+
+G_M000_IG02:
+       mov      eax, dword ptr [rbp-0x04]
+       imul     eax, dword ptr [rbp-0x04]
+
+G_M000_IG03:
+       add      rsp, 16
+       pop      rbp
+       ret
+; Total bytes of code 26
+
+; Assembly listing for method Program:<<Main>$>g__Square|0_0(int):int (Instrumented Tier0)
+; ... the same 26 bytes, now counted as a candidate for promotion ...
+
+; Assembly listing for method Program:<<Main>$>g__Square|0_0(int):int (Tier1)
+; Tier1 code
+; optimized code
+; optimized using Synthesized PGO
+
+G_M000_IG01:
+
+G_M000_IG02:
+       mov      eax, edi
+       imul     eax, edi
+
+G_M000_IG03:
+       ret
+; Total bytes of code 6
+```
+
+Read the two versions side by side. Tier 0 builds a stack frame, stores the argument (which arrived in register `edi`) to memory, then reads it back twice to multiply. Tier 1 multiplies the register by itself and returns: 6 bytes instead of 26, and no memory traffic. The method's name, `<<Main>$>g__Square|0_0`, is how the compiler names a local function inside top-level statements (Core 8).
+
+You can see the same thing without installing anything: open any program on this site with **Open in Compiler Explorer**, and add an assembly view for the `.NET 10` compiler. Try `DOTNET_JitDisasm="*"` on a small program too (it prints everything), and `DOTNET_TieredCompilation=0` to compile everything fully optimised from the start, then time the startup difference.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why does the JIT first compile methods with almost no optimisation?", o:["It can't optimise","Optimising everything up front would slow startup; most methods run only a few times","Tier 0 code is faster","To save memory forever"], a:1, w:"Hot methods are recompiled at Tier 1 later."},
+{q:"What does dynamic PGO do?", o:["Profiles your code with a separate tool","Records which types and branches actually occur, then optimises for them at Tier 1","Removes unused code at publish","Compiles ahead of time"], a:1, w:"For example, it adds a fast path for the type a virtual call usually sees."},
+{q:"How does marking a class sealed help performance?", o:["It doesn't","The JIT knows no subclass can override its methods, so it can call them directly and inline them","It makes objects smaller","It disables the GC for it"], a:1, w:"That's devirtualisation without needing a profile."},
+{q:"A method is called once but contains a loop that runs for minutes. How does it get optimised?", o:["It never does","On-stack replacement jumps into optimised code in the middle of the running loop","Tier 1 compiles it after 30 calls","Only with Native AOT"], a:1, w:"OSR patchpoints in loops trigger it."},
+{q:"What's the main difference between ReadyToRun and Native AOT?", o:["None","ReadyToRun ships precompiled code but keeps the JIT for later tiers; Native AOT has no JIT at all","ReadyToRun is Linux only","Native AOT is slower to start"], a:1, w:"ReadyToRun speeds startup and still gets Tier 1 code for hot methods."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>The cost of not warming up
+
+Time a method's first call and its thousandth call with `Stopwatch` ticks, and print the ratio. Explain the difference.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="First call versus warm call" check="skip release">
+
+```csharp
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+long T(Action a) { var sw = Stopwatch.StartNew(); a(); return sw.ElapsedTicks; }
+
+long first = T(() => Parse("12,34,56,78,90"));
+for (int i = 0; i < 2000; i++) Parse("12,34,56,78,90");
+Thread.Sleep(200);
+for (int i = 0; i < 2000; i++) Parse("12,34,56,78,90");
+long warm = T(() => Parse("12,34,56,78,90"));
+Console.WriteLine($"first call: {first} ticks, warm call: {warm} ticks, about {first / Math.Max(warm, 1)}x slower the first time");
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static int Parse(string s) => s.Split(',').Sum(int.Parse);
+```
+
+```text
+first call: 3625800 ticks, warm call: 162698 ticks, about 22x slower the first time
+```
+
+</Run>
+
+The first call pays for JIT-compiling `Parse`, the lambda, and parts of `Split` and `Sum` that weren't precompiled, plus loading and initialising types. A warm call runs Tier 1 code with everything ready. This is why serverless functions and command-line tools care so much about ReadyToRun and Native AOT.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Help the JIT
+
+Which change would most help the JIT in each case? (a) A `Shape` hierarchy where `Circle` and `Square` are never subclassed. (b) A config flag read in a hot path from a `static bool` field set once at startup. (c) A loop `for (int i = 0; i < count; i++) total += values[i];` where `count` always equals `values.Length`. (d) A two-line helper the profiler shows is called 50 million times and not inlined.
+
+<details>
+<summary>Show the answer</summary>
+
+- (a) Mark `Circle` and `Square` `sealed`.
+- (b) Make it `static readonly`, so Tier 1 folds it into a constant and removes the dead branch.
+- (c) Loop to `values.Length` (or `foreach` over a span) so the bounds check can be removed.
+- (d) Check why it isn't inlined first (too large? has exception handling?). If it's small and hot, `[MethodImpl(MethodImplOptions.AggressiveInlining)]`, then measure.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Native AOT trade-offs
+
+You publish a web API with Native AOT. Startup drops from 300 ms to 20 ms, but a load test shows throughput 10% lower than the JIT version. Why might that be, and when would you accept it?
+
+<details>
+<summary>Show the answer</summary>
+
+Native AOT compiles everything once, up front, without knowing how the program will behave: no dynamic PGO, so no guarded devirtualisation based on real types, no folding of `static readonly` values set at startup, and code generated for a baseline CPU rather than the exact one it runs on. The JIT version starts slower but then optimises for the actual workload and machine.
+
+Accept it when startup and memory matter more than peak throughput: serverless functions, containers that scale up and down often, command-line tools, many small services packed onto one machine. Keep the JIT for long-running services where steady-state speed matters most.
+
+</details>
+</div>
