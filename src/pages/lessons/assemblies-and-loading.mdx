@@ -1,0 +1,416 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Assemblies and loading"
+track: k
+module: k11
+meta: about 55 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Every .dll your program uses is an assembly, and something has to find it, check its name and version, and load it, usually the first time a method needs one of its types. This lesson follows that process, shows the hook you get when loading fails, builds assemblies in memory, loads two versions of the same one side by side, unloads them again, and explains what trimming, single-file and native AOT change."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Rooms for assemblies
+
+<Fig name="k11-loading" wide caption="Every loaded assembly belongs to a load context. The default context holds the runtime, your app and its dependencies. A plugin host gives each plugin a context of its own, so plugins can use different versions of the same library, and a collectible context can be unloaded as a whole." />
+
+Three ideas carry this lesson:
+
+1. **Assemblies load lazily.** Starting your app loads a handful of assemblies. Each further one is loaded the first time the JIT compiles a method that needs one of its types.
+2. **An assembly's name is its identity.** Name, version, culture and public key token together say which assembly is wanted, and a load context holds at most one assembly per simple name.
+3. **`AssemblyLoadContext` is the unit of isolation and unloading.** You can't unload one assembly, but you can unload a collectible context with everything loaded into it, once nothing refers to it.
+
+## <span class="sec-tag">The theory</span>Finding, loading and isolating
+
+### What an assembly is
+
+An assembly is a file (usually `.dll`) in the PE format with a *manifest*: its name and version, the list of assemblies it references, the types it defines, and the types it *forwards* to other assemblies. Your project's references become entries like `System.Runtime, Version=10.0.0.0, PublicKeyToken=b03f5f7f11d50a3a`.
+
+### How the runtime finds one
+
+When the JIT needs a type from an assembly that isn't loaded yet, the runtime asks the load context of the *requesting* assembly to load it:
+
+1. If the context has already loaded an assembly with that name, it's reused.
+2. The **default context** looks in the *trusted platform assemblies* list: the runtime's own files and your app's dependencies, as described in `YourApp.deps.json`.
+3. A custom context's `Load` override gets a chance; returning `null` falls back to the default context.
+4. If all of that fails, the `Resolving` event fires, and finally a `FileNotFoundException` is thrown at the point where the code needed the type.
+
+### Versions and unification
+
+.NET (unlike .NET Framework) has no global assembly cache and no binding redirects. Within one context, one version of each assembly wins: the build picks the highest version any dependency asked for, and older requests are satisfied by it. To run two versions of a library side by side, you need two contexts.
+
+### Plugins and unloading
+
+A plugin host loads each plugin into its own `AssemblyLoadContext` and shares only the *contract* assembly (the interfaces) from the default context, so a plugin object can be used through the host's interface. If the context is created with `isCollectible: true`, calling `Unload()` lets the GC reclaim every assembly, type and JIT-compiled method in it, once no object, type or delegate from it is still referenced.
+
+### Single-file, trimming and native AOT
+
+- **Single-file** publishing bundles your assemblies into one executable. They still load as assemblies, but `Assembly.Location` is empty, so code that looks for files next to its own `.dll` breaks.
+- **Trimming** removes code the build can prove is unused. Reflection on names it can't see (`Type.GetType("Some.Type")`, `Assembly.Load`) defeats that proof, so such APIs carry `[RequiresUnreferencedCode]`, and the analyzer warns.
+- **Native AOT** compiles everything to machine code at build time. There's no JIT, so `Reflection.Emit`, loading new assemblies at run time and some generic patterns can't work there. `[RequiresDynamicCode]` marks those APIs.
+
+<Callout kind="core">
+Your code says <code>System.Runtime</code>, but <code>string</code> lives in <code>System.Private.CoreLib</code>. Reference assemblies like System.Runtime contain mostly <em>type forwarders</em>: entries saying "this type is really over there". That indirection is what lets the runtime move types between its own assemblies without breaking a single compiled program, and it's why a library built against .NET 8 runs unchanged on .NET 10.
+</Callout>
+
+## <span class="sec-tag">The code</span>Loading, watched closely
+
+<Run title="1. Assemblies load when a method first needs them">
+
+```csharp
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+
+Console.WriteLine($"System.Text.Json loaded at start: {IsLoaded("System.Text.Json")}");
+UseJson();                                               // first method that touches a JSON type
+Console.WriteLine($"System.Text.Json loaded now:      {IsLoaded("System.Text.Json")}");
+
+var core = typeof(object).Assembly;
+Console.WriteLine($"object lives in {core.GetName().Name}, context '{AssemblyLoadContext.GetLoadContext(core)!.Name}'");
+Console.WriteLine($"this program is in context '{AssemblyLoadContext.GetLoadContext(typeof(Program).Assembly)!.Name}'");
+
+static bool IsLoaded(string name) =>
+    AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name == name);
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static void UseJson() =>
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { loaded = "on first use" }));
+```
+
+```text
+System.Text.Json loaded at start: False
+{"loaded":"on first use"}
+System.Text.Json loaded now:      True
+object lives in System.Private.CoreLib, context 'Default'
+this program is in context 'Default'
+```
+
+</Run>
+
+The JSON library wasn't loaded until `UseJson` was compiled, because only then did the JIT need one of its types. That's why `UseJson` is a separate method: if `Main` itself used JSON, it would be loaded before `Main` ran, as in Core 1. Lazy loading keeps start-up fast for code paths you never take.
+
+<Run title="2. Names, versions and forwarders">
+
+```csharp
+using System.Reflection;
+
+var name = typeof(object).Assembly.GetName();
+Console.WriteLine($"name:    {name.Name}");
+Console.WriteLine($"version: {name.Version}");
+Console.WriteLine($"token:   {Convert.ToHexString(name.GetPublicKeyToken()!).ToLowerInvariant()}");
+
+var runtime = Assembly.Load("System.Runtime");          // the assembly your code was compiled against
+Type[] forwarded = runtime.GetForwardedTypes();
+Console.WriteLine($"System.Runtime defines {runtime.GetTypes().Length} types and forwards {forwarded.Length:N0}");
+
+var str = forwarded.First(t => t.FullName == "System.String");
+Console.WriteLine($"string is forwarded to {str.Assembly.GetName().Name}");
+```
+
+```text
+name:    System.Private.CoreLib
+version: 10.0.0.0
+token:   7cec85d7bea7798e
+System.Runtime defines 0 types and forwards 935
+string is forwarded to System.Private.CoreLib
+```
+
+</Run>
+
+`System.Runtime` is empty: hundreds of forwarders and no types of its own. Your compiled code names `System.Runtime`, the runtime follows the forwarder, and `string` is found in `System.Private.CoreLib`. The version and public key token are part of the name: an assembly asking for a different token gets a different assembly, or none.
+
+<Run title="3. When an assembly can't be found">
+
+```csharp
+using System.Reflection;
+using System.Runtime.Loader;
+
+AssemblyLoadContext.Default.Resolving += (context, wanted) =>
+{
+    Console.WriteLine($"Resolving: context '{context.Name}' couldn't find {wanted.Name} {wanted.Version}");
+    return null;                                          // we can't help either: loading fails
+};
+
+try
+{
+    Assembly.Load(new AssemblyName("Acme.Billing, Version=3.1.0.0"));
+}
+catch (FileNotFoundException e)
+{
+    Console.WriteLine($"FileNotFoundException for {new AssemblyName(e.FileName!).Name}");
+}
+```
+
+```text
+Resolving: context 'Default' couldn't find Acme.Billing 3.1.0.0
+FileNotFoundException for Acme.Billing
+```
+
+</Run>
+
+`Resolving` is the last chance hook: a host can look in a plugins folder, download something, or return an assembly it already has. In a normal app, this exception means a dependency is missing from the publish output or from `deps.json`, and it's thrown where the code first needed the type, not at start-up.
+
+<Run title="4. An assembly built in memory" check="nowarn">
+
+```csharp
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.Loader;
+
+byte[] image = Build("Greeter", new Version(1, 0, 0, 0), "hello from Greeter 1.0");
+Console.WriteLine($"built a {image.Length:N0}-byte assembly in memory");
+
+var asm = AssemblyLoadContext.Default.LoadFromStream(new MemoryStream(image));
+object greeter = Activator.CreateInstance(asm.GetType("Greeting")!)!;
+Console.WriteLine(asm.GetType("Greeting")!.GetMethod("Say")!.Invoke(greeter, null));
+
+try
+{
+    byte[] v2 = Build("Greeter", new Version(2, 0, 0, 0), "hello from Greeter 2.0");
+    AssemblyLoadContext.Default.LoadFromStream(new MemoryStream(v2));
+}
+catch (FileLoadException e)
+{
+    Console.WriteLine($"loading Greeter 2.0 into the same context failed: {e.GetType().Name}");
+}
+
+static byte[] Build(string name, Version version, string message)
+{
+    var ab = new PersistedAssemblyBuilder(new AssemblyName(name) { Version = version }, typeof(object).Assembly);
+    var tb = ab.DefineDynamicModule(name).DefineType("Greeting", TypeAttributes.Public);
+    tb.DefineDefaultConstructor(MethodAttributes.Public);
+    var il = tb.DefineMethod("Say", MethodAttributes.Public, typeof(string), Type.EmptyTypes).GetILGenerator();
+    il.Emit(OpCodes.Ldstr, message);
+    il.Emit(OpCodes.Ret);
+    tb.CreateType();
+    var ms = new MemoryStream();
+    ab.Save(ms);                                      // a real PE file, like the C# compiler writes
+    return ms.ToArray();
+}
+```
+
+```text
+built a 2,048-byte assembly in memory
+hello from Greeter 1.0
+loading Greeter 2.0 into the same context failed: FileLoadException
+```
+
+</Run>
+
+`PersistedAssemblyBuilder` writes a real `.dll` image, the same format the C# compiler produces, here with one class written in IL from Core 2. The default context accepted version 1.0 and refused 2.0, because it already holds an assembly named `Greeter`. One name, one assembly, per context.
+
+## <span class="sec-tag">The project</span>A plugin host that loads and unloads plugins
+
+The host defines a contract, `IPlugin`. Each plugin is an assembly with a class that implements it. The host loads each plugin into its own collectible context, shares only the contract assembly with it, calls it through the interface, then unloads it and checks that the GC really reclaimed the context. Both plugins are called `Greeter`, in different versions, which the default context just refused.
+
+<Run title="5. Plugins side by side, then unloaded" check="nowarn">
+
+```csharp
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+
+byte[] v1 = PluginFactory.Build("Greeter", new Version(1, 0, 0, 0), "hello from Greeter 1.0");
+byte[] v2 = PluginFactory.Build("Greeter", new Version(2, 0, 0, 0), "hello from Greeter 2.0");
+
+var (weak1, said1) = Host.LoadRunUnload("plugin-a", v1);
+var (weak2, said2) = Host.LoadRunUnload("plugin-b", v2);
+Console.WriteLine(said1);
+Console.WriteLine(said2);
+
+for (int i = 0; i < 10 && (weak1.IsAlive || weak2.IsAlive); i++)
+{
+    GC.Collect();
+    GC.WaitForPendingFinalizers();                     // unloading finishes over a couple of collections
+}
+Console.WriteLine($"both contexts reclaimed by the GC: {!weak1.IsAlive && !weak2.IsAlive}");
+
+public interface IPlugin { string Run(); }              // the contract, in the host's assembly
+
+static class Host
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]            // so no hidden local keeps the context alive
+    public static (WeakReference, string) LoadRunUnload(string name, byte[] image)
+    {
+        var context = new PluginContext(name);
+        Assembly asm = context.LoadFromStream(new MemoryStream(image));
+        var plugin = (IPlugin)Activator.CreateInstance(asm.GetType("Plugin")!)!;
+        string said = $"{context.Name}: Greeter {asm.GetName().Version} says \"{plugin.Run()}\"";
+        context.Unload();                                  // starts unloading once nothing refers to it
+        return (new WeakReference(context), said);
+    }
+}
+
+sealed class PluginContext(string name) : AssemblyLoadContext(name, isCollectible: true)
+{
+    // Share the contract with the host; everything else the plugin needs loads into this context.
+    protected override Assembly? Load(AssemblyName wanted) =>
+        wanted.Name == typeof(IPlugin).Assembly.GetName().Name ? typeof(IPlugin).Assembly : null;
+}
+
+static class PluginFactory
+{
+    // Stands in for "compile a plugin project": builds an assembly with a class Plugin : IPlugin.
+    public static byte[] Build(string name, Version version, string message)
+    {
+        var ab = new PersistedAssemblyBuilder(new AssemblyName(name) { Version = version }, typeof(object).Assembly);
+        var tb = ab.DefineDynamicModule(name).DefineType("Plugin", TypeAttributes.Public, typeof(object), [typeof(IPlugin)]);
+        tb.DefineDefaultConstructor(MethodAttributes.Public);
+        var run = tb.DefineMethod("Run",
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.NewSlot | MethodAttributes.Final,
+            typeof(string), Type.EmptyTypes);
+        var il = run.GetILGenerator();
+        il.Emit(OpCodes.Ldstr, message);
+        il.Emit(OpCodes.Ret);
+        tb.DefineMethodOverride(run, typeof(IPlugin).GetMethod(nameof(IPlugin.Run))!);
+        tb.CreateType();
+        var ms = new MemoryStream();
+        ab.Save(ms);
+        return ms.ToArray();
+    }
+}
+```
+
+```text
+plugin-a: Greeter 1.0.0.0 says "hello from Greeter 1.0"
+plugin-b: Greeter 2.0.0.0 says "hello from Greeter 2.0"
+both contexts reclaimed by the GC: True
+```
+
+</Run>
+
+Two assemblies with the same name, in two versions, ran in one process, and both were then reclaimed. The cast to `IPlugin` works only because the plugin's reference to the host assembly was resolved to the *same* host assembly: if each context had loaded its own copy of the contract, the runtime would see two different `IPlugin` types and the cast would fail with an `InvalidCastException` that's very confusing the first time you meet it.
+
+In a real host, plugins are `.dll` files in folders, and `AssemblyDependencyResolver` reads each plugin's `deps.json` to find its private dependencies. Unloading fails silently if anything keeps a reference: an event handler, a static cache, a thread still running plugin code. The `WeakReference` check above is how you test for that.
+
+<Run title="6. What trimming and AOT care about" check="nowarn">
+
+```csharp
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+
+Console.WriteLine($"dynamic code supported: {RuntimeFeature.IsDynamicCodeSupported}");   // false under native AOT
+Console.WriteLine($"dynamic code compiled:  {RuntimeFeature.IsDynamicCodeCompiled}");
+Console.WriteLine($"Assembly.Location set:  {typeof(Program).Assembly.Location.Length > 0}");   // false in single-file
+
+// Trim-safe: the compiler can see exactly which type is needed.
+Console.WriteLine(Create<System.Text.StringBuilder>().GetType().Name);
+
+// Not trim-safe: only a string names the type, so a trimmer can't know to keep it.
+Type? byName = Type.GetType("System.Text.StringBuilder");
+Console.WriteLine(byName?.Name ?? "removed by trimming");
+
+static T Create<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] T>()
+    => Activator.CreateInstance<T>();
+```
+
+```text
+dynamic code supported: True
+dynamic code compiled:  True
+Assembly.Location set:  True
+StringBuilder
+StringBuilder
+```
+
+</Run>
+
+Both lines print the same thing here because nothing has been trimmed. The difference is what the build can prove. The `[DynamicallyAccessedMembers]` annotation tells the trimmer "keep the parameterless constructor of whatever T is"; a string passed to `Type.GetType` can't be followed unless it's a literal the analyzer recognises. Built with the trim and AOT analyzers on (as .NET 10's single-file `dotnet run` apps are), the plugin host above earns warnings like these, which are telling the truth:
+
+```text
+warning IL2026: Using member 'System.Runtime.Loader.AssemblyLoadContext.LoadFromStream(Stream)' which has
+  'RequiresUnreferencedCodeAttribute' can break functionality when trimming application code.
+  Types and members the loaded assembly depends on might be removed.
+warning IL2072: 'type' argument does not satisfy 'DynamicallyAccessedMemberTypes.PublicParameterlessConstructor'
+  in call to 'System.Activator.CreateInstance(Type)'.
+```
+
+A plugin host is exactly the kind of program that can't be trimmed or AOT-compiled: it loads code nobody could see at build time.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"When is a referenced assembly normally loaded?", o:["When the program starts","The first time the JIT compiles a method that needs one of its types","When the project is built","Only when Assembly.Load is called"], a:1, w:"Loading is lazy, which is why moving code into a separate method can delay a load."},
+{q:"Why does your code reference System.Runtime when string is in System.Private.CoreLib?", o:["A bug","System.Runtime holds type forwarders pointing to where the types really live","They're the same file","CoreLib is only for Windows"], a:1, w:"Forwarders let the runtime move types without breaking compiled code."},
+{q:"How do you run two versions of the same library in one process?", o:["Binding redirects","Load each into its own AssemblyLoadContext","Rename one of them","You can't"], a:1, w:"A context holds at most one assembly per name."},
+{q:"A plugin's context won't unload. What's the most likely cause?", o:["Unload is asynchronous by design and never finishes","Something still references an object, type or delegate from the plugin","Plugins can't be unloaded","The GC is disabled"], a:1, w:"Events, static caches and running threads are the usual culprits; test with a WeakReference."},
+{q:"Why does Type.GetType(\"Some.Type\") produce a trimming warning?", o:["It's slow","The trimmer can't tell from a string which type to keep, so it might remove it","It's obsolete","It only works on Windows"], a:1, w:"Use typeof, generics or [DynamicallyAccessedMembers] so the build can see what's needed."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Find what's loaded where
+
+List every loaded assembly grouped by load context, with its version, sorted by name. Then load a plugin from program 5 and list again to see the new context appear.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Assemblies by context">
+
+```csharp
+using System.Runtime.Loader;
+
+foreach (var context in AssemblyLoadContext.All)
+{
+    var names = context.Assemblies.Select(a => a.GetName()).OrderBy(n => n.Name).ToList();
+    Console.WriteLine($"{context.Name} ({(context.IsCollectible ? "collectible" : "permanent")}): {names.Count} assemblies");
+    foreach (var n in names.Where(n => n.Name!.StartsWith("System.Private") || n.Name == "System.Runtime"))
+        Console.WriteLine($"  {n.Name} {n.Version}");
+}
+```
+
+```text
+Default (permanent): 7 assemblies
+  System.Private.CoreLib 10.0.0.0
+  System.Runtime 10.0.0.0
+```
+
+</Run>
+
+Adding a `PluginContext` from program 5 before the loop makes a second, collectible context appear with just `Greeter` in it.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Make unloading fail
+
+Change program 5 so that the host subscribes to an event on the plugin, or stores the plugin in a static list, and show that `weak.IsAlive` stays `true` however many collections you run. Then fix it.
+
+<details>
+<summary>Show the idea</summary>
+
+Add `static readonly List<IPlugin> cache = new();` to `Host` and `cache.Add(plugin);` before `context.Unload()`. The context stays alive because the cached object's type lives in the plugin assembly, and a type keeps its whole context. Calling `cache.Clear()` before the collection loop lets the context go. This is the most common unloading bug in real plugin hosts: something long-lived holds one object from the plugin.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Which apps can be native AOT?
+
+For each, say whether it can be published with native AOT, and why.
+
+1. A command-line tool that reads a CSV file and prints totals.
+2. An app that loads plugins from a folder.
+3. A web API that serialises its models with `System.Text.Json` source generation.
+4. A scripting tool that compiles user-written C# at run time.
+
+<details>
+<summary>Show the answer</summary>
+
+1. **Yes.** Plain code with no run-time loading or emitting is the ideal case.
+2. **No.** It loads assemblies nobody could see at build time, and there's no JIT to run them.
+3. **Yes.** The source generator (Advanced 13) writes the serialisation code at build time, so no reflection is needed. ASP.NET Core minimal APIs support AOT on this basis.
+4. **No.** Compiling and running new code needs the JIT or an interpreter, which native AOT leaves out.
+
+</details>
+</div>
