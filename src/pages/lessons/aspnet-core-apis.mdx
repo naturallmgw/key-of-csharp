@@ -1,0 +1,510 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Web APIs with ASP.NET Core"
+track: u
+module: u5
+meta: about 55 minutes · 4 programs · a complete API · 5-question quiz · 3 exercises
+lede: "ASP.NET Core is how most C# runs on servers. A request arrives, passes through a pipeline of middleware, is matched to an endpoint, and the endpoint's parameters are filled in from the URL, the JSON body and a dependency-injection container. This lesson builds each of those pieces in plain C# so you can see how they work, then writes a complete high-score API for your game, with validation and proper error responses, and tests it with real requests."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A request's journey
+
+<Fig name="u5-pipeline" wide caption="Each piece of middleware can do work before and after the rest of the pipeline, or answer the request itself and stop it going further. Routing picks the endpoint; the endpoint's parameters come from the route, the query string, the body and the services container." />
+
+Three ideas carry this lesson:
+
+1. **Middleware is a chain of delegates.** Each one gets the request and a `next` function. It can work before calling `next`, after it returns, or not call it at all. Logging, error handling, authentication and compression are all middleware.
+2. **Dependency injection builds your objects.** You register services (`AddSingleton`, `AddScoped`, `AddTransient`) once at start-up, and ASP.NET Core constructs whatever each endpoint asks for, with the right lifetime. Code asks for an `IScoreStore` and never decides which class it gets.
+3. **An endpoint is just a method.** Minimal APIs map a URL and an HTTP method to a lambda. Its parameters are bound for you, its return value is written as JSON, and `Results.*` helpers make status codes explicit.
+
+## <span class="sec-tag">The theory</span>Hosting, routing, DI and validation
+
+### Program.cs
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);   // configuration, logging, DI container
+builder.Services.AddSingleton<IScoreStore, InMemoryScoreStore>();
+var app = builder.Build();                          // the container is now fixed
+app.UseExceptionHandler();                          // middleware, in order
+app.MapGet("/scores/{game}", (string game, IScoreStore store) => store.Top(game, 10));
+app.Run();                                          // start Kestrel, the web server, and wait
+```
+
+Everything before `Build()` configures services; everything after it configures the pipeline. **Order matters** for middleware: the exception handler must come first so it can catch errors from everything after it.
+
+### Routing and binding
+
+A route template such as `/scores/{game}` captures `game` from the path. Parameters are bound by name and type: route values and query-string values for simple types (`int top` from `?top=5`), the JSON body for a complex type (a record), and services from DI for registered interfaces. Constraints like `{id:int}` make a route match only certain values.
+
+### Lifetimes
+
+| Lifetime | One instance per | Use for |
+|---|---|---|
+| Singleton | application | stateless services, caches, in-memory stores (must be thread-safe) |
+| Scoped | request | a database context (Applied 6), per-request user info |
+| Transient | every time it's asked for | small, cheap, stateless helpers |
+
+A singleton must never hold on to a scoped service: it would keep one request's object alive for every later request.
+
+### Results, errors and validation
+
+Return `Results.Ok(value)`, `Results.Created(url, value)`, `Results.NotFound()`, `Results.ValidationProblem(errors)` and friends to choose the status code. `AddProblemDetails()` makes errors come back as the standard `application/problem+json` format. In .NET 10, `AddValidation()` checks DataAnnotations attributes (`[Required]`, `[Range]`, `[StringLength]`) on endpoint parameters and returns a 400 with every problem listed, before your code runs.
+
+### Configuration
+
+`appsettings.json`, `appsettings.Development.json`, environment variables and command-line arguments are layered into one `IConfiguration`. Bind a section to a class with `builder.Services.Configure<ScoreOptions>(builder.Configuration.GetSection("Scores"))` and ask for `IOptions<ScoreOptions>`.
+
+<Callout kind="core">
+Kestrel handles each request on a thread-pool thread, and many requests run at the same moment. That's why everything from Core 9 and 10 applies directly: a singleton is shared by every concurrent request, so its state needs a lock or concurrent collection, and blocking a request thread with <code>.Result</code> or <code>Thread.Sleep</code> starves the pool for everyone else. ASP.NET Core has no <code>SynchronizationContext</code>, so <code>await</code> continues on any pool thread and <code>ConfigureAwait(false)</code> changes nothing.
+</Callout>
+
+## <span class="sec-tag">The code</span>The machinery, built by hand
+
+ASP.NET Core can't run in the browser, so these programs build small working versions of its parts in plain C#.
+
+<Run title="1. A middleware pipeline from delegates">
+
+```csharp
+var app = new MiniApp();
+
+app.Use(async (ctx, next) =>                              // 1. error handler: wraps everything after it
+{
+    try { await next(ctx); }
+    catch (Exception e) { ctx.Status = 500; ctx.Body = $"error: {e.Message}"; }
+});
+app.Use(async (ctx, next) =>                              // 2. logging: before and after
+{
+    Console.WriteLine($"  -> {ctx.Path}");
+    await next(ctx);
+    Console.WriteLine($"  <- {ctx.Path} {ctx.Status}");
+});
+app.Use(async (ctx, next) =>                              // 3. a gate that can short-circuit
+{
+    if (ctx.Path.StartsWith("/admin")) { ctx.Status = 401; ctx.Body = "sign in first"; return; }
+    await next(ctx);
+});
+app.Run(ctx =>                                            // 4. the endpoint
+{
+    if (ctx.Path == "/boom") throw new InvalidOperationException("the endpoint failed");
+    ctx.Status = 200; ctx.Body = $"hello from {ctx.Path}";
+    return Task.CompletedTask;
+});
+
+foreach (var path in new[] { "/scores", "/admin/reset", "/boom" })
+{
+    var ctx = await app.Handle(path);
+    Console.WriteLine($"{path}: {ctx.Status} {ctx.Body}\n");
+}
+
+class Context(string path) { public string Path = path; public int Status = 404; public string Body = ""; }
+
+class MiniApp
+{
+    private readonly List<Func<Context, Func<Context, Task>, Task>> middleware = new();
+    private Func<Context, Task> endpoint = _ => Task.CompletedTask;
+
+    public void Use(Func<Context, Func<Context, Task>, Task> m) => middleware.Add(m);
+    public void Run(Func<Context, Task> e) => endpoint = e;
+
+    public async Task<Context> Handle(string path)
+    {
+        // Build the chain from the end: each piece of middleware wraps the one after it.
+        Func<Context, Task> pipeline = endpoint;
+        for (int i = middleware.Count - 1; i >= 0; i--)
+        {
+            var m = middleware[i];
+            var next = pipeline;
+            pipeline = ctx => m(ctx, next);
+        }
+        var context = new Context(path);
+        await pipeline(context);
+        return context;
+    }
+}
+```
+
+```text
+  -> /scores
+  <- /scores 200
+/scores: 200 hello from /scores
+
+  -> /admin/reset
+  <- /admin/reset 401
+/admin/reset: 401 sign in first
+
+  -> /boom
+/boom: 500 error: the endpoint failed
+```
+
+</Run>
+
+ASP.NET Core's `app.Use` works exactly like this: the pipeline is built once, from the last piece back to the first, into one nested delegate (Advanced 1). The gate answered `/admin/reset` itself, so the endpoint never ran; the error handler was outermost, so it caught the endpoint's exception and turned it into a 500. Notice that logging never printed its `<-` line for `/boom`: the exception flew straight through it. Real logging middleware puts its "after" work in a `finally` block for exactly this reason.
+
+<Run title="2. A dependency-injection container in fifty lines">
+
+```csharp
+var services = new Services();
+services.AddSingleton<IClock, SystemClock>();
+services.AddScoped<RequestInfo>();
+services.AddTransient<ScoreFormatter>();
+
+for (int request = 1; request <= 2; request++)
+{
+    using var scope = services.CreateScope();                // one scope per request
+    var a = scope.Get<ScoreFormatter>();
+    var b = scope.Get<ScoreFormatter>();
+    Console.WriteLine($"request {request}: formatters {a.Id}, {b.Id} | request info {a.Info.Id}, {b.Info.Id} | clock {a.Clock.Id}, {b.Clock.Id}");
+}
+
+interface IClock { int Id { get; } }
+class SystemClock : IClock { public int Id { get; } = Ids.Next(); }
+class RequestInfo { public int Id { get; } = Ids.Next(); }
+class ScoreFormatter(IClock clock, RequestInfo info)            // dependencies arrive through the constructor
+{
+    public int Id { get; } = Ids.Next();
+    public IClock Clock => clock;
+    public RequestInfo Info => info;
+}
+static class Ids { private static int next; public static int Next() => ++next; }
+
+enum Lifetime { Singleton, Scoped, Transient }
+
+class Services
+{
+    private readonly Dictionary<Type, (Type Impl, Lifetime Life)> map = new();
+    private readonly Dictionary<Type, object> singletons = new();
+
+    public void AddSingleton<TService, TImpl>() where TImpl : TService => map[typeof(TService)] = (typeof(TImpl), Lifetime.Singleton);
+    public void AddScoped<T>() => map[typeof(T)] = (typeof(T), Lifetime.Scoped);
+    public void AddTransient<T>() => map[typeof(T)] = (typeof(T), Lifetime.Transient);
+    public Scope CreateScope() => new(this);
+
+    public sealed class Scope(Services root) : IDisposable
+    {
+        private readonly Dictionary<Type, object> scoped = new();
+        public T Get<T>() => (T)Get(typeof(T));
+
+        private object Get(Type type)
+        {
+            var (impl, life) = root.map[type];
+            var cache = life switch { Lifetime.Singleton => root.singletons, Lifetime.Scoped => scoped, _ => null };
+            if (cache != null && cache.TryGetValue(type, out var existing)) return existing;
+
+            var ctor = impl.GetConstructors().Single();
+            var args = ctor.GetParameters().Select(p => Get(p.ParameterType)).ToArray();   // build dependencies first
+            var made = ctor.Invoke(args);
+            cache?.Add(type, made);
+            return made;
+        }
+
+        public void Dispose() { foreach (var o in scoped.Values) (o as IDisposable)?.Dispose(); }
+    }
+}
+```
+
+```text
+request 1: formatters 3, 4 | request info 2, 2 | clock 1, 1
+request 2: formatters 6, 7 | request info 5, 5 | clock 1, 1
+```
+
+</Run>
+
+Every formatter is new (transient), the two formatters in one request share a `RequestInfo` but the next request gets a new one (scoped), and the clock is the same object throughout (singleton). The real container is far more complete, but this is its core: a map from service type to implementation and lifetime, constructor parameters resolved recursively, and caches per lifetime.
+
+<Run title="3. Validation with DataAnnotations">
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+
+var attempts = new[]
+{
+    new NewScore("rally", "ana", 4200),
+    new NewScore("rally", "x", -5),
+    new NewScore("", "kiri", 99_999_999),
+};
+
+foreach (var score in attempts)
+{
+    var problems = new List<ValidationResult>();
+    bool ok = Validator.TryValidateObject(score, new ValidationContext(score), problems, validateAllProperties: true);
+    Console.WriteLine(ok ? $"valid: {score}" : $"invalid: {string.Join("; ", problems.Select(p => p.ErrorMessage))}");
+}
+
+record NewScore(
+    [property: Required, StringLength(20, MinimumLength = 1)] string Game,
+    [property: Required, StringLength(16, MinimumLength = 2)] string Player,
+    [property: Range(0, 10_000_000)] int Points);
+```
+
+```text
+valid: NewScore { Game = rally, Player = ana, Points = 4200 }
+invalid: The field Player must be a string with a minimum length of 2 and a maximum length of 16.; The field Points must be between 0 and 10000000.
+invalid: The Game field is required.; The field Points must be between 0 and 10000000.
+```
+
+</Run>
+
+These are the same attributes, and the same messages, that `AddValidation()` uses in the API below. Rules live next to the data they describe, and every error is reported at once instead of one per attempt.
+
+<Run title="4. Matching routes">
+
+```csharp
+var routes = new (string Template, string Name)[]
+{
+    ("/scores/{game}", "top scores"),
+    ("/scores/{game}/players/{player}", "one player's scores"),
+    ("/health", "health check"),
+};
+
+foreach (var path in new[] { "/scores/rally", "/scores/rally/players/ana", "/scores", "/health" })
+{
+    var match = routes.Select(r => (r.Name, Values: Match(r.Template, path))).FirstOrDefault(m => m.Values != null);
+    Console.WriteLine(match.Values is null
+        ? $"{path,-28} -> 404"
+        : $"{path,-28} -> {match.Name} {string.Join(", ", match.Values.Select(kv => $"{kv.Key}={kv.Value}"))}");
+}
+
+static Dictionary<string, string>? Match(string template, string path)
+{
+    string[] t = template.Trim('/').Split('/'), p = path.Trim('/').Split('/');
+    if (t.Length != p.Length) return null;
+    var values = new Dictionary<string, string>();
+    for (int i = 0; i < t.Length; i++)
+    {
+        if (t[i].StartsWith('{')) values[t[i].Trim('{', '}')] = p[i];       // a parameter: capture it
+        else if (!t[i].Equals(p[i], StringComparison.OrdinalIgnoreCase)) return null;   // a literal: must match
+    }
+    return values;
+}
+```
+
+```text
+/scores/rally                -> top scores game=rally
+/scores/rally/players/ana    -> one player's scores game=rally, player=ana
+/scores                      -> 404
+/health                      -> health check
+```
+
+</Run>
+
+The real router compiles all templates into a decision tree once, handles constraints and catch-alls, and picks the most specific match when several fit, but the result is the same: an endpoint plus a dictionary of route values that become your parameters.
+
+## <span class="sec-tag">The project</span>A high-score API for your game
+
+A complete API: post a score, get the top scores for a game, delete a game's scores. It uses a singleton store protected by a `Lock`, validation on the incoming record, problem-details errors, and a small custom middleware that adds an `X-Elapsed-Ms` header to every response. Create it with `dotnet new web -n HighScores` and replace `Program.cs` with this:
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+using System.Diagnostics;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton(TimeProvider.System);                 // the clock, so tests can fake it
+builder.Services.AddSingleton<IScoreStore, InMemoryScoreStore>();   // one store for the whole app
+builder.Services.AddProblemDetails();                               // errors as standard JSON
+builder.Services.AddValidation();                                   // checks [Required], [Range] on parameters
+
+var app = builder.Build();
+
+app.UseExceptionHandler();
+app.Use(async (context, next) =>                                    // custom middleware: time every request
+{
+    var started = Stopwatch.GetTimestamp();
+    context.Response.OnStarting(() =>
+    {
+        context.Response.Headers["X-Elapsed-Ms"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds.ToString("F2");
+        return Task.CompletedTask;
+    });
+    await next(context);
+});
+
+var scores = app.MapGroup("/scores");
+
+scores.MapGet("/{game}", (string game, IScoreStore store, int top = 10) =>
+    top is < 1 or > 100
+        ? Results.ValidationProblem(new Dictionary<string, string[]> { ["top"] = ["top must be between 1 and 100"] })
+        : Results.Ok(store.Top(game, top)));
+
+scores.MapPost("/", (NewScore score, IScoreStore store, ILogger<Program> log) =>
+{
+    var saved = store.Add(score);
+    log.LogInformation("{Player} scored {Points} in {Game}", saved.Player, saved.Points, saved.Game);
+    return Results.Created($"/scores/{saved.Game}", saved);
+});
+
+scores.MapDelete("/{game}", (string game, IScoreStore store) =>
+    store.Clear(game) ? Results.NoContent() : Results.NotFound());
+
+app.Run();
+
+public record NewScore(
+    [property: Required, StringLength(20, MinimumLength = 1)] string Game,
+    [property: Required, StringLength(16, MinimumLength = 2)] string Player,
+    [property: Range(0, 10_000_000)] int Points);
+
+public record Score(string Game, string Player, int Points, DateTimeOffset At);
+
+public interface IScoreStore
+{
+    Score Add(NewScore s);
+    IReadOnlyList<Score> Top(string game, int count);
+    bool Clear(string game);
+}
+
+public sealed class InMemoryScoreStore(TimeProvider clock) : IScoreStore
+{
+    private readonly Dictionary<string, List<Score>> byGame = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock gate = new();                       // requests run on many threads at once
+
+    public Score Add(NewScore s)
+    {
+        var score = new Score(s.Game, s.Player, s.Points, clock.GetUtcNow());
+        lock (gate)
+        {
+            if (!byGame.TryGetValue(s.Game, out var list)) byGame[s.Game] = list = new();
+            list.Add(score);
+        }
+        return score;
+    }
+
+    public IReadOnlyList<Score> Top(string game, int count)
+    {
+        lock (gate)
+            return byGame.TryGetValue(game, out var list)
+                ? list.OrderByDescending(x => x.Points).ThenBy(x => x.At).Take(count).ToList()
+                : [];
+    }
+
+    public bool Clear(string game) { lock (gate) return byGame.Remove(game); }
+}
+```
+
+The first version of this file forgot to register `TimeProvider`, which the store's constructor asks for. It built and started without complaint, and the first request failed with:
+
+```text
+System.InvalidOperationException: Unable to resolve service for type 'System.TimeProvider' while attempting to activate 'InMemoryScoreStore'.
+```
+
+That's the DI container from program 2 failing to find a constructor parameter. In the Development environment ASP.NET Core checks every registration at start-up and catches this before the first request; in Production it doesn't, so it's worth running locally in Development.
+
+With that fixed, `dotnet run` and some requests from another terminal (response headers trimmed):
+
+```text
+$ curl -i -X POST localhost:5080/scores/ -H 'Content-Type: application/json' -d '{"game":"rally","player":"ana","points":4200}'
+HTTP/1.1 201 Created
+Content-Type: application/json; charset=utf-8
+Location: /scores/rally
+X-Elapsed-Ms: 67.02
+
+{"game":"rally","player":"ana","points":4200,"at":"2026-12-21T17:23:15.5340311+00:00"}
+
+$ curl 'localhost:5080/scores/rally?top=2'          (after two more scores were posted)
+[{"game":"rally","player":"kiri","points":5100,"at":"2026-12-21T17:23:15.5852701+00:00"},
+ {"game":"rally","player":"ana","points":4200,"at":"2026-12-21T17:23:15.5340311+00:00"}]
+
+$ curl -i -X POST localhost:5080/scores/ -H 'Content-Type: application/json' -d '{"game":"rally","player":"x","points":-5}'
+HTTP/1.1 400 Bad Request
+Content-Type: application/problem+json
+
+{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"One or more validation errors occurred.","status":400,
+ "errors":{"Player":["The field Player must be a string with a minimum length of 2 and a maximum length of 16."],
+           "Points":["The field Points must be between 0 and 10000000."]}}
+
+$ curl -i 'localhost:5080/scores/rally?top=500'
+HTTP/1.1 400 Bad Request
+{"title":"One or more validation errors occurred.","status":400,"errors":{"top":["top must be between 1 and 100"]}}
+
+$ curl -i -X DELETE localhost:5080/scores/kart
+HTTP/1.1 404 Not Found
+```
+
+The first request took 67 ms because everything (routing tables, JSON serializers, the JIT) warms up on first use; later requests take about a millisecond. The server's log shows the structured messages from the `ILogger`: `ana scored 4200 in rally`.
+
+From Unity, post a score with `UnityWebRequest.Post(url, json, "application/json")` and `await` it with `Awaitable` (Applied 3). Applied 6 swaps the in-memory store for a real database, without changing a single endpoint, because they only know about `IScoreStore`.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why must UseExceptionHandler come before other middleware?", o:["It's faster","Middleware wraps what comes after it, so only an early handler can catch errors from later middleware and endpoints","It's alphabetical","It doesn't matter"], a:1, w:"The pipeline is nested: the first piece is the outermost."},
+{q:"Which lifetime should a database context have?", o:["Singleton","Scoped: one per request","Transient","Static"], a:1, w:"A context isn't thread-safe and tracks changes for one unit of work."},
+{q:"In MapGet(\"/scores/{game}\", (string game, int top, IScoreStore store) => ...), where does top come from?", o:["The route","The query string, e.g. ?top=5","The DI container","The JSON body"], a:1, w:"Simple types not in the route bind from the query string; registered services bind from DI."},
+{q:"What does AddValidation() do in .NET 10?", o:["Validates the JSON syntax only","Checks DataAnnotations attributes on parameters and returns a 400 listing every problem before your endpoint runs","Adds authentication","Validates the DI container"], a:1, w:"The endpoint only runs with valid input."},
+{q:"An in-memory singleton store uses a plain Dictionary with no lock. What goes wrong?", o:["Nothing; requests run one at a time","Concurrent requests modify it at once, which can corrupt it or lose writes","It uses too much memory","It's slower"], a:1, w:"Kestrel runs requests in parallel on the thread pool."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Add a middleware
+
+Add a middleware to program 1 that rejects any request whose path is longer than 30 characters with status 414, and put it where it protects the endpoint but is still logged.
+
+<details>
+<summary>Show the answer</summary>
+
+Insert it after the logging middleware and before the gate:
+
+```csharp
+app.Use(async (ctx, next) =>
+{
+    if (ctx.Path.Length > 30) { ctx.Status = 414; ctx.Body = "path too long"; return; }
+    await next(ctx);
+});
+```
+
+Placed after logging, the rejected request still appears in the log with its 414; placed before logging, it would vanish without a trace. Placed after the endpoint, it would never run.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Catch the captive dependency
+
+Add a check to program 2's container: when a singleton's constructor asks for a scoped service, throw an `InvalidOperationException` explaining the problem. (ASP.NET Core does this in Development.)
+
+<details>
+<summary>Show a solution</summary>
+
+In `Get`, pass the lifetime of the service being built down to its dependencies, and check each one:
+
+```csharp
+private object Get(Type type, Lifetime? parent = null)
+{
+    var (impl, life) = root.map[type];
+    if (parent == Lifetime.Singleton && life == Lifetime.Scoped)
+        throw new InvalidOperationException($"A singleton can't depend on scoped {type.Name}: it would keep one request's instance forever.");
+    // ... as before, but resolve parameters with Get(p.ParameterType, life)
+}
+```
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Design the endpoints
+
+Your game needs: a player's best score in each game; the 10 most recent scores across all games; and a way for an admin to remove one cheating score. Write the three `Map…` lines (method, route, parameters), without bodies.
+
+<details>
+<summary>Show the answer</summary>
+
+```csharp
+scores.MapGet("/players/{player}/best", (string player, IScoreStore store) => ...);
+scores.MapGet("/recent", (IScoreStore store, int count = 10) => ...);
+scores.MapDelete("/{game}/{id:guid}", (string game, Guid id, IScoreStore store) => ...)
+      .RequireAuthorization("admin");
+```
+
+Each score now needs an id (a `Guid`) so one can be deleted precisely, and the delete endpoint needs an authorization policy so only admins can call it. Reading uses GET, removing uses DELETE, and a route constraint (`:guid`) keeps malformed ids from even reaching the code.
+
+</details>
+</div>
