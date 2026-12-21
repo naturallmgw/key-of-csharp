@@ -371,3 +371,4 @@ details>*:not(summary){margin-left:16px;margin-right:16px}
 .ex h4 span{display:inline-block;margin-right:10px;font:700 11px var(--ff-m);letter-spacing:.12em;text-transform:uppercase;color:#fff;background:var(--tc);border-radius:6px;padding:3px 8px;vertical-align:3px}
 [data-theme=dark] .ex h4 span{color:#140c26}
 .ex details{background:var(--card2)}
+.run-b [hidden]{display:none}
