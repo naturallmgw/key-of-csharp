@@ -1,0 +1,451 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Finalization and object lifetime"
+track: k
+module: k6
+meta: about 45 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "When exactly does an object die? Earlier than you might think: the JIT can let an object go while its own method is still running. And sometimes much later: an object with a finalizer survives an extra collection, and can even bring itself back to life. You'll follow an object through the finalization queue, see resurrection, use weak references, learn why GC.KeepAlive exists, and see why Dispose is the real answer."
+next:
+  href: ""
+  label: "Back to the score"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>The long way out
+
+<Fig name="k6-finalization" wide caption="An object with a finalizer is tracked from the moment it's created. When the GC finds it dead, it can't free it yet: it queues it for the finalizer thread, and only a later collection reclaims the memory." />
+
+Three ideas carry this lesson:
+
+1. **Reachability decides, not scope.** An object can be collected as soon as nothing will use it again, even before the method that created it returns. The `}` at the end of a block means nothing to the GC.
+2. **Finalizers make dying slow.** A finalizable object is registered when allocated, queued when found dead, finalized on a separate thread at some unknown time, and only freed by a later collection. It also keeps everything it references alive for that whole time.
+3. **Dispose is the deterministic path.** `Dispose` releases the resource now and calls `GC.SuppressFinalize(this)`, so the object dies in a single collection like any other. Finalizers are the safety net for when someone forgets.
+
+## <span class="sec-tag">The theory</span>Lifetime, finalizers and weak references
+
+### When is an object dead?
+
+In optimised code, the JIT tracks exactly where each local is last used and tells the GC. After that point, the local is not a root. So in
+
+```csharp
+var timer = new Timer(Tick, null, 0, 1000);
+DoLotsOfWork();          // timer's last use was above; the GC may collect it during this call
+```
+
+the timer can be collected (and stop firing) halfway through `DoLotsOfWork`. Debug builds extend every local to the end of its method to make debugging easier, which is why such bugs often appear only in Release.
+
+### Finalizers
+
+`~Resource() { ... }` compiles to an override of `Object.Finalize`. The runtime then:
+
+1. puts the object in the *finalization list* when it's allocated;
+2. when a GC finds it unreachable, moves it to the *f-reachable queue* (which is a root, so it and everything it references survive);
+3. a dedicated finalizer thread calls `Finalize`, in no particular order, at no particular time;
+4. the next GC of its generation finally frees the memory.
+
+Rules: finalizers run on another thread, possibly while your program is shutting down; other objects they reference may already have been finalized; an exception in a finalizer crashes the process. .NET Core doesn't run finalizers at process exit at all.
+
+### Resurrection
+
+A finalizer can store `this` somewhere reachable, bringing the object back. It's now alive but already finalized; `GC.ReRegisterForFinalize(this)` would arm it again. It's almost never a good idea, but understanding it shows how the queue works.
+
+### Weak references
+
+`WeakReference<T>` holds a reference that doesn't keep the object alive. `TryGetTarget` returns it if it hasn't been collected. Useful for caches that should give memory back under pressure, and for observing the GC as these programs do. `ConditionalWeakTable<TKey, TValue>` attaches data to objects without keeping them alive.
+
+<Callout kind="core">
+The finalization list and f-reachable queue are internal GC structures; a finalizable object costs more to allocate (it takes a slower path to be registered) and is always promoted at least once. <code>GC.KeepAlive(obj)</code> is an empty method the JIT isn't allowed to see through: calling it counts as a use of <code>obj</code>, so the object stays reachable until that line. <code>SafeHandle</code> (Advanced 7) wraps native handles in a <em>critical</em> finalizer that runs after ordinary finalizers, and it's reference-counted while in use by a P/Invoke call, which solves the "collected during a native call" problem without you writing a finalizer at all.
+</Callout>
+
+## <span class="sec-tag">The code</span>Lifetime at work
+
+These programs force collections with `GC.Collect()` so the effects are visible. Real code shouldn't call it; the GC knows better when to run. Objects are created inside helper methods so Debug builds (which keep locals alive longer) behave the same as Release.
+
+<Run title="1. A finalizer runs late, on another thread" check="skip">
+
+```csharp
+Console.WriteLine($"main thread: {Environment.CurrentManagedThreadId}");
+Create("A");
+Create("B");
+Console.WriteLine("both objects are unreachable now, but nothing has happened yet");
+
+GC.Collect();
+Console.WriteLine("after GC.Collect: queued for finalization");
+GC.WaitForPendingFinalizers();
+Console.WriteLine("after WaitForPendingFinalizers");
+
+static void Create(string name) => _ = new Noisy(name);
+
+class Noisy(string name)
+{
+    ~Noisy() => Console.WriteLine($"  finalizing {name} on thread {(Environment.CurrentManagedThreadId == 1 ? "main" : "the finalizer thread")}");
+}
+```
+
+```text
+main thread: 1
+both objects are unreachable now, but nothing has happened yet
+after GC.Collect: queued for finalization
+  finalizing A on thread the finalizer thread
+  finalizing B on thread the finalizer thread
+after WaitForPendingFinalizers
+```
+
+</Run>
+
+The finalizers ran on a separate thread, after a collection, and only because the program waited for them. Their order between `A` and `B` isn't guaranteed.
+
+<Run title="2. Finalizable objects survive an extra collection">
+
+```csharp
+var plain = MakePlain();
+var finalizable = MakeFinalizable();
+
+GC.Collect();
+Console.WriteLine($"after 1st GC: plain alive {plain.IsAlive}, finalizable alive {finalizable.IsAlive}");
+GC.WaitForPendingFinalizers();
+GC.Collect();
+Console.WriteLine($"after 2nd GC: plain alive {plain.IsAlive}, finalizable alive {finalizable.IsAlive}");
+
+static WeakReference MakePlain() => new(new Plain(), trackResurrection: true);
+static WeakReference MakeFinalizable() => new(new WithFinalizer(), trackResurrection: true);
+
+class Plain { public byte[] Data = new byte[1000]; }
+class WithFinalizer { public byte[] Data = new byte[1000]; ~WithFinalizer() { } }
+```
+
+```text
+after 1st GC: plain alive False, finalizable alive True
+after 2nd GC: plain alive False, finalizable alive False
+```
+
+</Run>
+
+A *long* weak reference (`trackResurrection: true`) follows an object until its memory is truly freed. The plain object was gone after one collection; the finalizable one, and its 1,000-byte array, survived until a second collection, after the finalizer ran. Even an empty finalizer has this cost.
+
+<Run title="3. Dispose and SuppressFinalize take the short way" >
+
+```csharp
+var disposed = MakeAndDispose();
+var forgotten = MakeAndForget();
+
+GC.Collect();
+bool disposedAlive = disposed.IsAlive, forgottenAlive = forgotten.IsAlive;   // look now...
+GC.WaitForPendingFinalizers();                                               // ...then let the finalizer thread finish
+Console.WriteLine($"after 1 GC: disposed object alive {disposedAlive}, forgotten object alive {forgottenAlive}");
+GC.Collect();
+Console.WriteLine($"after 2 GCs: forgotten object alive {forgotten.IsAlive}");
+
+static WeakReference MakeAndDispose()
+{
+    var r = new Resource("disposed");
+    r.Dispose();
+    return new WeakReference(r, trackResurrection: true);
+}
+
+static WeakReference MakeAndForget() => new(new Resource("forgotten"), trackResurrection: true);
+
+class Resource(string name) : IDisposable
+{
+    private bool released;
+    public void Dispose() { Release("Dispose"); GC.SuppressFinalize(this); }
+    ~Resource() => Release("the finalizer (someone forgot Dispose)");
+    private void Release(string by)
+    {
+        if (released) return;
+        released = true;
+        Console.WriteLine($"  {name}: released by {by}");
+    }
+}
+```
+
+```text
+  disposed: released by Dispose
+  forgotten: released by the finalizer (someone forgot Dispose)
+after 1 GC: disposed object alive False, forgotten object alive True
+after 2 GCs: forgotten object alive False
+```
+
+</Run>
+
+This is the dispose pattern from Advanced 7, seen from the GC's side. The disposed object released its resource immediately and died in one collection. The forgotten one held its resource until the finalizer thread got round to it, and its memory needed a second collection.
+
+<Run title="4. Collected while its method is still running" check="release">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+Work.Without();
+Work.With();
+
+static class Work
+{
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    public static void Without()
+    {
+        var guard = new Guard();
+        var weak = new WeakReference(guard);       // guard's last use
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        Console.WriteLine($"without KeepAlive, still inside the method, alive: {weak.IsAlive}");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    public static void With()
+    {
+        var guard = new Guard();
+        var weak = new WeakReference(guard);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        Console.WriteLine($"with KeepAlive, still inside the method, alive: {weak.IsAlive}");
+        GC.KeepAlive(guard);                       // counts as a use: guard lives to here
+    }
+}
+
+class Guard { }
+```
+
+```text
+without KeepAlive, still inside the method, alive: False
+with KeepAlive, still inside the method, alive: True
+```
+
+</Run>
+
+`AggressiveOptimization` asks the JIT to skip Tier 0 and optimise these methods straight away, as it would once they were hot. In `Without`, `guard`'s last use is the line that creates the weak reference, so the GC treats it as dead while the method is still running. `GC.KeepAlive(guard)` at the end of `With` extends its life to that line. This matters when an object's finalizer or `Dispose` releases something native code is still using, and for timers kept only in a local. In a Debug build both lines print `True`, because debug code keeps every local alive to the end of its method; that's how this kind of bug hides during development.
+
+<Run title="5. Resurrection">
+
+```csharp
+Phoenix.Make();
+GC.Collect();
+GC.WaitForPendingFinalizers();
+
+Console.WriteLine($"resurrected: {Phoenix.Saved is not null}, lives left: {Phoenix.Saved?.Lives}");
+Phoenix.Saved!.Rise();
+
+Phoenix.Saved = null;
+GC.Collect();
+GC.WaitForPendingFinalizers();
+Console.WriteLine($"second time: resurrected again? {Phoenix.Saved is not null}");
+
+class Phoenix
+{
+    public static Phoenix? Saved;
+    public int Lives = 3;
+    public static void Make() => _ = new Phoenix();
+    public void Rise() => Console.WriteLine("  the phoenix is back, but its finalizer has already run");
+    ~Phoenix()
+    {
+        Console.WriteLine("  finalizer: storing myself in a static field");
+        Saved = this;                       // reachable again
+    }
+}
+```
+
+```text
+  finalizer: storing myself in a static field
+resurrected: True, lives left: 3
+  the phoenix is back, but its finalizer has already run
+second time: resurrected again? False
+```
+
+</Run>
+
+The finalizer made the object reachable again, so the GC couldn't free it. But it had already been finalized, so when it became garbage the second time, no finalizer ran and it was simply collected. Any resource it guarded was already released: a resurrected object is a zombie. Avoid writing this; recognise it when you see it.
+
+<Run title="6. A cache that gives memory back">
+
+```csharp
+var cache = new WeakCache<string, byte[]>();
+LoadInto(cache, "level1", 1_000_000);
+LoadInto(cache, "level2", 1_000_000);
+
+Console.WriteLine($"before GC: level1 cached {IsCached(cache, "level1")}");
+var holding = Use(cache, "level2");                     // we still hold level2
+
+GC.Collect();
+Console.WriteLine($"after GC: level1 cached {IsCached(cache, "level1")}, level2 cached {IsCached(cache, "level2")}");
+GC.KeepAlive(holding);
+
+static void LoadInto(WeakCache<string, byte[]> c, string key, int size) => c.Add(key, new byte[size]);
+static byte[] Use(WeakCache<string, byte[]> c, string key) { c.TryGet(key, out var v); return v!; }
+static bool IsCached(WeakCache<string, byte[]> c, string key) => c.TryGet(key, out _);   // a helper, so no hidden local holds the value
+
+class WeakCache<K, V> where K : notnull where V : class
+{
+    private readonly Dictionary<K, WeakReference<V>> items = new();
+    public void Add(K key, V value) => items[key] = new WeakReference<V>(value);
+    public bool TryGet(K key, out V? value)
+    {
+        value = null;
+        return items.TryGetValue(key, out var weak) && weak.TryGetTarget(out value);
+    }
+}
+```
+
+```text
+before GC: level1 cached True
+after GC: level1 cached False, level2 cached True
+```
+
+</Run>
+
+Entries nobody is using disappear at the next collection; entries still in use stay. It's a cheap way to avoid reloading data that happens to still be in memory, but the GC decides how long "cached" means, so for real caching prefer `MemoryCache` with sizes and expiry.
+
+## <span class="sec-tag">The project</span>Prove an object lives longer than you think
+
+A file-like resource with a finalizer, a large buffer, and a reference to a big "parent" object. Forgetting to dispose it doesn't just delay closing the resource: it keeps the whole object graph alive through an extra collection. The program measures how much memory is held hostage at each step.
+
+<Run title="7. Hostage memory" check="skip">
+
+```csharp
+GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+long baseline = GC.GetTotalMemory(true);
+
+OpenMany(dispose: true);
+GC.Collect();
+Console.WriteLine($"disposed:   after 1 GC, {(GC.GetTotalMemory(false) - baseline) / 1_000_000.0:0.0} MB still held");
+
+OpenMany(dispose: false);
+GC.Collect();
+Console.WriteLine($"forgotten:  after 1 GC, {(GC.GetTotalMemory(false) - baseline) / 1_000_000.0:0.0} MB still held (waiting for finalizers)");
+GC.WaitForPendingFinalizers();
+Console.WriteLine($"            finalizers run: {Handle.Finalized} (the disposed handles needed none)");
+GC.Collect();
+Console.WriteLine($"            after 2 GCs, {(GC.GetTotalMemory(false) - baseline) / 1_000_000.0:0.0} MB still held");
+
+static void OpenMany(bool dispose)
+{
+    for (int i = 0; i < 20; i++)
+    {
+        var doc = new Document();                          // 1 MB of data
+        var h = new Handle(doc);
+        if (dispose) h.Dispose();
+    }
+}
+
+class Document { public byte[] Pages = new byte[1_000_000]; }
+
+class Handle(Document owner) : IDisposable
+{
+    public static int Finalized;
+    private Document? held = owner;                       // a reference keeps the whole document alive
+    public void Dispose() { held = null; GC.SuppressFinalize(this); }
+    ~Handle() { Finalized++; }
+}
+```
+
+```text
+disposed:   after 1 GC, 0.0 MB still held
+forgotten:  after 1 GC, 17.0 MB still held (waiting for finalizers)
+            finalizers run: 20 (the disposed handles needed none)
+            after 2 GCs, 0.0 MB still held
+```
+
+</Run>
+
+In this run, the forgotten handles held most of their twenty megabytes of documents through the first collection, because each handle's finalizer still had to run and could still read `held`. (The finalizer thread works at the same time as your code, so on some runs it frees part of it sooner; the number varies, the direction doesn't.) Disposed handles let go immediately. In a server handling thousands of requests, that difference is the gap between a flat memory graph and one that climbs until gen 2 collections catch up.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"In a Release build, can an object be collected before the method that created it returns?", o:["No, never","Yes, once nothing in the method will use it again","Only if it's a struct","Only in Debug builds"], a:1, w:"The JIT reports exactly where locals stop being used."},
+{q:"How many collections does it take to free an object with a finalizer that nobody disposed?", o:["One","At least two: one to queue it, another after the finalizer runs","None","It's never freed"], a:1, w:"The f-reachable queue keeps it, and everything it references, alive until finalization."},
+{q:"What does GC.SuppressFinalize(this) in Dispose do?", o:["Runs the finalizer now","Removes the object from finalization, so it dies in one collection","Pins the object","Collects it immediately"], a:1, w:"The resource is already released, so the finalizer has nothing left to do."},
+{q:"What is GC.KeepAlive(x) for?", o:["Preventing x from ever being collected","Making x count as used up to that point, so it isn't collected earlier","Pinning x","Resurrecting x"], a:1, w:"It's an empty method the JIT must treat as a use."},
+{q:"Why is a finalizer a poor place for important cleanup?", o:["It's slow to write","It runs at an unknown time on another thread, maybe never at process exit","It can't access fields","It runs before the constructor"], a:1, w:"Use Dispose for deterministic cleanup and keep finalizers as a last resort, ideally via SafeHandle."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>The timer that stopped
+
+This program prints ticks for a few hundred milliseconds then goes quiet in Release builds. Explain why, and fix it two ways.
+
+```csharp
+var timer = new System.Threading.Timer(_ => Console.WriteLine("tick"), null, 0, 100);
+for (int i = 0; i < 20; i++) { Thread.Sleep(100); GC.Collect(); }
+```
+
+<details>
+<summary>Show the answer</summary>
+
+After the first line, `timer` is never used again, so in optimised code it isn't a root. The timer object becomes garbage, the GC collects it (the loop's `GC.Collect` makes this happen quickly, but any collection would), and a collected `Timer` stops firing.
+
+Fixes: dispose it explicitly at the end (`timer.Dispose();` after the loop, which is a use and also the correct cleanup), or use `using var timer = ...;` so the compiler inserts that `Dispose` for you. `GC.KeepAlive(timer)` after the loop also works but hides the real intent. Storing the timer in a field of a long-lived object is the usual fix in real apps.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Attach data without leaking
+
+You want to remember, for any object, when it was first seen, without keeping those objects alive. Use `ConditionalWeakTable` and show that entries vanish with their keys.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="ConditionalWeakTable">
+
+```csharp
+using System.Runtime.CompilerServices;
+
+var seen = new ConditionalWeakTable<object, string>();
+var kept = new object();
+seen.Add(kept, "first seen at frame 1");
+AddTemporary(seen);
+
+Console.WriteLine($"entries before GC: {seen.Count()}");
+GC.Collect();
+GC.WaitForPendingFinalizers();
+GC.Collect();
+Console.WriteLine($"entries after GC: {seen.Count()}");
+Console.WriteLine(seen.TryGetValue(kept, out var note) ? $"kept object: {note}" : "lost");
+
+static void AddTemporary(ConditionalWeakTable<object, string> t) => t.Add(new object(), "short-lived");
+```
+
+```text
+entries before GC: 2
+entries after GC: 1
+kept object: first seen at frame 1
+```
+
+</Run>
+
+A `Dictionary<object, string>` would keep every key alive forever; `ConditionalWeakTable` drops each entry when its key is collected. The runtime uses it to attach things like event-handler lists and cached metadata to objects.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Finalizer pitfalls
+
+What's wrong with this finalizer?
+
+```csharp
+class Logger : IDisposable
+{
+    private readonly StreamWriter writer = new("log.txt");
+    public void Dispose() => writer.Dispose();
+    ~Logger() { writer.WriteLine("closing"); writer.Dispose(); }
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+- The `StreamWriter` is itself a managed object that may already have been finalized (finalization order isn't defined), so writing to it from `~Logger` can throw, and an exception on the finalizer thread crashes the process.
+- `Dispose` doesn't call `GC.SuppressFinalize(this)`, so a properly disposed logger still pays for finalization and its finalizer runs on an already-closed writer.
+- It doesn't need a finalizer at all: it owns no unmanaged resource directly. `StreamWriter`'s underlying file handle is already a `SafeHandle` with its own finalizer. Delete `~Logger` and keep `Dispose`.
+
+</details>
+</div>
