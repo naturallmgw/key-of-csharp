@@ -372,3 +372,19 @@ details>*:not(summary){margin-left:16px;margin-right:16px}
 [data-theme=dark] .ex h4 span{color:#140c26}
 .ex details{background:var(--card2)}
 .run-b [hidden]{display:none}
+
+/* Watch alongside: a YouTube video by another teacher, loaded only on play */
+.watch{max-width:560px;margin:0 0 28px}
+.watch .kicker{font:500 12px/1 var(--ff-m);letter-spacing:.08em;text-transform:uppercase;color:var(--mute);margin:0 0 8px}
+.video{margin:0;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:var(--shadow)}
+.yt-face{position:relative;display:block;width:100%;aspect-ratio:16/9;padding:0;border:0;background:#000;cursor:pointer;overflow:hidden}
+.yt-face img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .3s,opacity .3s;opacity:.92}
+.yt-face:hover img{transform:scale(1.03);opacity:1}
+.yt-play{position:absolute;left:50%;top:50%;width:68px;height:48px;transform:translate(-50%,-50%)}
+.yt-play svg{width:100%;height:100%}.yt-play path{fill:#212121;fill-opacity:.85}.yt-play .tri{fill:#fff;fill-opacity:1}
+.yt-face:hover .yt-play path:first-child{fill:#f00;fill-opacity:1}
+.video iframe{display:block;width:100%;aspect-ratio:16/9;border:0}
+.video figcaption{padding:10px 14px 12px;display:flex;flex-direction:column;gap:2px;font-size:.92rem}
+.yt-t a{color:var(--ink);font-weight:600;text-decoration:none}.yt-t a:hover{text-decoration:underline}
+.yt-by{color:var(--mute);font-size:.85rem}.yt-by a{color:var(--mute)}
+.yt-note{color:var(--ink2);font-size:.88rem;margin-top:4px}

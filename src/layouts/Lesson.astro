@@ -3,11 +3,14 @@
 // whose frontmatter sets: title, track (f, o, a, k or u), module, meta, lede, and optionally next.
 import Base from './Base.astro';
 import { T, LEVELS } from '../data/curriculum.js';
+import { LESSON_VIDEO } from '../data/videos.js';
+import Video from '../components/Video.astro';
 const { frontmatter: f } = Astro.props;
 const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 const track = T.find((t) => t.id === f.track);
 const mod = track.mods.find((m) => m[0] === f.module);
 const [dyn, lvName] = LEVELS[mod[2]];
+const vid = LESSON_VIDEO[f.module];
 ---
 <Base title={`${f.title} · Key of C#`} description={f.lede}>
   <article class={`lesson tr-${f.track}`}>
@@ -23,6 +26,7 @@ const [dyn, lvName] = LEVELS[mod[2]];
       </div>
     </div><div class="staffband" aria-hidden="true"></div></div>
     <div class="wrap lbody">
+      {vid && <aside class="watch"><p class="kicker">Watch alongside</p><Video id={vid.id} note={vid.note} /></aside>}
       <slot />
       <div class="lfoot">
         <button class="done" type="button" data-m={f.module} aria-pressed="false">Mark done</button>

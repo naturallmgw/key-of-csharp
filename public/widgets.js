@@ -290,4 +290,17 @@ const tg=$('#theme'),root=document.documentElement;
 const setLabel=()=>{if(tg)tg.setAttribute('aria-label',root.dataset.theme==='dark'?'Switch to light mode':'Switch to dark mode')};
 setLabel();
 if(tg)tg.addEventListener('click',()=>{const t=root.dataset.theme==='dark'?'light':'dark';root.dataset.theme=t;try{localStorage.setItem('koc-theme',t)}catch(e){}const m=$('meta[name=theme-color]');if(m)m.content=t==='dark'?'#120c1f':'#f3eee2';setLabel()});
+  // YouTube: load the player only when the reader presses play
+  document.querySelectorAll('.video[data-yt]').forEach(function (v) {
+    var btn = v.querySelector('.yt-face'); if (!btn) return;
+    btn.addEventListener('click', function () {
+      var f = document.createElement('iframe');
+      f.src = 'https://www.youtube.com/embed/' + encodeURIComponent(v.dataset.yt) + '?autoplay=1&rel=0';
+      f.referrerPolicy = 'strict-origin-when-cross-origin';
+      f.title = btn.getAttribute('aria-label').replace(/^Play the video: /, '');
+      f.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture';
+      f.allowFullscreen = true;
+      btn.replaceWith(f);
+    });
+  });
 })();
